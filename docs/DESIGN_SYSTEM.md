@@ -1,56 +1,25 @@
-# SlipStream Design System (`Soft Graphite` & `Porcelain`)
+# SlipStream design system
 
-> **Aesthetic Mandate:** Genuine Apple/Mac desktop craft tailored cleanly for Windows 11. Zero AI slop, zero pitch-black `#000000` voids, zero neon glows, zero decorative gradients.
+SlipStream is a native Windows app with two themes: Soft Graphite and Porcelain. The browser extension uses the same palette and typography roles. Keep surfaces quiet, use blue for actions and selection, and pair status colors with text.
 
-## 1. Same-App Theme & Accent Tokens
+## Typography
 
-All UI components in `apps/desktop` and `extensions/browser` consume CSS custom properties controlled by `html[data-theme="dark" | "light"]` and `html[data-accent="blue" | "mono"]`, supporting `Follow System`, `Soft Graphite`, and `Porcelain`.
+- Use Segoe UI Variable when installed, with Segoe UI as a fallback, for controls, headings, names, and messages. Use Consolas for numeric measurements and technical strings, not for filenames.
+- Main hierarchy: 21 px screen titles, 18 px section headings, 13 px body and control text, 12 px captions, and 11 px short labels. Use semibold to distinguish names and labels; avoid tiny, low-contrast captions.
+- Left-align labels and prose. Right-align numeric table values and their headings. Put a numeric column's sort indicator before the heading so the right edge stays fixed.
+- Make filenames the primary line. Use ellipses for long names in lists and wrap them in details where there is room.
 
-### Soft Graphite Dark (`data-theme="dark"`)
-- `--bg-canvas`: `#1A1C22` *(warm velvety charcoal — never pure black)*
-- `--bg-sidebar`: `#21242C`
-- `--bg-inspector`: `#1F222A`
-- `--bg-elevated`: `#262A34`
-- `--bg-hover`: `#2C313D`
-- `--bg-input`: `#15171C`
-- `--track`: `#2E3340`
-- `--border`: `rgba(255, 255, 255, 0.08)`
-- `--border-strong`: `rgba(255, 255, 255, 0.13)`
-- `--specular`: `inset 0 1px 0 rgba(255, 255, 255, 0.06)`
-- `--text-1`: `#F0F2F6`
-- `--text-2`: `#9DA3B4`
-- `--text-3`: `#6E7587`
-- `--accent` (`blue`): `#3B8CFF` (hover `#549BFF`, soft `rgba(59, 140, 255, 0.14)`, ink `#FFFFFF`)
-- `--accent` (`mono`): `#E4E7EE` (hover `#F5F7FA`, soft `rgba(228, 231, 238, 0.12)`, ink `#14161C`)
-- `--green`: `#34C759` | `--amber`: `#FFB340`
+## Layout
 
-### Porcelain Light (`data-theme="light"`)
-- `--bg-canvas`: `#FFFFFF`
-- `--bg-sidebar`: `#F4F5F8`
-- `--bg-inspector`: `#F8F9FB`
-- `--bg-elevated`: `#F7F8FB`
-- `--bg-hover`: `#EFF1F6`
-- `--bg-input`: `#ECEEF3`
-- `--track`: `#E6E8EF`
-- `--border`: `rgba(15, 23, 42, 0.08)`
-- `--border-strong`: `rgba(15, 23, 42, 0.14)`
-- `--specular`: `inset 0 1px 0 rgba(255, 255, 255, 0.85)`
-- `--text-1`: `#14171F`
-- `--text-2`: `#5C6374`
-- `--text-3`: `#8B92A4`
-- `--accent` (`blue`): `#0071E3` (hover `#0077ED`, soft `rgba(0, 113, 227, 0.10)`, ink `#FFFFFF`)
-- `--accent` (`mono`): `#181B22` (hover `#2C313D`, soft `rgba(24, 27, 34, 0.08)`, ink `#FFFFFF`)
-- `--green`: `#1E9E49` | `--amber`: `#D9820B`
+- The main window keeps the sidebar, transfer workspace, and inspector. Use cards for scanning and a 38 px row rhythm in Table view. On a narrow workspace, the table scrolls horizontally instead of squeezing its fixed columns.
+- Treat the inspector and floating window as details views. Keep related measurements together and separate the filename, status, and source.
+- Dialogs use the same heading and control scale. Keep the action nearest its inputs and give errors and empty states their own line. Link Grabber exposes the actual scan-depth limit and separates results from queue actions.
+- The extension popup uses a stable reading order: connection, throughput, transfers, actions, and settings. It uses tabular figures and lets secondary text wrap.
 
-## 2. Typography & Metrics
+## Icons
 
-- **UI Sans:** `"Segoe UI Variable Text", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`
-- **Display:** `"Segoe UI Variable Display", "Segoe UI Variable", system-ui, sans-serif`
-- **Mono:** `"SF Mono", "JetBrains Mono", Consolas, ui-monospace, monospace`
-- **Numeric Stability:** Every speed, byte offset, percentage, count, and ETA uses `font-variant-numeric: tabular-nums`.
+The download-and-stream mark in [`mark.svg`](../apps/desktop/icons/mark.svg) is the source for the desktop PNG, multi-size Windows ICO, and browser icon set. Action icons share a 24 px view box with rounded strokes. Pair icons with text on principal actions such as Add Download and Link Grabber.
 
-## 3. Structural Rules
+## Implementation and review
 
-- **Three-Pane Shell:** `228px` sidebar (`Brand + Nav + Throughput Sparkline & Disk Footer`) + fluid center workspace (`52px` unified toolbar with minimal Windows 11 `— □ ×` controls at far right, transfer cards, completed today list) + `316px` docked Inspector (`Overview` / `Segments` 4×4 grid / `Media` or `Files`).
-- **16-Segment Visualizer:** Every active download projects its byte ranges (or torrent piece bitmap) onto 16 distinct 5px-tall rounded micro-pills (`2.5px` gap).
-- **Modal & Extension Cohesion:** Add/Format/Torrent sheet uses a clean 4-tab switcher (`Video` / `Audio Only` / `Subtitles` / `Torrent / Magnet`) and authentic pill toggles (ON = knob right). Browser floating media pill uses frosted dark/light surface matching the app tokens.
+Desktop tokens live in [`tokens.slint`](../apps/desktop/ui/tokens.slint); browser tokens live in [`theme.css`](../extensions/browser/src/shared/theme.css). Review light and dark themes, long names, empty and failed states, the narrowest window, and 100/125/150% Windows scaling. Verify keyboard focus and that layout work does not change download behavior.

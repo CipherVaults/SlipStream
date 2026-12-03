@@ -128,8 +128,8 @@ export component CompletionBannerWindow inherits Window {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 3px;
-                Text { vertical-alignment: center; min-width: 0px; text: root.headline; font-size: 13px; color: Theme.text-1; overflow: elide; }
-                Text { vertical-alignment: center; min-width: 0px; text: root.filename; font-size: 11px; color: Theme.text-2; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: root.headline; font-size: Theme.text-size; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: root.filename; font-size: Theme.caption-size; color: Theme.text-2; overflow: elide; }
             }
             CircleIconButton {
                 icon: @image-url("icons/x.svg");
@@ -706,15 +706,18 @@ component ProgressStat inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
     in property <bool> accent: false;
+    in property <bool> numeric: false;
 
-    spacing: 10px;
+    spacing: 12px;
+    min-height: 21px;
     Text { vertical-alignment: center; overflow: elide; width: 122px; text: root.label; font-size: 12px; color: Theme.text-2; }
     Text {
         vertical-alignment: center;
         min-width: 0px;
         horizontal-stretch: 1;
         text: root.value;
-        font-size: 12px;
+        font-family: root.numeric ? Theme.font-mono : Theme.font-sans;
+        font-size: Theme.caption-size;
         font-weight: root.accent ? 600 : 500;
         color: root.accent ? Theme.accent : Theme.text-1;
         overflow: elide;
@@ -886,10 +889,10 @@ export component DownloadProgressWindow inherits Window {
                         VerticalLayout {
                             spacing: 5px;
                             ProgressStat { label: "Status"; value: root.status-text; accent: true; }
-                            ProgressStat { label: "File size"; value: root.size-text; }
-                            ProgressStat { label: "Downloaded"; value: root.downloaded-text; }
-                            ProgressStat { label: "Transfer rate"; value: root.speed-text; }
-                            ProgressStat { label: "Time left"; value: root.eta-text; }
+                            ProgressStat { numeric: true; label: "File size"; value: root.size-text; }
+                            ProgressStat { numeric: true; label: "Downloaded"; value: root.downloaded-text; }
+                            ProgressStat { numeric: true; label: "Transfer rate"; value: root.speed-text; }
+                            ProgressStat { numeric: true; label: "Time left"; value: root.eta-text; }
                             ProgressStat { label: "Resume capability"; value: root.resume-text; }
                             ProgressStat { label: root.is-torrent ? "Protocol" : "Server"; value: root.server-text; }
                             if root.is-torrent : HorizontalLayout {

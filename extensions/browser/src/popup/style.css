@@ -6,18 +6,19 @@ body {
   width: min(390px, 100vw);
   margin: 0 auto;
   font-size: 13px;
+  line-height: 1.45;
 }
-main { padding: 16px; }
+main { padding: 18px; }
 h1, h2, p, dl, dd, ul { margin: 0; }
-h1 { font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
-h2 { font-size: 13px; font-weight: 650; }
+h1 { font-size: 21px; font-weight: 650; letter-spacing: -0.02em; }
+h2 { font-size: 14px; font-weight: 650; }
 .header, .section-title, .transfer-title, .transfer-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
-.header { margin-bottom: 14px; }
+.header { margin-bottom: 16px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 8px; }
 .brand-icon { display: block; width: 20px; height: 20px; border-radius: 5px; }
 .connection {
@@ -50,11 +51,11 @@ h2 { font-size: 13px; font-weight: 650; }
   border-radius: 11px;
   background: var(--bg-elevated);
   box-shadow: var(--specular);
-  padding: 10px;
+  padding: 12px;
 }
 dt, .section-title span, .transfer-footer, #empty, #feedback { color: var(--text-2); }
-dt { font-size: 11px; }
-dd { margin-top: 4px; font-size: 19px; font-weight: 650; }
+dt { font-size: 12px; }
+dd { margin-top: 4px; font: 600 18px/1.25 var(--font-mono); overflow-wrap: anywhere; }
 ul { list-style: none; padding: 0; display: grid; gap: 7px; max-height: 245px; overflow: auto; }
 .section-title { margin-bottom: 8px; }
 .downloads { margin-bottom: 12px; }
@@ -77,20 +78,26 @@ ul { list-style: none; padding: 0; display: grid; gap: 7px; max-height: 245px; o
 }
 .segments span { height: 5px; background: var(--track); border-radius: 999px; overflow: hidden; }
 .segments i { border-radius: 999px; }
-.transfer-footer { font-size: 11px; }
+.transfer-footer { font-size: 12px; flex-wrap: wrap; gap: 4px 10px; }
+.transfer-title span { font-family: var(--font-mono); }
+.transfer-title strong, label, select { min-width: 0; }
 button, input, select {
   font: inherit;
   color: inherit;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 7px;
-  padding: 6px 9px;
+  min-height: 34px;
+  padding: 7px 10px;
 }
 button { cursor: pointer; }
 button:hover:not(:disabled) { background: var(--bg-hover); }
 button:disabled { opacity: 0.55; cursor: default; }
 :is(button, summary, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#open-desktop { width: 100%; }
+.actions { display: grid; gap: 7px; }
+#open-desktop { width: 100%; font-weight: 650; border-color: var(--accent); }
+#kept-in-browser { margin-top: 8px; color: var(--text-2); overflow-wrap: anywhere; }
+input[type="checkbox"] { min-height: auto; }
 details { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
 summary { cursor: pointer; color: var(--text-2); }
 form, label { display: grid; gap: 5px; }

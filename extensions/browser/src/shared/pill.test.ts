@@ -53,8 +53,8 @@ describe("floating media pill", () => {
     expect(pill.surface.dataset.theme).toBe("light");
     expect(pill.surface.dataset.accent).toBe("blue");
     const css = (pill.root.querySelector("style")?.textContent ?? pillCss + "\n" + themeCss).toLowerCase();
-    for (const token of ["#1a1c22", "#262a34", "#f0f2f6", "#3b8cff", "#e4e7ee",
-      "#ffffff", "#f7f8fb", "#14171f", "#0071e3", "#181b22", "tabular-nums", "backdrop-filter",
+    for (const token of ["#191c23", "#252b37", "#f0f2f6", "#3b8cff", "#e4e7ee",
+      "#fafbfd", "#ffffff", "#14171f", "#0071e3", "#181b22", "tabular-nums", "backdrop-filter",
       "opacity: 0.85", "opacity 0.15s ease"]) {
       expect(css).toContain(token);
     }

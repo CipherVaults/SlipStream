@@ -693,7 +693,7 @@ pub fn configure_ui_fonts(theme: &Theme<'_>) {
         (
             preferred("Segoe UI Variable Text", "Segoe UI"),
             preferred("Segoe UI Variable Display", "Segoe UI"),
-            preferred("Cascadia Mono", "Consolas"),
+            preferred("Consolas", "Courier New"),
         )
     });
     theme.set_font_sans(sans.into());
@@ -2775,7 +2775,7 @@ impl ControllerState {
         }
         self.grabber_session_id = self.grabber_session_id.wrapping_add(1);
         self.main.set_grabber_target_url("".into());
-        self.main.set_grabber_depth_index(3);
+        self.main.set_grabber_depth_index(2);
         self.main.set_grabber_hide_pages(true);
         self.main.set_grabber_hide_images(false);
         self.grabber_scanned.clear();
@@ -2822,7 +2822,7 @@ impl ControllerState {
         }
         let request = SiteGrabRequest {
             url: source,
-            max_depth: self.main.get_grabber_depth_index().clamp(0, 10) as u8,
+            max_depth: self.main.get_grabber_depth_index().clamp(0, 2) as u8,
             same_origin_only: self.main.get_grabber_same_origin_only(),
             extensions: view_model::split_list(&self.main.get_grabber_extensions()),
             include_pattern: self.main.get_grabber_include_pattern().trim().to_owned(),

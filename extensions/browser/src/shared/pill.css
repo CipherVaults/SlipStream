@@ -3,7 +3,7 @@
   display: grid;
   direction: ltr;
   position: relative;
-  font: 600 12px/1.4 "Segoe UI Variable Text", "Segoe UI Variable", system-ui, sans-serif;
+  font: 600 12px/1.4 "Segoe UI", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   color: var(--text-1);
   opacity: 0.85;
@@ -88,13 +88,14 @@ button:focus-visible {
   background: transparent;
   border: 0;
   border-radius: 7px;
-  padding: 6px 9px;
+  padding: 7px 10px;
+  align-items: baseline;
 }
 .group + .group {
   border-top: 1px solid var(--border);
   margin-top: 3px;
   padding-top: 3px;
 }
-.detail { color: var(--text-2); white-space: nowrap; }
+.detail { color: var(--text-2); white-space: nowrap; font-family: var(--font-mono, Consolas, monospace); }
 .menu button:hover { background: var(--bg-hover); }
 .feedback { padding: 8px 10px; }

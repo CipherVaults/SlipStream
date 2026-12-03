@@ -44,7 +44,7 @@ component DialogField inherits VerticalLayout {
     in property <bool> porcelain: false;
 
     spacing: 4px;
-    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: Theme.caption-size; color: root.porcelain ? Theme.add-muted : Theme.text-2; }
+    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: Theme.caption-size; font-weight: Theme.semibold; color: root.porcelain ? Theme.add-muted : Theme.text-2; }
     @children
 }
 
@@ -858,7 +858,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    GhostButton { label: "Select All"; porcelain: true; clicked => { root.torrent-preview-select-all(); } }
+                                    GhostButton { label: "Select all"; porcelain: true; clicked => { root.torrent-preview-select-all(); } }
                                     GhostButton { label: "None"; porcelain: true; clicked => { root.torrent-preview-select-none(); } }
                                     StyledLineEdit {
                                         horizontal-stretch: 1;
@@ -2515,7 +2515,7 @@ export component SettingsOverlay inherits Rectangle {
 export component SiteGrabberOverlay inherits Rectangle {
     in property <bool> open: false;
     in-out property <string> target-url: "";
-    in-out property <int> depth-index: 3;
+    in-out property <int> depth-index: 2;
     in-out property <bool> hide-pages: true;
     in-out property <bool> hide-images: false;
     in-out property <bool> same-origin-only: false;
@@ -2572,6 +2572,12 @@ export component SiteGrabberOverlay inherits Rectangle {
                         clicked => { root.close-requested(); }
                     }
                 }
+                Text {
+                    text: "Scan a public page or import a list of links, then choose what to queue.";
+                    color: Theme.text-2;
+                    font-size: Theme.caption-size;
+                    wrap: word-wrap;
+                }
                 DialogField {
                     vertical-stretch: 0;
                     label: "Page URL";
@@ -2589,7 +2595,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                         width: 180px;
                         label: "Scan depth";
                         StyledSelect {
-                            options: ["0 (This page)", "1", "2", "3 (Default)", "4", "5", "6", "7", "8", "9", "10"];
+                            options: ["This page only", "1 level", "2 levels (default)"];
                             current-index <=> root.depth-index;
                             current-value: self.options[root.depth-index];
                             enabled: !root.busy;
@@ -2637,7 +2643,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                     }
                     CheckBoxRow {
                         horizontal-stretch: 1;
-                        label: "Hide images located on this web page";
+                        label: "Hide images";
                         checked <=> root.hide-images;
                         enabled: !root.busy;
                         toggled => { root.filters-changed(); }
@@ -2683,9 +2689,18 @@ export component SiteGrabberOverlay inherits Rectangle {
                             alignment: start;
                             padding: 6px;
                             spacing: 4px;
-                            for item[i] in root.items : Rectangle {
+                            if root.items.length == 0 : Text {
                                 height: 56px;
-                                border-radius: 6px;
+                                text: root.scanning ? "Scanning for links…" : "No links to show. Scan a page or import a list.";
+                                font-size: Theme.caption-size;
+                                color: Theme.text-2;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            for item[i] in root.items : Rectangle {
+                                height: 64px;
+                                border-radius: Theme.radius-sm;
                                 background: item.checked ? Theme.bg-hover : transparent;
                                 HorizontalLayout {
                                     padding: 7px;
@@ -2701,9 +2716,9 @@ export component SiteGrabberOverlay inherits Rectangle {
                                         horizontal-stretch: 1;
                                         min-width: 0px;
                                         spacing: 2px;
-                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: item.relative-path == "" ? item.filename : item.relative-path; font-size: 12px; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
-                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: item.url; font-size: 11px; color: Theme.text-2; overflow: elide; }
-                                        Text { vertical-alignment: center; min-width: 0px; text: item.package; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-sans; text: item.relative-path == "" ? item.filename : item.relative-path; font-size: Theme.text-size; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: item.url; font-size: Theme.label-size; color: Theme.text-2; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; text: item.package; font-size: Theme.label-size; color: Theme.text-3; overflow: elide; }
                                     }
                                     PillBadge { text: item.kind; tone: 0; }
                                 }
@@ -2724,7 +2739,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                     GhostButton { label: "Close"; clicked => { root.close-requested(); } }
                     PrimaryButton {
-                        label: root.enqueuing ? "Queuing..." : "Queue Selected (" + root.selected-count + ")";
+                        label: root.enqueuing ? "Queuing..." : "Queue selected (" + root.selected-count + ")";
                         enabled: !root.busy && root.selected-count > 0;
                         clicked => { root.enqueue-selected-clicked(); }
                     }
