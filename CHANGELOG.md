@@ -2,6 +2,32 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.0.0] - 2026-12-03
+
+### Added
+
+- **Browser-Like HTTP Engine, Site Rules, Resolvers & Remote ZIP (`crates/engine`, `crates/protocol`):**
+  - Added `browserlike` 3-tier anti-bot fallback (`Normal → Browser-Like → Explicit SlipStream UA`, cached per host), wildcard/scheme **Per-Site Rules** (custom UA, headers, max connections, always-browserlike, per-site proxy with redirect-scoped credentials), and **Auto-Learned Host Limits**.
+  - Added built-in site resolvers for **Google Drive** (virus-scan confirmation bypass & Docs/Sheets/Slides export), **MediaFire**, waiting pages/form reposts, and automatic expired-link refresh.
+  - Added **Remote ZIP/ZIP64 Preview & selective extraction**, atomic **damaged-range ZIP repair**, slow-worker range redistribution, and **Stop & Keep** for endless/unknown-size streams.
+- **Rust-Accelerated YouTube/Media Downloader, Managed JS Runtime & `gallery-dl` (`crates/media`):**
+  - Eligible HTTP(S) streams resolved by `yt-dlp` now download through SlipStream's Rust chunked multi-connection downloader (**10 MiB range chunks** on YouTube, live speed limits, pause/resume, automatic fresh-URL refresh on 403/410 expiry), with FFmpeg handling muxing, trimming, chapters, subtitles, cover art, and audio conversion (`MP3`, `Opus`, `FLAC`).
+  - Added JS runtime auto-detection (`deno`, `node >= 22`, `qjs`, `bun`) and SHA-256-verified managed **Node.js LTS**, side-by-side helper auto-update with deferred activation & 1-version rollback, auto-update-and-retry-once on stale-extractor errors, normalized codec/HDR/SDR labels, **`Most compatible (H.264 + AAC)`** preset, audio language selection, and **`gallery-dl`** image gallery support.
+- **Hardened BitTorrent Ownership, Handle Caps & Smart RSS (`crates/torrent`, `apps/desktop`):**
+  - Added persistent `TorrentOwnershipStore` across restarts, pre-existing file conflict protection, cross-torrent payload claim locking, shared 256-handle LRU open-file budget, immediate handle release on pause, and read-only seeding.
+  - Added **First & Last Pieces First** for sequential downloads, **Reannounce**, SSRF-safe **Add Trackers**, IPv4/IPv6 P2P/CIDR blocklists, strict UTF-8 `name.utf-8`/`path.utf-8` handling, persistent upload/seeding stats, and RSS wildcard/regex + episode-range (`S01E05`, `1x5-8`, `2x1-`) filters with deduplication.
+- **Browser Extension, Link Grabber Hubs & Click'n'Load 2 (`extensions/browser`, `crates/engine`, `apps/desktop`):**
+  - Added redirect-chain cookies & `finalUrl` fallback, non-file form POST replay, private-window isolation, opt-in inline-open interception (skipping inline JS PDF viewers), 1-click **"Never take downloads from this site"**, largest-`srcset` **"Find images on this page"**, and toolbar status/diagnostics.
+  - Added bounded HTTP `"Index of"` crawler, **Hugging Face** / **GitHub Releases** (auto SHA-256) / **Google Drive** folder resolvers, multi-part archive package grouping, `thunder://`/`flashget://`/`qqdl://` + IDM `.ef2` import, and opt-in **Click'n'Load 2** (`127.0.0.1:9666`, AES-128-CBC, per-origin gate, SSRF & rate limits).
+- **Power Ecosystem Crates & Typography Overhaul (`crates/services`, `crates/mcp`, `apps/desktop`):**
+  - Added DPAPI-backed **Debrid** accounts (Real-Debrid, AllDebrid, Premiumize, TorBox, Mega-Debrid), offline **GeoIP + RTT tiers**, in-process **ZIP CRC integrity verification** + `7z t` helper, opt-in **aria2 HTTP/WS JSON-RPC** (`127.0.0.1:6800`), opt-in **LAN Remote Control** web dashboard (6-digit pairing, hashed revocable tokens), and **`slipstream-mcp`** stdio MCP server.
+  - Standardized Windows typography (`Segoe UI Variable` + `Cascadia Mono` tabular telemetry) across Light & Dark themes at 100%/125%/150% DPI, added `portable.flag` portable mode, policy-aware Mark-of-the-Web, and full v4.0.0 desktop wiring.
+
+### Fixed
+
+- Fixed 16 pre-v4.0.0 security & correctness audit findings (torrent pre-existing overwrites & collisions, HLS redirect SSRF, cross-site `SameSite=Strict` cookie replay via `tldts`, hard-link/junction/symlink bypasses, DHT persistence symlinks, private-torrent DHT peer isolation, Windows verbatim path drive-switching, multi-file placement, concurrent media filename collisions, partial-stage retries, browser YouTube UA overrides, monotonic single-video progress, hash-only stream resets, `srcset` URL commas, and explicit HTML `download` filenames).
+- Fixed private tracker redirect `Referer` passkey leaks, hardened FFmpeg raw flag rejection (`-protocol_whitelist`/`-attach`), and rejected malformed/unsafe `name.utf-8`/`path.utf-8` manifests instead of falling back.
+
 ## [3.0.0] - 2026-11-28
 
 ### Added
