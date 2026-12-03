@@ -1,8 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use slipstream_desktop_lib::{
-    local_picker_pipe_name, set_initial_picker_source, set_start_minimized, shell, DaemonOptions,
-    LOCAL_PICKER_TOKEN_FILE,
+    desktop_version, local_picker_pipe_name, set_initial_picker_source, set_start_minimized, shell,
+    DaemonOptions, LOCAL_PICKER_TOKEN_FILE,
 };
 use slipstream_native_host::{pipe::PipeClient, security::default_pipe_name, token::SessionToken};
 use slipstream_protocol::{NativeBridgeRequest, NativeBridgeResponse};
@@ -13,6 +13,28 @@ const HANDOFF_STARTUP: Duration = Duration::from_millis(2_500);
 const HANDOFF_BACKOFF: Duration = Duration::from_millis(50);
 
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .any(is_version_flag)
+    {
+        #[cfg(all(windows, not(debug_assertions)))]
+        {
+            use windows_sys::Win32::System::Console::{
+                AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+            };
+            // GUI-subsystem launches may need the caller's console. Preserve redirected stdout.
+            unsafe {
+                if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                }
+            }
+        }
+        println!("SlipStream {}", desktop_version());
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -20,7 +42,6 @@ fn main() {
         )
         .init();
 
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     let demo_mode = args.iter().any(|arg| arg == "--demo");
     set_start_minimized(args.iter().any(|arg| arg == "--minimized"));
     let source = (!demo_mode)
@@ -59,9 +80,13 @@ fn is_magnet_source(source: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("magnet"))
 }
 
+fn is_version_flag(arg: &str) -> bool {
+    matches!(arg, "--version" | "-V")
+}
+
 fn picker_source(arg: &str) -> Option<String> {
     let source = arg.trim();
-    if source == "--minimized" {
+    if source == "--minimized" || is_version_flag(source) {
         return None;
     }
     if is_magnet_source(source) {
@@ -124,6 +149,15 @@ fn handoff_picker(source: &str, retry: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_flags_stay_out_of_torrent_picker_sources() {
+        for flag in ["--version", "-V"] {
+            assert!(is_version_flag(flag));
+            assert_eq!(picker_source(flag), None);
+        }
+        assert!(!is_version_flag("-v"));
+    }
 
     #[test]
     fn minimized_flag_stays_out_of_torrent_picker_sources() {

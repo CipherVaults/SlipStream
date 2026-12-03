@@ -2,7 +2,7 @@
 Unicode true
 
 !ifndef VERSION
-  !define VERSION "4.0.0"
+  !define VERSION "4.0.1"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined (/DSTAGE_DIR=path)"

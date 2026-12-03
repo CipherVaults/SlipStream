@@ -142,7 +142,7 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build desktop, native host, signer and stage resources
+      - name: Build desktop, native host and signer
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
@@ -150,10 +150,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p slipstream-native-host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage resources and smoke-test the release executable
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
           $stage = "target/release/stage"
           if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
           New-Item -ItemType Directory -Force "$stage/bin", "$stage/extensions" | Out-Null
           Copy-Item -LiteralPath "target/release/slipstream-desktop.exe" -Destination "$stage/SlipStream.exe"
+          # Resource #1 is the manifest Windows activates when it starts an executable.
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} "Windows Kits/10/bin"
+          $mt = Get-ChildItem "$sdkBin/*/x64/mt.exe" -File |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $mt) { throw "Windows SDK manifest tool (mt.exe) is missing." }
+          $manifest = Join-Path $env:TEMP "SlipStream.release.manifest"
+          & $mt -nologo "-inputresource:$stage/SlipStream.exe;#1" "-out:$manifest"
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract the manifest from the staged SlipStream.exe." }
+          [xml]$xml = Get-Content -LiteralPath $manifest -Raw
+          if ($xml.assembly.assemblyIdentity.version -cne "$env:RELEASE_VERSION.0") {
+            throw "SlipStream.exe manifest version does not match $env:RELEASE_VERSION.0."
+          }
+          $dependency = "/a:assembly/a:dependency/a:dependentAssembly/a:assemblyIdentity[@name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']"
+          if (-not (Select-Xml -Xml $xml -Namespace @{ a = "urn:schemas-microsoft-com:asm.v1" } -XPath $dependency)) {
+            throw "SlipStream.exe is missing its Windows Common Controls v6 dependency."
+          }
+          $stdout = Join-Path $env:TEMP "SlipStream.version.txt"
+          $p = Start-Process -FilePath "$stage/SlipStream.exe" -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput $stdout -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { throw "SlipStream.exe --version smoke test failed with exit code $($p.ExitCode)" }
+          $version = Get-Content -LiteralPath $stdout -Raw
+          if (-not $version -or $version.TrimEnd() -cne "SlipStream $env:RELEASE_VERSION") { throw "Unexpected SlipStream.exe --version output: '$version'" }
+
           Copy-Item -LiteralPath "target/release/slipstream-native-host.exe" -Destination "$stage/bin/"
           foreach ($browser in @("chrome", "firefox")) {
             $extension = "extensions/browser/dist/$browser"

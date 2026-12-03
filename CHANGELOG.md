@@ -2,6 +2,17 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.0.1] - 2026-12-03
+
+### Fixed
+
+- Fixed the Windows startup crash reporting a missing `TaskDialogIndirect` entry point. The desktop executable now embeds a manifest that loads Windows Common Controls (ComCtl32) v6.
+
+### Added
+
+- Declared Per-Monitor V2 DPI awareness and long-path support in the Windows manifest.
+- Added `--version` and `-V` to print the desktop version before starting the GUI. The Windows release workflow now checks the staged executable's embedded manifest and runs it with `--version` before packaging.
+
 ## [4.0.0] - 2026-12-03
 
 ### Added
