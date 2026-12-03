@@ -58,6 +58,7 @@ export interface TransferSnapshot {
   playlist_total?: number | null;
   speed_limit_bps?: number | null;
   connect_rtt_ms?: number | null;
+  connection?: { Direct: string } | "Proxy" | null;
   description?: string | null;
   category_id?: string | null;
   tags?: string[];
@@ -75,7 +76,21 @@ export interface TelemetryBatch {
   timestamp: string;
 }
 
+export interface BrowserHandoff {
+  finalUrl?: string;
+  cookies?: { url: string; value: string }[];
+  form_body?: string;
+  private_window?: boolean;
+}
+
+export interface BrowserLink {
+  url: string;
+  referrer?: string;
+  browser?: BrowserHandoff;
+}
+
 export interface AddHttpDownloadRequest {
+  browser?: BrowserHandoff;
   url: string;
   filename?: string | null;
   save_dir?: string | null;
@@ -168,6 +183,10 @@ export interface AddMediaDownloadRequest {
   clip_end_seconds?: number | null;
   split_chapters?: boolean;
   sponsorblock_categories?: string[];
+  audio_language?: string | null;
+  embed_chapters?: boolean;
+  embed_thumbnail?: boolean;
+  override_embed_preferences?: boolean;
 }
 
 export interface TorrentFileEntry {
@@ -183,6 +202,7 @@ export interface AddTorrentRequest {
   save_dir?: string | null;
   selected_file_indices?: number[] | null;
   sequential: boolean;
+  first_and_last_pieces_first?: boolean | null;
   start_paused?: boolean;
 }
 
@@ -413,6 +433,9 @@ export interface CookiePassThroughSettings {
 }
 
 export interface MediaPowerSettings {
+  auto_update_helpers?: boolean;
+  js_runtime_path?: string | null;
+  gallery_dl_path?: string | null;
   sponsorblock_remove: string[];
   embed_chapters: boolean;
   split_chapters: boolean;
@@ -435,11 +458,16 @@ export interface SiteGrabItem {
   filename: string;
   kind: string;
   source_page: string;
+  package: string;
+  relative_path: string;
+  size_bytes: number | null;
+  sha256: string | null;
 }
 
 export interface SiteGrabResult {
   scanned_pages: number;
   items: SiteGrabItem[];
+  truncated: boolean;
 }
 
 export interface MetalinkFileEntry {
@@ -457,6 +485,7 @@ export interface AppSettings {
   global_speed_limit_bps: number | null;
   max_concurrent_downloads: number;
   auto_defender_scan: boolean;
+  mark_downloads?: boolean;
   close_to_tray_hibernate: boolean;
   monitor_clipboard: boolean;
   ytdlp_path: string | null;
@@ -487,6 +516,7 @@ export interface AppSettings {
   proxy?: ProxySettings;
   site_logins?: SiteLoginEntry[];
   cookie_passthrough?: CookiePassThroughSettings;
+  click_n_load_enabled?: boolean;
   media_power?: MediaPowerSettings;
   auto_discover_checksums?: boolean;
 }
@@ -518,7 +548,8 @@ export type NativeBridgeRequest =
   | { type: "pause_transfer"; transfer_id: string }
   | { type: "resume_transfer"; transfer_id: string }
   | { type: "open_desktop_window"; open_picker_url?: string | null; headers?: Record<string, string> }
-  | { type: "grab_batch_urls"; urls: string[]; referrer?: string | null };
+  | { type: "grab_batch_urls"; urls: string[]; referrer?: string | null }
+  | { type: "grab_browser_links"; links: BrowserLink[] };
 
 export type NativeBridgeResponse =
   | { type: "ack"; ok: boolean; message: string | null }

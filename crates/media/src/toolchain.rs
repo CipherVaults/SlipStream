@@ -15,7 +15,11 @@ use tokio::{
     process::{Child, Command},
 };
 
-use crate::{args::validate_local_path, MediaError};
+use crate::{
+    args::validate_local_path,
+    autoupdate::{HelperKind, HelperLease, HelperStore},
+    MediaError,
+};
 
 #[cfg(windows)]
 mod windows_job;
@@ -53,6 +57,12 @@ pub struct MediaToolchain {
     ytdlp: Option<ResolvedBinary>,
     ffmpeg: ResolvedBinary,
     ffprobe: Option<ResolvedBinary>,
+    managed: Option<HelperStore>,
+    runtime_path: Option<PathBuf>,
+    gallery_path: Option<PathBuf>,
+    auto_update: bool,
+    custom_ytdlp: bool,
+    custom_ffmpeg: bool,
 }
 
 impl MediaToolchain {
@@ -64,6 +74,12 @@ impl MediaToolchain {
             ytdlp: Some(ytdlp),
             ffmpeg,
             ffprobe,
+            managed: None,
+            runtime_path: None,
+            gallery_path: None,
+            auto_update: false,
+            custom_ytdlp: false,
+            custom_ffmpeg: false,
         })
     }
 
@@ -75,7 +91,50 @@ impl MediaToolchain {
             ytdlp: None,
             ffmpeg,
             ffprobe,
+            managed: None,
+            runtime_path: None,
+            gallery_path: None,
+            auto_update: false,
+            custom_ytdlp: false,
+            custom_ffmpeg: false,
         })
+    }
+
+    /// Resolve the versioned helpers when the application's regular tools are unavailable.
+    pub async fn discover_managed(
+        settings: AppSettings,
+        store: HelperStore,
+    ) -> Result<Self, MediaError> {
+        if settings.ytdlp_path.is_some() || settings.ffmpeg_path.is_some() {
+            return Err(MediaError::argument(
+                "managed helper discovery",
+                "an explicit tool path is configured",
+            ));
+        }
+        let helpers = &store;
+        let auto = settings.update_mode == slipstream_protocol::UpdateMode::Auto;
+        let get = |kind: HelperKind| async move {
+            if let Some(lease) = helpers.acquire(kind).await? {
+                return Ok(lease);
+            }
+            helpers
+                .ensure(kind, auto)
+                .await?
+                .ok_or(MediaError::MissingTool { tool: kind.name() })
+        };
+        let (ytdlp, ffmpeg) = tokio::try_join!(get(HelperKind::YtDlp), get(HelperKind::Ffmpeg))?;
+        let tools = Self {
+            ytdlp: Some(ytdlp.resolved()),
+            ffmpeg: ffmpeg.resolved(),
+            ffprobe: managed_ffprobe(&ffmpeg),
+            managed: None,
+            runtime_path: None,
+            gallery_path: None,
+            auto_update: false,
+            custom_ytdlp: false,
+            custom_ffmpeg: false,
+        };
+        Ok(tools.with_helper_settings(&settings, Some(store)))
     }
 
     /// Combines independently discovered yt-dlp and FFmpeg tools.
@@ -96,10 +155,161 @@ impl MediaToolchain {
         self.ffprobe.as_ref()
     }
 
+    pub fn with_helper_settings(
+        mut self,
+        config: &AppSettings,
+        store: Option<HelperStore>,
+    ) -> Self {
+        self.managed = store;
+        self.runtime_path = config
+            .media_power
+            .js_runtime_path
+            .as_ref()
+            .map(PathBuf::from);
+        self.gallery_path = config
+            .media_power
+            .gallery_dl_path
+            .as_ref()
+            .map(PathBuf::from);
+        self.auto_update = config.media_power.auto_update_helpers;
+        self.custom_ytdlp = config.ytdlp_path.is_some();
+        self.custom_ffmpeg = config.ffmpeg_path.is_some();
+        self
+    }
+
+    pub(crate) async fn for_job(&self) -> Result<(Self, Vec<HelperLease>), MediaError> {
+        let mut tools = self.clone();
+        let mut leases = Vec::new();
+        if let Some(store) = &self.managed {
+            if !self.custom_ytdlp {
+                if let Some(lease) = store.acquire(HelperKind::YtDlp).await? {
+                    tools.ytdlp = Some(lease.resolved());
+                    leases.push(lease);
+                }
+            }
+            if !self.custom_ffmpeg {
+                if let Some(lease) = store.acquire(HelperKind::Ffmpeg).await? {
+                    tools.ffprobe = managed_ffprobe(&lease);
+                    tools.ffmpeg = lease.resolved();
+                    if self.auto_update {
+                        store.check_in_background(HelperKind::Ffmpeg);
+                    }
+                    leases.push(lease);
+                }
+            }
+        }
+        Ok((tools, leases))
+    }
+
+    pub(crate) async fn update_ytdlp(
+        &self,
+        previous: &ResolvedBinary,
+    ) -> Result<Option<HelperLease>, MediaError> {
+        if !self.auto_update || self.custom_ytdlp {
+            return Ok(None);
+        }
+        let Some(store) = &self.managed else {
+            return Ok(None);
+        };
+        Ok(store
+            .ensure_newer_than(HelperKind::YtDlp, true, Some(&previous.version))
+            .await?
+            .filter(|lease| lease.path() != previous.path && lease.version() != previous.version))
+    }
+
+    pub(crate) async fn js_runtime(
+        &self,
+        install_if_missing: bool,
+    ) -> (Option<crate::jsruntime::JsRuntime>, Option<HelperLease>) {
+        resolve_js_runtime(
+            self.runtime_path.as_deref(),
+            self.managed.as_ref(),
+            install_if_missing && self.auto_update,
+        )
+        .await
+    }
+
+    pub(crate) fn gallery_config(&self) -> (Option<&Path>, Option<&HelperStore>, bool) {
+        (
+            self.gallery_path.as_deref(),
+            self.managed.as_ref(),
+            self.auto_update,
+        )
+    }
+
     pub(crate) fn require_ytdlp(&self) -> Result<&ResolvedBinary, MediaError> {
         self.ytdlp()
             .ok_or(MediaError::MissingTool { tool: YTDLP.name })
     }
+}
+
+fn managed_ffprobe(lease: &HelperLease) -> Option<ResolvedBinary> {
+    lease
+        .sibling(&FFPROBE.executable())
+        .map(|path| ResolvedBinary {
+            path,
+            version: lease.version().into(),
+            sha256: String::new(),
+        })
+}
+
+pub(crate) async fn resolve_js_runtime(
+    custom: Option<&Path>,
+    store: Option<&HelperStore>,
+    install_if_missing: bool,
+) -> (Option<crate::jsruntime::JsRuntime>, Option<HelperLease>) {
+    use crate::jsruntime::{discover_with_managed, RuntimeKind};
+    let mut leases = Vec::new();
+    if let Some(store) = store {
+        for (runtime, kind) in [
+            (RuntimeKind::Deno, HelperKind::Deno),
+            (RuntimeKind::Node, HelperKind::Node),
+            (RuntimeKind::Bun, HelperKind::Bun),
+        ] {
+            if let Ok(Some(lease)) = store.acquire(kind).await {
+                if install_if_missing && custom.is_none() {
+                    store.check_in_background(kind);
+                }
+                leases.push((runtime, lease));
+            }
+        }
+    }
+    let paths: Vec<_> = leases
+        .iter()
+        .map(|(runtime, lease)| (*runtime, lease.path()))
+        .collect();
+    let runtime = discover_with_managed(custom, &paths).await;
+    if runtime.is_some() || !install_if_missing {
+        let managed = runtime.as_ref().and_then(|selected| {
+            leases
+                .into_iter()
+                .find_map(|(_, lease)| (lease.path() == selected.path()).then_some(lease))
+        });
+        return (runtime, managed);
+    }
+    drop(leases);
+    if let Some(store) = store {
+        match store.ensure(HelperKind::Node, true).await {
+            Ok(Some(lease)) => {
+                let runtime = crate::jsruntime::discover(None, Some(&lease.path())).await;
+                return (runtime, Some(lease));
+            }
+            Err(error) => tracing::warn!(%error, "managed Node.js LTS is unavailable"),
+            Ok(None) => {}
+        }
+    }
+    (None, None)
+}
+
+pub async fn discover_gallery_dl(
+    path: Option<&Path>,
+    expected_sha256: Option<&str>,
+) -> Result<ResolvedBinary, MediaError> {
+    resolve(GALLERY_DL, path, None, expected_sha256)
+        .await?
+        .ok_or(MediaError::BinaryNotFound {
+            tool: GALLERY_DL.name,
+        })
 }
 
 /// Resolves yt-dlp without looking up FFmpeg or FFprobe.
@@ -148,7 +358,7 @@ async fn resolve_ffmpeg_tools(
     Ok((ffmpeg, ffprobe))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Tool {
     name: &'static str,
     version_flag: &'static str,
@@ -171,6 +381,10 @@ const FFMPEG: Tool = Tool {
 const FFPROBE: Tool = Tool {
     name: "ffprobe",
     version_flag: "-version",
+};
+const GALLERY_DL: Tool = Tool {
+    name: "gallery-dl",
+    version_flag: "--version",
 };
 
 async fn resolve(
@@ -228,6 +442,12 @@ async fn inspect_binary(
             kind: "version",
         })?
         .to_owned();
+    if tool == GALLERY_DL && semver::Version::parse(&version).is_err() {
+        return Err(MediaError::InvalidToolOutput {
+            tool: tool.name,
+            kind: "version",
+        });
+    }
     Ok(ResolvedBinary {
         path: path.to_owned(),
         version,
@@ -245,7 +465,10 @@ fn search_path(executable: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn canonical_binary(tool: &'static str, path: &Path) -> Result<PathBuf, MediaError> {
+pub(crate) async fn canonical_binary(
+    tool: &'static str,
+    path: &Path,
+) -> Result<PathBuf, MediaError> {
     let invalid = |path: &Path, reason| MediaError::InvalidBinary {
         tool,
         path: path.to_owned(),
@@ -302,7 +525,7 @@ fn validate_checksum(tool: &'static str, expected: &str) -> Result<(), MediaErro
     }
 }
 
-async fn verify_sha256(
+pub(crate) async fn verify_sha256(
     tool: &'static str,
     path: &Path,
     expected: Option<&str>,

@@ -1,11 +1,12 @@
-use super::cleanup_empty_dirs;
+use super::claims::path_key;
 use crate::{
-    storage::{is_link, open_regular_file, validate_output},
+    ownership::{cleanup_created_dirs, create_payload_dirs, PayloadFiles, PayloadRecord},
+    storage::{open_regular_file, payload_identity, validate_output, FileIdentity},
     TorrentError, TorrentMetadata,
 };
 use slipstream_protocol::PathSecurityError;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
@@ -14,26 +15,31 @@ use uuid::Uuid;
 pub(super) fn move_files(
     old_dir: PathBuf,
     target_dir: PathBuf,
+    bases: (PathBuf, PathBuf),
     metadata: &TorrentMetadata,
     target_paths: &[PathBuf],
+    selected: Option<&[usize]>,
+    files: PayloadFiles,
 ) -> Result<Relocation, TorrentError> {
     let mut relocation = Relocation {
         old_dir,
         target_dir,
+        bases,
         moved: Vec::new(),
+        files,
     };
-    for ((spec, src), dst) in metadata
+    for (index, ((spec, src), dst)) in metadata
         .file_specs
         .iter()
         .zip(&metadata.resolved_paths)
         .zip(target_paths)
+        .enumerate()
     {
-        if spec.is_padding {
+        if spec.is_padding || selected.is_some_and(|s| s.binary_search(&index).is_err()) {
             continue;
         }
-        match move_payload(&relocation.old_dir, src, &relocation.target_dir, dst) {
-            Ok(true) => relocation.moved.push((src.clone(), dst.clone())),
-            Ok(false) => {}
+        match relocation.move_registered(src, dst) {
+            Ok(()) => {}
             Err(error) => return Err(relocation.rollback(error)),
         }
     }
@@ -43,18 +49,75 @@ pub(super) fn move_files(
 pub(super) struct Relocation {
     old_dir: PathBuf,
     target_dir: PathBuf,
-    moved: Vec<(PathBuf, PathBuf)>,
+    bases: (PathBuf, PathBuf),
+    moved: Vec<(PathBuf, PathBuf, PayloadRecord)>,
+    files: PayloadFiles,
 }
 
 impl Relocation {
+    fn move_registered(&mut self, src: &Path, dst: &Path) -> Result<(), TorrentError> {
+        let src_key = path_key(src)?;
+        let record = self
+            .files
+            .lock()
+            .files
+            .get(&src_key)
+            .map(|file| file.record);
+        let target = (
+            self.target_dir.as_path(),
+            self.bases.1.as_path(),
+            &self.files,
+        );
+        if let Some(moved) = move_payload(&self.old_dir, src, target, dst, record)? {
+            self.moved.push((src.to_owned(), dst.to_owned(), moved));
+            self.record_move(&src_key, dst, moved)?;
+        }
+        Ok(())
+    }
+
+    fn record_move(
+        &self,
+        previous_key: &Path,
+        new: &Path,
+        record: PayloadRecord,
+    ) -> Result<(), TorrentError> {
+        let key = path_key(new)?;
+        verify_identity(new, record.identity)?;
+        let mut state = self.files.lock();
+        let mut file = state
+            .files
+            .remove(previous_key)
+            .ok_or_else(|| replaced(new))?;
+        file.record = record;
+        state.files.insert(key, file);
+        Ok(())
+    }
+
     pub(super) fn rollback(self, original: TorrentError) -> TorrentError {
         let mut errors = Vec::new();
-        for (src, dst) in self.moved.into_iter().rev() {
-            match move_payload(&self.target_dir, &dst, &self.old_dir, &src) {
+        for (src, dst, record) in self.moved.iter().rev() {
+            match (|| -> Result<bool, TorrentError> {
+                let key = path_key(dst)?;
+                let Some(restored) = move_payload(
+                    &self.target_dir,
+                    dst,
+                    (&self.old_dir, &self.bases.0, &self.files),
+                    src,
+                    Some(*record),
+                )?
+                else {
+                    return Ok(false);
+                };
+                self.record_move(&key, src, restored)?;
+                Ok(true)
+            })() {
                 Ok(true) => {}
                 Ok(false) => errors.push(format!("{} disappeared", dst.display())),
                 Err(error) => errors.push(format!("{}: {error}", dst.display())),
             }
+        }
+        if let Err(error) = cleanup_created_dirs(&self.bases.1, &self.files) {
+            errors.push(error.to_string());
         }
         if errors.is_empty() {
             original
@@ -67,10 +130,7 @@ impl Relocation {
     }
 
     pub(super) fn cleanup(self) {
-        if let Err(error) = cleanup_empty_dirs(
-            &self.old_dir,
-            self.moved.iter().map(|(src, _)| src.as_path()),
-        ) {
+        if let Err(error) = cleanup_created_dirs(&self.bases.0, &self.files) {
             tracing::debug!(%error, "could not clean up old storage directories");
         }
     }
@@ -79,9 +139,11 @@ impl Relocation {
 fn move_payload(
     src_root: &Path,
     src: &Path,
-    dst_root: &Path,
+    target: (&Path, &Path, &PayloadFiles),
     dst: &Path,
-) -> Result<bool, TorrentError> {
+    record: Option<PayloadRecord>,
+) -> Result<Option<PayloadRecord>, TorrentError> {
+    let (dst_root, dst_base, files) = target;
     validate_output(src_root, src)?;
     let parent = dst.parent().ok_or(PathSecurityError::EscapesBaseDir)?;
     validate_output(dst_root, parent)?;
@@ -97,61 +159,95 @@ fn move_payload(
         Err(error) => return Err(error.into()),
     }
     validate_output(dst_root, dst)?;
-    let src_metadata = match fs::symlink_metadata(src) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let source = match open_regular_file(src) {
+        Ok(file) => file,
+        Err(TorrentError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    if is_link(&src_metadata) || !src_metadata.is_file() {
-        return Err(PathSecurityError::EscapesBaseDir.into());
-    }
-    fs::create_dir_all(parent)?;
+    let identity = payload_identity(&source)?;
+    let mut record = record
+        .filter(|record| record.identity == identity)
+        .ok_or_else(|| replaced(src))?;
+    create_payload_dirs(parent, dst_base, files)?;
     validate_output(dst_root, dst)?;
     match rename_noreplace(src, dst) {
-        Ok(()) => {}
+        Ok(()) => record.identity = published_identity(dst, identity)?,
         Err(error)
             if error.kind() == ErrorKind::CrossesDevices
                 || (cfg!(windows) && error.raw_os_error() == Some(17)) =>
         {
-            copy_then_remove(src, dst, src_metadata.len())?;
+            record.identity = copy_then_remove(src, dst, &source, source.metadata()?.len())?;
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(true)
+    Ok(Some(record))
 }
 
-fn copy_then_remove(src: &Path, dst: &Path, expected_len: u64) -> Result<(), TorrentError> {
-    let mut input = open_regular_file(src)?.take(expected_len.saturating_add(1));
+fn replaced(path: &Path) -> TorrentError {
+    TorrentError::InvalidState(format!("torrent payload was replaced: {}", path.display()))
+}
+
+fn verify_identity(path: &Path, expected: FileIdentity) -> Result<(), TorrentError> {
+    if payload_identity(&open_regular_file(path)?)? != expected {
+        return Err(replaced(path));
+    }
+    Ok(())
+}
+
+fn published_identity(path: &Path, original: FileIdentity) -> Result<FileIdentity, TorrentError> {
+    let current = payload_identity(&open_regular_file(path)?)?;
+    if (original.volume, original.index) != (current.volume, current.index) {
+        return Err(replaced(path));
+    }
+    // Windows can reuse a former destination's creation time on rename.
+    Ok(current)
+}
+
+fn copy_then_remove(
+    src: &Path,
+    dst: &Path,
+    source: &File,
+    expected_len: u64,
+) -> Result<FileIdentity, TorrentError> {
+    let source_id = payload_identity(source)?;
+    let mut input = source.take(expected_len.saturating_add(1));
     let temp = dst.with_file_name(format!(".slipstream-move-{}.tmp", Uuid::new_v4()));
     let mut output = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temp)?;
-    let copied = (|| -> io::Result<()> {
+    let copied = (|| -> Result<FileIdentity, TorrentError> {
         if io::copy(&mut input, &mut output)? != expected_len {
-            return Err(io::Error::other(
-                "source length changed during storage move",
-            ));
+            return Err(io::Error::other("source length changed during storage move").into());
         }
-        output.sync_all()
+        output.sync_all()?;
+        let identity = payload_identity(&output)?;
+        rename_noreplace(&temp, dst)?;
+        published_identity(dst, identity)
     })();
-    drop(output);
-    drop(input);
-    if let Err(error) = copied.and_then(|()| rename_noreplace(&temp, dst)) {
-        let _ = fs::remove_file(&temp);
-        return Err(error.into());
-    }
-    let result = fs::symlink_metadata(dst).and_then(|metadata| {
-        if is_link(&metadata) || !metadata.is_file() || metadata.len() != expected_len {
-            return Err(io::Error::other("could not verify copied payload length"));
+    let identity = match copied {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(output);
+            let _ = fs::remove_file(&temp);
+            return Err(error);
         }
-        fs::remove_file(src)
-    });
+    };
+    verify_identity(dst, identity)?;
+    let result = (|| -> Result<(), TorrentError> {
+        if output.metadata()?.len() != expected_len {
+            return Err(io::Error::other("could not verify copied payload length").into());
+        }
+        verify_identity(src, source_id)?;
+        Ok(fs::remove_file(src)?)
+    })();
     if let Err(error) = result {
-        undo_publication(dst, &error)?;
-        return Err(error.into());
+        if verify_identity(dst, identity).is_ok() {
+            undo_publication(dst, &io::Error::other(error.to_string()))?;
+        }
+        return Err(error);
     }
-    Ok(())
+    Ok(identity)
 }
 
 fn undo_publication(dst: &Path, original: &io::Error) -> io::Result<()> {
@@ -194,16 +290,18 @@ mod tests {
         let source = dir.path().join("source");
         let dest = dir.path().join("destination");
         fs::write(&source, b"original payload").unwrap();
-        assert!(copy_then_remove(&source, &dest, 2).is_err());
+        let copy =
+            |length| copy_then_remove(&source, &dest, &open_regular_file(&source).unwrap(), length);
+        assert!(copy(2).is_err());
         assert!(!dest.exists());
         assert_eq!(fs::read(&source).unwrap(), b"original payload");
         fs::write(&dest, b"another file").unwrap();
-        assert!(copy_then_remove(&source, &dest, 16).is_err());
+        assert!(copy(16).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"another file");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         fs::remove_file(&dest).unwrap();
 
-        copy_then_remove(&source, &dest, 16).unwrap();
+        copy(16).unwrap();
         assert!(!source.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"original payload");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

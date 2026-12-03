@@ -1,0 +1,31 @@
+[package]
+name = "slipstream-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+crc32fast = "1"
+csv = "1"
+flate2 = "1"
+hex.workspace = true
+httpdate = "1"
+ipnet = "2"
+rand.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slipstream-protocol = { path = "../protocol" }
+subtle = "2.6"
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = "0.29"

@@ -21,13 +21,13 @@ pub(crate) fn regular_file_length(path: &Path) -> Result<Option<u64>> {
 }
 
 #[cfg(windows)]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x400 != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
@@ -86,6 +86,7 @@ fn file_hashes(
 
 pub(crate) fn prepare_commit(
     record: &Record,
+    mark: bool,
     check: impl Fn() -> Result<()>,
 ) -> Result<Verification> {
     let (part, _) = record.paths()?;
@@ -109,7 +110,9 @@ pub(crate) fn prepare_commit(
     };
     if mismatch.is_none() {
         check()?;
-        mark_of_the_web(&part, &record.source_url, record.referrer.as_deref())?;
+        if mark {
+            mark_of_the_web(&part, &record.source_url, record.referrer.as_deref())?;
+        }
     }
     Ok(Verification {
         digest,
@@ -233,7 +236,7 @@ pub fn numbered_filename(filename: &str, number: usize) -> String {
 }
 
 #[cfg(windows)]
-fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Result<()> {
+pub(crate) fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -283,7 +286,7 @@ fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Result<()> {
+pub(crate) fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Result<()> {
     if overwrite {
         regular_file_length(final_path)?;
         fs::rename(part, final_path)?;

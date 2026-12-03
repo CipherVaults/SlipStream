@@ -1,4 +1,6 @@
 import { ScrollView, TextEdit } from "std-widgets.slint";
+import { PowerSettingsPanel } from "./power_settings.slint";
+import { PowerSettingRow } from "./app_types.slint";
 import { Theme } from "./tokens.slint";
 import {
     PrimaryButton,
@@ -42,7 +44,7 @@ component DialogField inherits VerticalLayout {
     in property <bool> porcelain: false;
 
     spacing: 4px;
-    Text { text: root.label; font-size: 11.5px; color: root.porcelain ? Theme.add-muted : Theme.text-2; }
+    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: Theme.caption-size; color: root.porcelain ? Theme.add-muted : Theme.text-2; }
     @children
 }
 
@@ -80,6 +82,13 @@ export component AddDownloadOverlay inherits Rectangle {
     in property <[TorrentPreviewFileModel]> torrent-preview-files: [];
     in-out property <string> torrent-preview-filter: "";
     in-out property <bool> torrent-start-paused: false;
+    in property <[string]> audio-languages: ["Default audio"];
+    in-out property <int> audio-language-index: 0;
+    in-out property <bool> embed-chapters: false;
+    in-out property <bool> embed-cover: false;
+    in-out property <bool> torrent-prioritize-edges: true;
+    in property <bool> can-preview-zip: false;
+    callback preview-zip();
     in-out property <bool> torrent-sequential: true;
     in-out property <string> save-dir: "";
     in-out property <int> threads-index: 1; // 0=32, 1=16, 2=8, 3=4
@@ -127,7 +136,7 @@ export component AddDownloadOverlay inherits Rectangle {
 
         Rectangle {
             width: 636px;
-            height: 604px;
+            height: Math.min(680px, parent.height - 24px);
             border-radius: 16px;
             background: Theme.add-surface;
             border-width: 1px;
@@ -150,7 +159,7 @@ export component AddDownloadOverlay inherits Rectangle {
                         text: "Add Download";
                         font-family: Theme.font-display;
                         font-size: 16.5px;
-                        font-weight: 700;
+                        font-weight: Theme.bold;
                         color: Theme.add-text;
                         vertical-alignment: center;
                     }
@@ -166,8 +175,9 @@ export component AddDownloadOverlay inherits Rectangle {
                 if root.active-tab != 4 : VerticalLayout {
                     spacing: 5px;
                     Text {
+                        vertical-alignment: center;
                         text: "URL, magnet link, .torrent path, or wildcard pattern";
-                        font-size: 11.5px;
+                        font-size: Theme.caption-size;
                         font-weight: 550;
                         color: Theme.add-muted;
                     }
@@ -189,6 +199,13 @@ export component AddDownloadOverlay inherits Rectangle {
                             porcelain: true;
                             btn-height: 31px;
                             clicked => { root.browse-torrent-clicked(); }
+                        }
+                        if root.can-preview-zip : GhostButton {
+                            label: "Preview ZIP";
+                            porcelain: true;
+                            btn-height: 31px;
+                            enabled: !root.submitting;
+                            clicked => { root.preview-zip(); }
                         }
                         GhostButton {
                             label: root.is-torrent-input
@@ -235,6 +252,8 @@ export component AddDownloadOverlay inherits Rectangle {
                             drop-shadow-color: #0F172A18;
 
                             Text {
+                                min-width: 0px;
+                                overflow: elide;
                                 text: t.label;
                                 font-size: 12px;
                                 font-weight: root.active-tab == t.idx ? 600 : 500;
@@ -252,87 +271,99 @@ export component AddDownloadOverlay inherits Rectangle {
                     }
                 }
 
-                if root.active-tab == 4 : VerticalLayout {
-                    vertical-stretch: 1;
-                    spacing: 10px;
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "Enter one URL or magnet link per line";
-                            color: Theme.add-muted;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        GhostButton {
-                            label: "Import .txt / .ef2…";
-                            porcelain: true;
-                            enabled: !root.submitting;
-                            clicked => { root.batch-import(); }
-                        }
-                    }
-                    TextEdit {
-                        vertical-stretch: 1;
-                        text <=> root.batch-text;
-                        read-only: root.submitting;
-                        placeholder-text: "https://example.org/file.zip";
-                        font-family: Theme.font-mono;
-                        font-size: 12px;
-                        edited => { root.batch-edited(); }
-                    }
-                    VerticalLayout {
-                        spacing: 5px;
-                        Text { text: "Save Folder"; font-size: 12px; color: Theme.add-muted; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            StyledLineEdit {
-                                horizontal-stretch: 1;
-                                porcelain: true;
-                                mono: true;
-                                read-only: root.submitting;
-                                text <=> root.batch-save-dir;
-                                placeholder: "Use the category or default folder";
-                            }
-                            GhostButton {
-                                label: "Browse";
-                                porcelain: true;
-                                enabled: !root.submitting;
-                                clicked => { root.browse-save-dir-clicked(); }
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 16px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 5px;
-                            Text { text: "Category"; font-size: 12px; color: Theme.add-muted; }
-                            StyledSelect {
-                                porcelain: true;
-                                enabled: !root.submitting;
-                                options: root.category-options;
-                                current-index <=> root.batch-category-index;
-                                current-value: root.category-options[root.batch-category-index];
-                            }
-                        }
-                        PillSwitch {
-                            checked <=> root.batch-start-paused;
-                            enabled: !root.submitting;
-                            label: "Start Paused";
-                            porcelain: true;
-                        }
-                    }
-                }
-
                 // Scrollable body
-                if root.active-tab != 4 : ScrollView {
+                Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
+
+                    body-scroll := ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
 
                     VerticalLayout {
-                        alignment: start;
+                        alignment: root.active-tab == 4 ? stretch : start;
+                        min-height: root.active-tab == 4 ? body-scroll.visible-height : 0px;
                         spacing: 11px;
                         padding-right: 4px;
+
+                        if root.active-tab == 4 : VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Enter one URL or magnet link per line";
+                                    color: Theme.add-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                GhostButton {
+                                    label: "Import .txt / .ef2…";
+                                    porcelain: true;
+                                    enabled: !root.submitting;
+                                    clicked => { root.batch-import(); }
+                                }
+                            }
+                            TextEdit {
+                                vertical-stretch: 1;
+                                min-height: 160px;
+                                text <=> root.batch-text;
+                                read-only: root.submitting;
+                                placeholder-text: "https://example.org/file.zip";
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                edited => { root.batch-edited(); }
+                            }
+                            VerticalLayout {
+                                spacing: 5px;
+                                Text { vertical-alignment: center; text: "Save Folder"; font-size: 12px; color: Theme.add-muted; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    StyledLineEdit {
+                                        horizontal-stretch: 1;
+                                        porcelain: true;
+                                        mono: true;
+                                        read-only: root.submitting;
+                                        text <=> root.batch-save-dir;
+                                        placeholder: "Use the category or default folder";
+                                    }
+                                    GhostButton {
+                                        label: "Browse";
+                                        porcelain: true;
+                                        enabled: !root.submitting;
+                                        clicked => { root.browse-save-dir-clicked(); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    Text { vertical-alignment: center; text: "Category"; font-size: 12px; color: Theme.add-muted; }
+                                    StyledSelect {
+                                        porcelain: true;
+                                        enabled: !root.submitting;
+                                        options: root.category-options;
+                                        current-index <=> root.batch-category-index;
+                                        current-value: root.category-options[root.batch-category-index];
+                                    }
+                                }
+                                PillSwitch {
+                                    checked <=> root.batch-start-paused;
+                                    enabled: !root.submitting;
+                                    label: "Start Paused";
+                                    porcelain: true;
+                                }
+                            }
+                        }
+
+                        if root.active-tab != 4 : VerticalLayout {
+                            alignment: start;
+                            spacing: 11px;
 
                         // Probe header summary
                         if root.has-probe : Rectangle {
@@ -358,6 +389,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                     alignment: center;
                                     spacing: 3px;
                                     Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.probe-title;
                                         font-size: 13px;
                                         font-weight: 600;
@@ -365,8 +398,10 @@ export component AddDownloadOverlay inherits Rectangle {
                                         overflow: elide;
                                     }
                                     Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.probe-meta;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.add-muted;
                                         overflow: elide;
                                     }
@@ -386,6 +421,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                 padding-left: 11px;
                                 padding-right: 11px;
                                 Text {
+                                    min-width: 0px;
+                                    overflow: elide;
                                     text: "Wildcard batch ready: " + root.batch-preview-count + " files will be queued in parallel.";
                                     font-size: 12px;
                                     font-weight: 550;
@@ -410,6 +447,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     Text {
+                                        min-width: 0px;
+                                        overflow: elide;
                                         horizontal-stretch: 1;
                                         text: "Playlist Items (" + root.playlist-selected-count + "/" + root.playlist-count + ")";
                                         font-size: 12px;
@@ -471,6 +510,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                                     toggled(_) => { root.playlist-item-toggled(item.index); }
                                                 }
                                                 Text {
+                                                    overflow: elide;
                                                     width: 24px;
                                                     text: item.index + ".";
                                                     font-family: Theme.font-mono;
@@ -479,6 +519,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                                     vertical-alignment: center;
                                                 }
                                                 Text {
+                                                    min-width: 0px;
                                                     horizontal-stretch: 1;
                                                     text: item.title;
                                                     font-size: 12px;
@@ -487,6 +528,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                                     vertical-alignment: center;
                                                 }
                                                 Text {
+                                                    min-width: 0px;
+                                                    overflow: elide;
                                                     text: item.duration-text;
                                                     font-family: Theme.font-mono;
                                                     font-size: 11px;
@@ -511,7 +554,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 Text {
                                     horizontal-stretch: 1;
                                     text: "Mirrors (one URL per line or comma-separated)";
-                                    font-size: 11.5px;
+                                    font-size: Theme.caption-size;
                                     color: Theme.add-muted;
                                     vertical-alignment: center;
                                 }
@@ -533,19 +576,19 @@ export component AddDownloadOverlay inherits Rectangle {
                         }
 
                         if root.active-tab == 1 || (root.has-probe && !root.is-direct-http && root.active-tab <= 2) : HorizontalLayout {
-                            alignment: start;
+                            alignment: stretch;
                             spacing: 8px;
                             DialogField {
                                 width: 85px;
-                                label: "Clip Start (s)";
+                                label: "Start (s)";
                                 porcelain: true;
-                                StyledLineEdit { porcelain: true; text <=> root.media-clip-start; placeholder: "Optional"; }
+                                StyledLineEdit { porcelain: true; mono: true; text <=> root.media-clip-start; placeholder: "Optional"; }
                             }
                             DialogField {
                                 width: 85px;
-                                label: "Clip End (s)";
+                                label: "End (s)";
                                 porcelain: true;
-                                StyledLineEdit { porcelain: true; text <=> root.media-clip-end; placeholder: "Optional"; }
+                                StyledLineEdit { porcelain: true; mono: true; text <=> root.media-clip-end; placeholder: "Optional"; }
                             }
                             DialogField {
                                 horizontal-stretch: 1;
@@ -561,6 +604,21 @@ export component AddDownloadOverlay inherits Rectangle {
                                 checked <=> root.media-split-chapters;
                             }
                         }
+                        if root.has-probe && (root.active-tab == 0 || root.active-tab == 1) : DialogField {
+                            label: "Audio language";
+                            StyledSelect {
+                                porcelain: true;
+                                options: root.audio-languages;
+                                current-index <=> root.audio-language-index;
+                                current-value: self.options[root.audio-language-index];
+                            }
+                        }
+                        if !root.is-direct-http && (root.active-tab == 0 || root.active-tab == 1) : HorizontalLayout {
+                            spacing: 8px;
+                            CheckBoxRow { horizontal-stretch: 1; porcelain: true; label: "Embed chapters"; checked <=> root.embed-chapters; }
+                            CheckBoxRow { horizontal-stretch: 1; porcelain: true; label: "Embed cover thumbnail"; checked <=> root.embed-cover; }
+                        }
+
 
                         // Tab 0: Video options
                         if root.active-tab == 0 : VerticalLayout {
@@ -592,8 +650,9 @@ export component AddDownloadOverlay inherits Rectangle {
                             if root.has-probe && root.format-options.length > 0 : VerticalLayout {
                                 spacing: 5px;
                                 Text {
+                                    vertical-alignment: center;
                                     text: "Video Format";
-                                    font-size: 11.5px;
+                                    font-size: Theme.caption-size;
                                     font-weight: 600;
                                     color: Theme.add-muted;
                                 }
@@ -611,6 +670,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                         padding-right: 11px;
                                         spacing: 8px;
                                         Text {
+                                            min-width: 0px;
                                             horizontal-stretch: 1;
                                             text: fmt.title;
                                             font-size: 12.5px;
@@ -620,9 +680,11 @@ export component AddDownloadOverlay inherits Rectangle {
                                             overflow: elide;
                                         }
                                         Text {
+                                            min-width: 0px;
+                                            overflow: elide;
                                             text: fmt.detail;
                                             font-family: Theme.font-mono;
-                                            font-size: 11.5px;
+                                            font-size: Theme.caption-size;
                                             color: Theme.add-muted;
                                             vertical-alignment: center;
                                         }
@@ -677,8 +739,9 @@ export component AddDownloadOverlay inherits Rectangle {
                         if root.active-tab == 1 : VerticalLayout {
                             spacing: 8px;
                             Text {
+                                vertical-alignment: center;
                                 text: "Audio Extraction Preset";
-                                font-size: 11.5px;
+                                font-size: Theme.caption-size;
                                 font-weight: 600;
                                 color: Theme.add-muted;
                             }
@@ -688,6 +751,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 { idx: 2, label: "Opus 160 kbps", detail: "Modern transparent compression" },
                                 { idx: 3, label: "FLAC", detail: "Lossless archive" },
                                 { idx: 4, label: "WAV", detail: "Uncompressed PCM" },
+                                { idx: 5, label: "Original", detail: "Keep the source audio codec" },
                             ] : Rectangle {
                                 height: 34px;
                                 border-radius: 8px;
@@ -703,6 +767,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                     padding-left: 11px;
                                     padding-right: 11px;
                                     Text {
+                                        min-width: 0px;
+                                        overflow: elide;
                                         horizontal-stretch: 1;
                                         text: preset.label;
                                         font-size: 12.5px;
@@ -711,8 +777,10 @@ export component AddDownloadOverlay inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     Text {
+                                        min-width: 0px;
+                                        overflow: elide;
                                         text: preset.detail;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.add-muted;
                                         vertical-alignment: center;
                                     }
@@ -728,6 +796,7 @@ export component AddDownloadOverlay inherits Rectangle {
                         if root.active-tab == 2 : VerticalLayout {
                             spacing: 6px;
                             if root.subtitles.length == 0 : Text {
+                                vertical-alignment: center;
                                 text: "Probe a video URL first to see available subtitle tracks.";
                                 font-size: 12px;
                                 color: Theme.add-muted;
@@ -763,8 +832,8 @@ export component AddDownloadOverlay inherits Rectangle {
                                 VerticalLayout {
                                     padding: 10px;
                                     spacing: 4px;
-                                    Text { text: "Fetching torrent metadata from peers & DHT..."; color: Theme.add-text; font-weight: 600; }
-                                    Text { text: "Wait for inspection to finish or cancel it to continue."; color: Theme.add-muted; }
+                                    Text { vertical-alignment: center; text: "Fetching torrent metadata from peers & DHT..."; color: Theme.add-text; font-weight: 600; }
+                                    Text { vertical-alignment: center; text: "Wait for inspection to finish or cancel it to continue."; color: Theme.add-muted; }
                                 }
                             }
                             if root.has-torrent-preview : VerticalLayout {
@@ -775,8 +844,10 @@ export component AddDownloadOverlay inherits Rectangle {
                                     VerticalLayout {
                                         padding: 10px;
                                         spacing: 4px;
-                                        Text { text: root.torrent-preview-name; color: Theme.add-text; font-weight: 650; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; text: root.torrent-preview-name; color: Theme.add-text; font-weight: Theme.semibold; overflow: elide; }
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
                                             text: root.torrent-preview-meta + "  •  " + root.torrent-preview-trackers
                                                 + (root.torrent-preview-trackers == 1 ? " tracker" : " trackers");
                                             color: Theme.add-muted;
@@ -797,33 +868,44 @@ export component AddDownloadOverlay inherits Rectangle {
                                         edited(value) => { root.torrent-preview-filter-edited(value); }
                                     }
                                 }
-                                ScrollView {
-                                    height: Math.clamp(root.torrent-preview-files.length * 26px, 38px, 150px);
-                                    content-width: self.visible-width;
-                                    VerticalLayout {
-                                        alignment: start;
-                                        if root.torrent-preview-files.length == 0 : Text {
-                                            text: "No files match this filter.";
-                                            color: Theme.add-muted;
-                                        }
-                                        for file in root.torrent-preview-files : HorizontalLayout {
-                                            spacing: 8px;
-                                            CheckBoxRow {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                controlled: true;
-                                                porcelain: true;
-                                                checked: file.checked;
-                                                label: file.relative-path;
-                                                toggled => { root.torrent-preview-file-toggled(file.index); }
-                                            }
-                                            Text {
-                                                horizontal-stretch: 0;
-                                                min-width: 68px;
-                                                text: file.size-text;
-                                                color: Theme.add-muted;
-                                                horizontal-alignment: right;
+                                Rectangle {
+                                    height: Math.clamp(root.torrent-preview-files.length * 28px, 80px, 168px);
+                                    clip: true;
+                                    ScrollView {
+                                        width: 100%;
+                                        height: 100%;
+                                        content-width: self.visible-width;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            spacing: 2px;
+                                            padding-right: 4px;
+                                            if root.torrent-preview-files.length == 0 : Text {
                                                 vertical-alignment: center;
+                                                text: "No files match this filter.";
+                                                color: Theme.add-muted;
+                                            }
+                                            for file in root.torrent-preview-files : HorizontalLayout {
+                                                height: 26px;
+                                                spacing: 8px;
+                                                CheckBoxRow {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    controlled: true;
+                                                    porcelain: true;
+                                                    checked: file.checked;
+                                                    label: file.relative-path;
+                                                    toggled => { root.torrent-preview-file-toggled(file.index); }
+                                                }
+                                                Text {
+                                                    overflow: elide;
+                                                    font-family: Theme.font-mono;
+                                                    horizontal-stretch: 0;
+                                                    min-width: 68px;
+                                                    text: file.size-text;
+                                                    color: Theme.add-muted;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
                                             }
                                         }
                                     }
@@ -833,6 +915,11 @@ export component AddDownloadOverlay inherits Rectangle {
                                 checked <=> root.torrent-sequential;
                                 porcelain: true;
                                 label: "Sequential Download (Stream-friendly order)";
+                            }
+                            if root.torrent-sequential : PillSwitch {
+                                checked <=> root.torrent-prioritize-edges;
+                                porcelain: true;
+                                label: "First & last pieces first";
                             }
                             PillSwitch {
                                 checked <=> root.torrent-start-paused;
@@ -867,7 +954,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                         horizontal-stretch: 1;
                                         text <=> root.save-dir;
                                         font-family: Theme.font-mono;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.add-text;
                                         vertical-alignment: center;
                                         single-line: true;
@@ -877,6 +964,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                         porcelain: true;
                                         btn-height: 24px;
                                         pad-x: 8px;
+                                        y: (parent.height - self.height) / 2;
                                         clicked => { root.browse-save-dir-clicked(); }
                                     }
                                 }
@@ -962,12 +1050,16 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
                         }
+                        }
+                    }
                     }
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.add-danger;
                     wrap: word-wrap;
                 }
@@ -980,11 +1072,13 @@ export component AddDownloadOverlay inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
+                        min-width: 0px;
+                        font-family: Theme.font-mono;
                         horizontal-stretch: 1;
                         text: root.active-tab == 4
                             ? root.batch-url-count + (root.batch-url-count == 1 ? " URL detected" : " URLs detected")
                             : root.footer-hint;
-                        font-size: 11.5px;
+                        font-size: Theme.caption-size;
                         color: Theme.add-muted;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1021,7 +1115,7 @@ component SettingsCard inherits Rectangle {
         padding: 11px;
         spacing: 7px;
         alignment: start;
-        Text { text: root.title; font-size: 13px; font-weight: 650; color: Theme.text-1; }
+        Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.title; font-size: 13px; font-weight: Theme.semibold; color: Theme.text-1; }
         @children
     }
 }
@@ -1067,6 +1161,39 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <bool> close-to-tray: true;
     in-out property <bool> auto-defender-scan: true;
     in-out property <bool> monitor-clipboard: false;
+    in-out property <bool> helper-auto: true;
+    in-out property <string> runtime-path: "";
+    in-out property <string> gallery-path: "";
+    in-out property <bool> aria-enabled: false;
+    in-out property <string> aria-port: "6800";
+    in-out property <bool> remote-enabled: false;
+    in-out property <string> remote-address: "127.0.0.1";
+    in-out property <string> remote-port: "6801";
+    in-out property <bool> mark-downloads: true;
+    in property <string> mark-policy: "";
+    in property <string> portable-status: "";
+    in property <string> pair-code: "";
+    in property <string> aria-secret: "";
+    in property <bool> power-busy: false;
+    in property <string> power-notice: "";
+    in property <bool> power-error: false;
+    in property <[PowerSettingRow]> power-rules: [];
+    in property <[PowerSettingRow]> power-learned: [];
+    in property <[PowerSettingRow]> power-helpers: [];
+    in property <[PowerSettingRow]> power-devices: [];
+    in property <[PowerSettingRow]> power-accounts: [];
+    in-out property <int> debrid-provider: 0;
+    in-out property <string> debrid-user: "";
+    in-out property <string> debrid-secret: "";
+    in-out property <string> rule-host: "";
+    in-out property <string> rule-cap: "";
+    in-out property <string> rule-agent: "";
+    in-out property <bool> rule-browser: false;
+    in-out property <string> rule-headers: "";
+    in-out property <string> rule-proxy-url: "";
+    in-out property <int> rule-proxy: 0;
+    callback power-action(string, string);
+    in-out property <bool> click-n-load-enabled: false;
     in-out property <bool> launch-on-startup: false;
     in-out property <bool> launch-minimized: false;
     in-out property <bool> notify-on-complete: true;
@@ -1096,7 +1223,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <[BrowserCardModel]> browsers: [];
     in property <string> browser-notice: "";
     in property <string> browser-error: "";
-    in property <string> about-version: "3.0.0";
+    in property <string> about-version: "4.0.0";
     in property <bool> update-checking: false;
     in property <bool> update-installing: false;
     in property <bool> update-available: false;
@@ -1194,7 +1321,7 @@ export component SettingsOverlay inherits Rectangle {
 
         Rectangle {
             width: 648px;
-            height: root.active-tab == 3
+            height: root.active-tab >= 3
                 ? Math.min(810px, parent.height - 24px)
                 : Math.min(642px, parent.height - 20px);
             border-radius: 16px;
@@ -1219,12 +1346,12 @@ export component SettingsOverlay inherits Rectangle {
                         text: "Settings";
                         font-family: Theme.font-display;
                         font-size: 16.5px;
-                        font-weight: 700;
+                        font-weight: Theme.bold;
                         color: Theme.text-1;
                         vertical-alignment: center;
                     }
                     Rectangle {
-                        width: 354px;
+                        width: 436px;
                         height: 30px;
                         border-radius: 8px;
                         background: Theme.bg-sidebar;
@@ -1239,6 +1366,7 @@ export component SettingsOverlay inherits Rectangle {
                                 { idx: 1, label: "Automation" },
                                 { idx: 2, label: "BitTorrent" },
                                 { idx: 3, label: "Network" },
+                                { idx: 4, label: "Advanced" },
                             ] : Rectangle {
                                 horizontal-stretch: 1;
                                 border-radius: 6px;
@@ -1246,6 +1374,8 @@ export component SettingsOverlay inherits Rectangle {
                                     ? Theme.bg-elevated
                                     : (st-ta.has-hover ? Theme.bg-hover : transparent);
                                 Text {
+                                    min-width: 0px;
+                                    overflow: elide;
                                     text: t.label;
                                     font-size: 12px;
                                     font-weight: root.active-tab == t.idx ? 600 : 500;
@@ -1279,6 +1409,41 @@ export component SettingsOverlay inherits Rectangle {
                         spacing: 12px;
                         padding-right: 6px;
 
+                        if root.active-tab == 4 : PowerSettingsPanel {
+                            helper-auto <=> root.helper-auto;
+                            runtime-path <=> root.runtime-path;
+                            gallery-path <=> root.gallery-path;
+                            aria-enabled <=> root.aria-enabled;
+                            aria-port <=> root.aria-port;
+                            remote-enabled <=> root.remote-enabled;
+                            remote-address <=> root.remote-address;
+                            remote-port <=> root.remote-port;
+                            mark-downloads <=> root.mark-downloads;
+                            mark-policy: root.mark-policy;
+                            portable-status: root.portable-status;
+                            pair-code: root.pair-code;
+                            aria-secret: root.aria-secret;
+                            power-busy: root.power-busy;
+                            power-notice: root.power-notice;
+                            power-error: root.power-error;
+                            power-rules: root.power-rules;
+                            power-learned: root.power-learned;
+                            power-helpers: root.power-helpers;
+                            power-devices: root.power-devices;
+                            power-accounts: root.power-accounts;
+                            debrid-provider <=> root.debrid-provider;
+                            debrid-user <=> root.debrid-user;
+                            debrid-secret <=> root.debrid-secret;
+                            rule-host <=> root.rule-host;
+                            rule-cap <=> root.rule-cap;
+                            rule-agent <=> root.rule-agent;
+                            rule-browser <=> root.rule-browser;
+                            rule-headers <=> root.rule-headers;
+                            rule-proxy-url <=> root.rule-proxy-url;
+                            rule-proxy <=> root.rule-proxy;
+                            power-action(action, id) => { root.power-action(action, id); }
+                        }
+
                         if root.active-tab == 0 : VerticalLayout {
                             alignment: start;
                             spacing: 12px;
@@ -1289,7 +1454,7 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { text: "Theme"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Theme"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledSelect {
                                     options: ["System", "Dark (Graphite)", "Light (Porcelain)"];
                                     current-index <=> root.theme-index;
@@ -1300,7 +1465,7 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { text: "Accent"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Accent"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledSelect {
                                     options: ["Alpine Blue", "Monochrome"];
                                     current-index <=> root.accent-index;
@@ -1312,7 +1477,7 @@ export component SettingsOverlay inherits Rectangle {
                         // Row 2: Default Download Folder
                         VerticalLayout {
                             spacing: 5px;
-                            Text { text: "Default Download Folder"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                            Text { vertical-alignment: center; text: "Default Download Folder"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                             HorizontalLayout {
                                 spacing: 7px;
                                 StyledLineEdit {
@@ -1333,19 +1498,19 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { text: "Default Connections (1-32)"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Default Connections (1-32)"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledLineEdit { mono: true; text <=> root.default-connections; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { text: "Max Concurrent"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Max Concurrent"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledLineEdit { mono: true; text <=> root.max-concurrent; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { text: "Speed Limit (MB/s)"; font-size: 11.5px; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Speed Limit (MB/s)"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledLineEdit { mono: true; text <=> root.speed-limit-mbps; placeholder: "Unlimited"; }
                             }
                         }
@@ -1402,6 +1567,10 @@ export component SettingsOverlay inherits Rectangle {
                                     checked <=> root.monitor-clipboard;
                                     label: "Monitor clipboard for supported download links";
                                 }
+                                PillSwitch {
+                                    checked <=> root.click-n-load-enabled;
+                                    label: "Enable Click’n’Load 2 · 127.0.0.1:9666";
+                                }
                             }
                         }
 
@@ -1415,7 +1584,7 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                 spacing: 7px;
-                                Text { text: "Floating Download Boxes"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                Text { vertical-alignment: center; text: "Floating Download Boxes"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
                                 PillSwitch {
                                     checked <=> root.show-download-dialog;
                                     label: "Show download info / duplicate dialog for browser downloads";
@@ -1473,9 +1642,9 @@ export component SettingsOverlay inherits Rectangle {
                                     { name: "ffprobe", status: root.ffprobe-status-label, tone: root.ffprobe-status-tone, info: root.ffprobe-path },
                                 ] : HorizontalLayout {
                                     spacing: 8px;
-                                    Text { width: 58px; text: tc.name; font-size: 12px; font-weight: 600; color: Theme.text-1; vertical-alignment: center; }
+                                    Text { overflow: elide; width: 58px; text: tc.name; font-size: 12px; font-weight: 600; color: Theme.text-1; vertical-alignment: center; }
                                     PillBadge { text: tc.status; tone: tc.tone; }
-                                    Text { horizontal-stretch: 1; text: tc.info; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.text-3; overflow: elide; vertical-alignment: center; }
+                                    Text { min-width: 0px; horizontal-stretch: 1; text: tc.info; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.text-3; overflow: elide; vertical-alignment: center; }
                                 }
 
                                 HorizontalLayout {
@@ -1484,8 +1653,8 @@ export component SettingsOverlay inherits Rectangle {
                                     StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.ffmpeg-override; placeholder: "Custom ffmpeg.exe path (optional)"; }
                                 }
 
-                                if root.ytdlp-notice != "" : Text { text: root.ytdlp-notice; font-size: 11.5px; color: Theme.green; wrap: word-wrap; }
-                                if root.ytdlp-error != "" : Text { text: root.ytdlp-error; font-size: 11.5px; color: Theme.danger; wrap: word-wrap; }
+                                if root.ytdlp-notice != "" : Text { vertical-alignment: center; min-width: 0px; text: root.ytdlp-notice; font-size: Theme.caption-size; color: Theme.green; wrap: word-wrap; }
+                                if root.ytdlp-error != "" : Text { vertical-alignment: center; min-width: 0px; text: root.ytdlp-error; font-size: Theme.caption-size; color: Theme.danger; wrap: word-wrap; }
                             }
                         }
 
@@ -1499,7 +1668,7 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                 spacing: 7px;
-                                Text { text: "Browser Extension & Native Host"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                Text { vertical-alignment: center; text: "Browser Extension & Native Host"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
 
                                 for br in root.browsers : Rectangle {
                                     height: 36px;
@@ -1514,6 +1683,8 @@ export component SettingsOverlay inherits Rectangle {
                                         spacing: 8px;
 
                                         Text {
+                                            min-width: 0px;
+                                            overflow: elide;
                                             horizontal-stretch: 1;
                                             text: br.name;
                                             font-size: 12px;
@@ -1534,8 +1705,8 @@ export component SettingsOverlay inherits Rectangle {
                                     }
                                 }
 
-                                if root.browser-notice != "" : Text { text: root.browser-notice; font-size: 11.5px; color: Theme.green; wrap: word-wrap; }
-                                if root.browser-error != "" : Text { text: root.browser-error; font-size: 11.5px; color: Theme.danger; wrap: word-wrap; }
+                                if root.browser-notice != "" : Text { vertical-alignment: center; min-width: 0px; text: root.browser-notice; font-size: Theme.caption-size; color: Theme.green; wrap: word-wrap; }
+                                if root.browser-error != "" : Text { vertical-alignment: center; min-width: 0px; text: root.browser-error; font-size: Theme.caption-size; color: Theme.danger; wrap: word-wrap; }
                             }
                         }
 
@@ -1562,12 +1733,16 @@ export component SettingsOverlay inherits Rectangle {
                                         horizontal-stretch: 1;
                                         spacing: 2px;
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                            overflow: elide;
                                             text: "SlipStream v" + root.about-version;
                                             font-size: 12.5px;
-                                            font-weight: 650;
+                                            font-weight: Theme.semibold;
                                             color: Theme.text-1;
                                         }
                                         Text {
+                                            vertical-alignment: center;
                                             text: "By Mohamed Sayed • Publisher: CipherVaults • MIT";
                                             font-size: 11px;
                                             color: Theme.text-3;
@@ -1589,6 +1764,8 @@ export component SettingsOverlay inherits Rectangle {
                                 if root.update-available : HorizontalLayout {
                                     spacing: 8px;
                                     Text {
+                                        min-width: 0px;
+                                        overflow: elide;
                                         horizontal-stretch: 1;
                                         text: "Update available: " + root.update-version-label;
                                         font-size: 12px;
@@ -1617,6 +1794,9 @@ export component SettingsOverlay inherits Rectangle {
                                         }
                                     }
                                     Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
+                                        overflow: elide;
                                         text: root.update-progress-text;
                                         font-family: Theme.font-mono;
                                         font-size: 11px;
@@ -1624,8 +1804,8 @@ export component SettingsOverlay inherits Rectangle {
                                     }
                                 }
 
-                                if root.update-status-text != "" : Text { text: root.update-status-text; font-size: 11.5px; color: Theme.text-2; wrap: word-wrap; }
-                                if root.update-error != "" : Text { text: root.update-error; font-size: 11.5px; color: Theme.danger; wrap: word-wrap; }
+                                if root.update-status-text != "" : Text { vertical-alignment: center; min-width: 0px; text: root.update-status-text; font-size: Theme.caption-size; color: Theme.text-2; wrap: word-wrap; }
+                                if root.update-error != "" : Text { vertical-alignment: center; min-width: 0px; text: root.update-error; font-size: Theme.caption-size; color: Theme.danger; wrap: word-wrap; }
                             }
                         }
                         }
@@ -1645,7 +1825,7 @@ export component SettingsOverlay inherits Rectangle {
                                 VerticalLayout {
                                     padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                     spacing: 8px;
-                                    Text { text: "Snail Mode & Time Scheduler"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                    Text { vertical-alignment: center; text: "Snail Mode & Time Scheduler"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
 
                                     HorizontalLayout {
                                         spacing: 10px;
@@ -1667,7 +1847,7 @@ export component SettingsOverlay inherits Rectangle {
                                         VerticalLayout {
                                             horizontal-stretch: 2;
                                             spacing: 4px;
-                                            Text { text: "Schedule Mode"; font-size: 11px; color: Theme.text-2; }
+                                            Text { vertical-alignment: center; text: "Schedule Mode"; font-size: 11px; color: Theme.text-2; }
                                             StyledSelect {
                                                 options: ["Disabled", "Off-Peak Window", "Snail Window"];
                                                 current-index <=> root.schedule-mode-index;
@@ -1678,19 +1858,19 @@ export component SettingsOverlay inherits Rectangle {
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Start (HH:MM)"; font-size: 11px; color: Theme.text-2; }
+                                            Text { vertical-alignment: center; text: "Start (HH:MM)"; font-size: 11px; color: Theme.text-2; }
                                             StyledLineEdit { mono: true; text <=> root.schedule-start; placeholder: "22:00"; }
                                         }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "End (HH:MM)"; font-size: 11px; color: Theme.text-2; }
+                                            Text { vertical-alignment: center; text: "End (HH:MM)"; font-size: 11px; color: Theme.text-2; }
                                             StyledLineEdit { mono: true; text <=> root.schedule-end; placeholder: "07:00"; }
                                         }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Limit (KiB/s)"; font-size: 11px; color: Theme.text-2; }
+                                            Text { vertical-alignment: center; text: "Limit (KiB/s)"; font-size: 11px; color: Theme.text-2; }
                                             StyledLineEdit { mono: true; text <=> root.schedule-limit-kbps; placeholder: "512"; }
                                         }
                                     }
@@ -1714,7 +1894,7 @@ export component SettingsOverlay inherits Rectangle {
                                 VerticalLayout {
                                     padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                     spacing: 8px;
-                                    Text { text: "Smart Bandwidth Guard (Game / Call Mode)"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                    Text { vertical-alignment: center; text: "Smart Bandwidth Guard (Game / Call Mode)"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
 
                                     HorizontalLayout {
                                         spacing: 10px;
@@ -1731,7 +1911,7 @@ export component SettingsOverlay inherits Rectangle {
                                     }
                                     VerticalLayout {
                                         spacing: 4px;
-                                        Text { text: "Watched processes (comma-separated .exe)"; font-size: 11px; color: Theme.text-2; }
+                                        Text { vertical-alignment: center; text: "Watched processes (comma-separated .exe)"; font-size: 11px; color: Theme.text-2; }
                                         StyledLineEdit {
                                             mono: true;
                                             text <=> root.guard-processes;
@@ -1751,7 +1931,7 @@ export component SettingsOverlay inherits Rectangle {
                                 VerticalLayout {
                                     padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                     spacing: 7px;
-                                    Text { text: "Download Queues & Post-Completion Actions"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                    Text { vertical-alignment: center; text: "Download Queues & Post-Completion Actions"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
 
                                     for q in root.queue-items : Rectangle {
                                         height: 32px;
@@ -1761,7 +1941,7 @@ export component SettingsOverlay inherits Rectangle {
                                         border-color: Theme.border;
                                         HorizontalLayout {
                                             padding-left: 9px; padding-right: 7px; spacing: 8px;
-                                            Text { horizontal-stretch: 1; text: q.name + " (" + q.id + ")"; font-size: 11.5px; font-weight: 600; color: Theme.text-1; vertical-alignment: center; overflow: elide; }
+                                            Text { min-width: 0px; horizontal-stretch: 1; text: q.name + " (" + q.id + ")"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-1; vertical-alignment: center; overflow: elide; }
                                             PillBadge { text: "Max " + q.max-concurrent; tone: 0; y: (parent.height - self.height) / 2; }
                                             PillBadge { text: q.post-action; tone: q.post-action == "None" ? 0 : 1; y: (parent.height - self.height) / 2; }
                                             if q.id != "default" : CircleIconButton {
@@ -1804,7 +1984,7 @@ export component SettingsOverlay inherits Rectangle {
                                 VerticalLayout {
                                     padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                     spacing: 8px;
-                                    Text { text: ".torrent Watch Folders & Safe Archive Auto-Extract"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                    Text { vertical-alignment: center; text: ".torrent Watch Folders & Safe Archive Auto-Extract"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
 
                                     for wf in root.watch-folders : Rectangle {
                                         height: 30px;
@@ -1814,7 +1994,7 @@ export component SettingsOverlay inherits Rectangle {
                                         border-color: Theme.border;
                                         HorizontalLayout {
                                             padding-left: 9px; padding-right: 7px; spacing: 8px;
-                                            Text { horizontal-stretch: 1; text: wf.folder; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; overflow: elide; }
+                                            Text { min-width: 0px; horizontal-stretch: 1; text: wf.folder; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; overflow: elide; }
                                             if wf.delete-after-add : PillBadge { text: "Delete .torrent"; tone: 3; y: (parent.height - self.height) / 2; }
                                             CircleIconButton {
                                                 icon: @image-url("icons/trash-2.svg");
@@ -1878,8 +2058,10 @@ export component SettingsOverlay inherits Rectangle {
                                         }
                                     }
                                     if root.backup-notice != "" : Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.backup-notice;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.green;
                                         wrap: word-wrap;
                                     }
@@ -1975,9 +2157,10 @@ export component SettingsOverlay inherits Rectangle {
                                         StyledLineEdit { text <=> root.bt-vpn-adapter-custom; placeholder: "Windows adapter name"; }
                                     }
                                     Text {
+                                        vertical-alignment: center;
                                         text: "Torrent traffic is blocked when the configured adapter is disconnected.";
                                         wrap: word-wrap;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.text-2;
                                     }
                                 }
@@ -2017,10 +2200,12 @@ export component SettingsOverlay inherits Rectangle {
                                             VerticalLayout {
                                                 horizontal-stretch: 1;
                                                 spacing: 3px;
-                                                Text { text: feed.name; font-size: 12px; font-weight: 650; color: Theme.text-1; overflow: elide; }
-                                                Text { text: feed.feed-url; font-size: 11px; color: Theme.text-2; overflow: elide; }
+                                                Text { vertical-alignment: center; min-width: 0px; text: feed.name; font-size: 12px; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
+                                                Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: feed.feed-url; font-size: 11px; color: Theme.text-2; overflow: elide; }
                                             }
                                             Text {
+                                                min-width: 0px;
+                                                overflow: elide;
                                                 text: "Every " + feed.poll-interval-minutes + " min";
                                                 font-size: 11px;
                                                 color: Theme.text-2;
@@ -2040,6 +2225,8 @@ export component SettingsOverlay inherits Rectangle {
                                             }
                                         }
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
                                             text: (feed.enabled ? (feed.auto-start ? "Auto-start" : "Add paused") : "Disabled")
                                                 + (feed.include-pattern != "" ? "  ·  Include " + feed.include-pattern : "")
                                                 + (feed.exclude-pattern != "" ? "  ·  Exclude " + feed.exclude-pattern : "");
@@ -2048,6 +2235,8 @@ export component SettingsOverlay inherits Rectangle {
                                             overflow: elide;
                                         }
                                         if feed.last-error != "" : Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
                                             text: feed.last-error;
                                             color: Theme.danger;
                                             font-size: 11px;
@@ -2101,8 +2290,10 @@ export component SettingsOverlay inherits Rectangle {
                                     }
                                 }
                                 if root.rss-notice != "" : Text {
+                                    vertical-alignment: center;
+                                    min-width: 0px;
                                     text: root.rss-notice;
-                                    font-size: 11.5px;
+                                    font-size: Theme.caption-size;
                                     color: root.rss-notice-error ? Theme.danger : Theme.text-2;
                                     wrap: char-wrap;
                                 }
@@ -2162,8 +2353,9 @@ export component SettingsOverlay inherits Rectangle {
                                     horizontal-stretch: 1;
                                     title: "Site Logins (DPAPI Vault)";
                                     if root.site-logins.length == 0 : Text {
+                                        vertical-alignment: center;
                                         text: "No site logins saved";
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.text-3;
                                     }
                                     for login in root.site-logins : HorizontalLayout {
@@ -2172,6 +2364,8 @@ export component SettingsOverlay inherits Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             Text {
+                                                vertical-alignment: center;
+                                                min-width: 0px;
                                                 text: login.host-pattern;
                                                 font-size: 12px;
                                                 font-weight: 600;
@@ -2179,6 +2373,8 @@ export component SettingsOverlay inherits Rectangle {
                                                 overflow: elide;
                                             }
                                             Text {
+                                                vertical-alignment: center;
+                                                min-width: 0px;
                                                 text: login.auth-scheme + (login.username == "" ? "" : " · " + login.username)
                                                     + (login.enabled ? "" : " · Disabled");
                                                 font-size: 11px;
@@ -2284,8 +2480,10 @@ export component SettingsOverlay inherits Rectangle {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }
@@ -2305,7 +2503,7 @@ export component SettingsOverlay inherits Rectangle {
                     }
                     PrimaryButton {
                         label: root.saving ? "Saving..." : "Save Settings";
-                        enabled: !root.saving && !root.rss-editing && !root.network-editing;
+                        enabled: !root.saving && !root.rss-editing && !root.network-editing && !root.power-busy;
                         clicked => { root.save-clicked(); }
                     }
                 }
@@ -2317,8 +2515,10 @@ export component SettingsOverlay inherits Rectangle {
 export component SiteGrabberOverlay inherits Rectangle {
     in property <bool> open: false;
     in-out property <string> target-url: "";
-    in-out property <int> depth-index: 0;
-    in-out property <bool> same-origin-only: true;
+    in-out property <int> depth-index: 3;
+    in-out property <bool> hide-pages: true;
+    in-out property <bool> hide-images: false;
+    in-out property <bool> same-origin-only: false;
     in-out property <string> extensions: "";
     in-out property <string> include-pattern: "";
     in-out property <string> exclude-pattern: "";
@@ -2331,6 +2531,8 @@ export component SiteGrabberOverlay inherits Rectangle {
     property <bool> busy: root.scanning || root.enqueuing;
 
     callback scan-clicked();
+    callback import-clicked();
+    callback filters-changed();
     callback select-all-clicked(bool);
     callback toggle-item-clicked(int);
     callback enqueue-selected-clicked();
@@ -2357,10 +2559,10 @@ export component SiteGrabberOverlay inherits Rectangle {
                 HorizontalLayout {
                     Text {
                         horizontal-stretch: 1;
-                        text: "Site Grabber";
+                        text: "Link Grabber";
                         font-family: Theme.font-display;
-                        font-size: 17px;
-                        font-weight: 700;
+                        font-size: Theme.heading-size;
+                        font-weight: Theme.bold;
                         color: Theme.text-1;
                         vertical-alignment: center;
                     }
@@ -2387,7 +2589,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                         width: 180px;
                         label: "Scan depth";
                         StyledSelect {
-                            options: ["0 (This page)", "1 (Follow links)", "2 (Two hops)"];
+                            options: ["0 (This page)", "1", "2", "3 (Default)", "4", "5", "6", "7", "8", "9", "10"];
                             current-index <=> root.depth-index;
                             current-value: self.options[root.depth-index];
                             enabled: !root.busy;
@@ -2426,8 +2628,31 @@ export component SiteGrabberOverlay inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
+                    spacing: 10px;
+                    CheckBoxRow {
+                        label: "Hide web pages";
+                        checked <=> root.hide-pages;
+                        enabled: !root.busy;
+                        toggled => { root.filters-changed(); }
+                    }
+                    CheckBoxRow {
+                        horizontal-stretch: 1;
+                        label: "Hide images located on this web page";
+                        checked <=> root.hide-images;
+                        enabled: !root.busy;
+                        toggled => { root.filters-changed(); }
+                    }
+                    GhostButton {
+                        label: "Import link list";
+                        enabled: !root.busy;
+                        clicked => { root.import-clicked(); }
+                    }
+                }
+                HorizontalLayout {
                     spacing: 7px;
                     Text {
+                        min-width: 0px;
+                        overflow: elide;
                         horizontal-stretch: 1;
                         text: root.scanned-count-text;
                         font-size: 12px;
@@ -2469,16 +2694,16 @@ export component SiteGrabberOverlay inherits Rectangle {
                                         width: 19px;
                                         controlled: true;
                                         checked: item.checked;
-                                        enabled: !root.busy;
+                                        enabled: !root.busy && item.kind != "Already in list";
                                         toggled => { root.toggle-item-clicked(i); }
                                     }
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         min-width: 0px;
                                         spacing: 2px;
-                                        Text { text: item.filename; font-size: 12px; font-weight: 650; color: Theme.text-1; overflow: elide; }
-                                        Text { text: item.url; font-size: 11px; color: Theme.text-2; overflow: elide; }
-                                        Text { text: "From " + item.source-page; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: item.relative-path == "" ? item.filename : item.relative-path; font-size: 12px; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; font-family: Theme.font-mono; text: item.url; font-size: 11px; color: Theme.text-2; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; text: item.package; font-size: 10.5px; color: Theme.text-3; overflow: elide; }
                                     }
                                     PillBadge { text: item.kind; tone: 0; }
                                 }
@@ -2487,9 +2712,11 @@ export component SiteGrabberOverlay inherits Rectangle {
                     }
                 }
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
                     color: Theme.danger;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
@@ -2551,7 +2778,7 @@ export component CreateTorrentOverlay inherits Rectangle {
                         text: "Create .torrent";
                         font-family: Theme.font-display;
                         font-size: 16.5px;
-                        font-weight: 700;
+                        font-weight: Theme.bold;
                         color: Theme.text-1;
                         vertical-alignment: center;
                     }
@@ -2608,9 +2835,10 @@ export component CreateTorrentOverlay inherits Rectangle {
                                     content-height: Math.max(self.visible-height, trackers-input.preferred-height);
 
                                     if root.trackers-text == "" && trackers-input.preedit-text == "" : Text {
+                                        vertical-alignment: center;
                                         text: "One tracker URL per line";
                                         font-family: Theme.font-mono;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.text-3;
                                     }
                                     trackers-input := TextInput {
@@ -2619,7 +2847,7 @@ export component CreateTorrentOverlay inherits Rectangle {
                                         single-line: false;
                                         wrap: char-wrap;
                                         font-family: Theme.font-mono;
-                                        font-size: 11.5px;
+                                        font-size: Theme.caption-size;
                                         color: Theme.text-1;
                                         page-height: parent.visible-height;
                                         accessible-role: text-input;
@@ -2660,8 +2888,10 @@ export component CreateTorrentOverlay inherits Rectangle {
                     }
                 }
                 if root.error-text != "" || root.success-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text != "" ? root.error-text : root.success-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: root.error-text != "" ? Theme.danger : Theme.green;
                     wrap: char-wrap;
                 }
@@ -2739,6 +2969,8 @@ export component CommandPaletteOverlay inherits Rectangle {
                                 padding-right: 10px;
                                 spacing: 8px;
                                 Text {
+                                    min-width: 0px;
+                                    overflow: elide;
                                     horizontal-stretch: 1;
                                     text: act.label;
                                     font-size: 12.5px;
@@ -2795,7 +3027,7 @@ export component RefreshLinkOverlay inherits Rectangle {
                         text: "Refresh Download Address";
                         font-family: Theme.font-display;
                         font-size: 15.5px;
-                        font-weight: 700;
+                        font-weight: Theme.bold;
                         color: Theme.text-1;
                         vertical-alignment: center;
                     }
@@ -2807,6 +3039,8 @@ export component RefreshLinkOverlay inherits Rectangle {
                 }
 
                 Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.filename;
                     font-size: 12px;
                     color: Theme.text-2;
@@ -2821,8 +3055,11 @@ export component RefreshLinkOverlay inherits Rectangle {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    overflow: elide;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                 }
 
@@ -2876,7 +3113,7 @@ export component VerifyShaOverlay inherits Rectangle {
                         text: "Verify SHA-256 Checksum";
                         font-family: Theme.font-display;
                         font-size: 15.5px;
-                        font-weight: 700;
+                        font-weight: Theme.bold;
                         color: Theme.text-1;
                         vertical-alignment: center;
                     }
@@ -2888,6 +3125,8 @@ export component VerifyShaOverlay inherits Rectangle {
                 }
 
                 Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.filename;
                     font-size: 12px;
                     color: Theme.text-2;
@@ -2902,8 +3141,11 @@ export component VerifyShaOverlay inherits Rectangle {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    overflow: elide;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                 }
 

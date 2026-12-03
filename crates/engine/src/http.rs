@@ -1,12 +1,16 @@
+use crate::browserlike::{self, ConnectionModes, HostConnectionMode};
+use crate::hosts::{HostConnection, HostLimits};
+use crate::site_rules::SiteRuleMatcher;
 use crate::{EngineError, EngineProxyConfig, Result};
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE,
-    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE,
-    LAST_MODIFIED, LOCATION, ORIGIN, RANGE, REFERER, RETRY_AFTER, SET_COOKIE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, AUTHORIZATION,
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
+    ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, ORIGIN, PROXY_AUTHORIZATION, RANGE, REFERER,
+    RETRY_AFTER, SET_COOKIE, USER_AGENT,
 };
 use reqwest::{Client, Method, Response, StatusCode, Version};
 use serde::{Deserialize, Serialize};
@@ -62,7 +66,12 @@ impl Validators {
     pub(crate) fn has_strong_etag(&self) -> bool {
         self.etag
             .as_deref()
-            .is_some_and(|tag| tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"'))
+            .and_then(|tag| tag.strip_prefix('"')?.strip_suffix('"'))
+            .is_some_and(|opaque| {
+                opaque
+                    .bytes()
+                    .all(|byte| matches!(byte, 0x21 | 0x23..=0x7e))
+            })
     }
 
     pub(crate) fn if_range(&self) -> Option<&str> {
@@ -121,6 +130,7 @@ fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
 }
 
 pub(crate) struct Metadata {
+    pub url: Url,
     pub total: Option<u64>,
     pub ranges: bool,
     pub validators: Validators,
@@ -128,6 +138,7 @@ pub(crate) struct Metadata {
     pub protocol: &'static str,
     pub response: Option<Response>,
     pub connect_rtt_ms: Option<u32>,
+    pub connection: Option<slipstream_protocol::ObservedConnection>,
 }
 
 #[derive(Clone, Copy)]
@@ -137,17 +148,43 @@ pub(crate) fn connect_rtt_ms(response: &Response) -> Option<u32> {
     response.extensions().get::<ConnectRtt>().map(|rtt| rtt.0)
 }
 
+pub(crate) fn observed_connection(
+    response: &Response,
+) -> Option<slipstream_protocol::ObservedConnection> {
+    use slipstream_protocol::ObservedConnection;
+    response
+        .extensions()
+        .get::<ObservedConnection>()
+        .copied()
+        .or_else(|| {
+            response
+                .remote_addr()
+                .map(|socket| ObservedConnection::Direct(socket.ip()))
+        })
+}
+
 #[derive(Clone)]
 pub(crate) struct Source {
+    pub(crate) browser_cookies: Arc<HashMap<Url, HeaderValue>>,
     pub url: Url,
     pub headers: HeaderMap,
+    credential_scope: url::Origin,
 }
 
 pub(crate) struct Http {
+    pub(crate) config: EngineProxyConfig,
+    pub(crate) rules: Arc<SiteRuleMatcher>,
+    pub(crate) modes: Arc<ConnectionModes>,
+    pub(crate) limits: Arc<HostLimits>,
+    base: RoutedClients,
+    site_clients: Vec<Option<RoutedClients>>,
+    pub(crate) allow_loopback: bool,
+}
+
+struct RoutedClients {
     clients: HttpClients,
     strict_clients: Option<HttpClients>,
     proxy_hosts: Arc<HashSet<String>>,
-    allow_loopback: bool,
 }
 
 struct HttpClients {
@@ -174,6 +211,7 @@ pub(crate) struct FetchProfile {
     pub(crate) http1_only: bool,
     strip_cookies: bool,
     strip_referer: bool,
+    pub(crate) single_connection_mode: bool,
 }
 
 impl FetchProfile {
@@ -222,6 +260,13 @@ impl FetchProfile {
         sent_cookie: bool,
         ipv4_exhausted: bool,
     ) -> Option<Self> {
+        if !sent_cookie
+            && ![COOKIE, REFERER, ORIGIN]
+                .iter()
+                .any(|name| source.headers.contains_key(name))
+        {
+            return None;
+        }
         if !self.ipv4_only && !ipv4_exhausted {
             self.ipv4_only = true;
         } else if !self.strip_cookies && (sent_cookie || source.headers.contains_key(COOKIE)) {
@@ -256,6 +301,9 @@ struct CheckedDns {
 #[derive(Clone)]
 struct SentCookie;
 
+#[derive(Clone)]
+struct ChainCookie(HeaderValue);
+
 impl Resolve for CheckedDns {
     fn resolve(&self, name: Name) -> Resolving {
         let allow_loopback = self.allow_loopback;
@@ -286,6 +334,20 @@ impl Resolve for CheckedDns {
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
+}
+
+pub(crate) fn listing_client(allow_loopback: bool) -> reqwest::Result<Client> {
+    Client::builder()
+        .dns_resolver(Arc::new(CheckedDns {
+            allow_loopback,
+            ipv4_only: false,
+            proxy_hosts: Arc::default(),
+        }))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("SlipStream")
+        .timeout(Duration::from_secs(12))
+        .build()
 }
 
 fn check_ip(ip: IpAddr, allow_loopback: bool) -> Result<()> {
@@ -331,7 +393,12 @@ impl Source {
         let url = validate_download_url(raw, allow_loopback)?;
         let mut headers = self.headers.clone();
         apply_redirect_header_policy(&mut headers, &self.url, &url);
-        Ok(Self { url, headers })
+        Ok(Self {
+            url,
+            headers,
+            credential_scope: self.credential_scope.clone(),
+            browser_cookies: self.browser_cookies.clone(),
+        })
     }
 
     pub(crate) fn new(
@@ -343,44 +410,9 @@ impl Source {
         let url = validate_download_url(raw_url, allow_loopback)?;
         let mut request_headers = HeaderMap::new();
         for (name, value) in headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| EngineError::InvalidRequest("invalid HTTP header name".into()))?;
-            // The engine owns routing, framing, compression and preconditions.
-            if name.as_str().starts_with("if-")
-                || matches!(
-                    name.as_str(),
-                    "host"
-                        | "content-length"
-                        | "transfer-encoding"
-                        | "connection"
-                        | "te"
-                        | "trailer"
-                        | "upgrade"
-                        | "proxy-connection"
-                        | "expect"
-                        | "range"
-                        | "accept-encoding"
-                        | "keep-alive"
-                )
-            {
-                continue;
+            if let Some((name, value)) = parse_request_header(name, value)? {
+                request_headers.insert(name, value);
             }
-            let value = if name == REFERER {
-                if value.trim().is_empty() {
-                    continue;
-                }
-                let sanitized = sanitize_http_url_credentials(value).ok_or_else(|| {
-                    EngineError::InvalidRequest("invalid referer header value".into())
-                })?;
-                HeaderValue::from_str(&sanitized).map_err(|_| {
-                    EngineError::InvalidRequest("invalid referer header value".into())
-                })?
-            } else {
-                HeaderValue::from_str(value).map_err(|_| {
-                    EngineError::InvalidRequest(format!("invalid {name} header value"))
-                })?
-            };
-            request_headers.insert(name, value);
         }
         if let Some(referrer) = referrer.filter(|raw| !raw.trim().is_empty()) {
             let sanitized = sanitize_http_url_credentials(referrer).ok_or_else(|| {
@@ -401,18 +433,89 @@ impl Source {
             .or_insert(HeaderValue::from_static("en-US,en;q=0.9"));
         request_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         Ok(Self {
+            credential_scope: url.origin(),
+            browser_cookies: Arc::default(),
             url,
             headers: request_headers,
         })
     }
+
+    pub(crate) fn follow_page(
+        &self,
+        page: &Response,
+        target: &Url,
+        allow_loopback: bool,
+    ) -> Result<Self> {
+        let mut source = self.for_mirror(target.as_str(), allow_loopback)?;
+        let page_url = page.url();
+        let same_origin = page_url.origin() == target.origin();
+        if same_origin {
+            if let Some(cookie) = page.extensions().get::<ChainCookie>() {
+                source.headers.insert(COOKIE, cookie.0.clone());
+            }
+            merge_redirect_cookies(&mut source.headers, page.headers(), target);
+        }
+        if page_url.scheme() != "https" || target.scheme() == "https" {
+            let referer = if same_origin {
+                sanitize_http_url_credentials(page_url.as_str())
+            } else {
+                Some(format!("{}/", page_url.origin().ascii_serialization()))
+            };
+            if let Some(value) = referer.and_then(|url| HeaderValue::from_str(&url).ok()) {
+                source.headers.insert(REFERER, value);
+            }
+        }
+        Ok(source)
+    }
 }
 
-impl Http {
-    pub(crate) fn new(
-        allow_loopback: bool,
-        timeout: Duration,
-        config: &EngineProxyConfig,
-    ) -> Result<Self> {
+pub(crate) fn parse_request_header(
+    name: &str,
+    value: &str,
+) -> Result<Option<(HeaderName, HeaderValue)>> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| EngineError::InvalidRequest("invalid HTTP header name".into()))?;
+    // The engine owns routing, framing, compression and preconditions.
+    if name.as_str().starts_with("if-")
+        || matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "proxy-connection"
+                | "expect"
+                | "range"
+                | "accept-encoding"
+                | "keep-alive"
+        )
+    {
+        return Ok(None);
+    }
+    let sanitized;
+    let value = if name == REFERER {
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
+        sanitized = sanitize_http_url_credentials(value)
+            .ok_or_else(|| EngineError::InvalidRequest("invalid referer header value".into()))?;
+        sanitized.as_str()
+    } else {
+        value
+    };
+    let mut value = HeaderValue::from_str(value)
+        .map_err(|_| EngineError::InvalidRequest(format!("invalid {name} header value")))?;
+    if matches!(name, AUTHORIZATION | PROXY_AUTHORIZATION | COOKIE) || name == "cookie2" {
+        value.set_sensitive(true);
+    }
+    Ok(Some((name, value)))
+}
+
+impl RoutedClients {
+    fn new(allow_loopback: bool, timeout: Duration, config: &EngineProxyConfig) -> Result<Self> {
         let proxies = config.proxies()?;
         let proxy_hosts = Arc::new(proxies.hosts);
         let build = |ipv4_only, http1_only, proxy_hosts| {
@@ -455,7 +558,6 @@ impl Http {
                 .then(|| client_set(&Arc::default()))
                 .transpose()?,
             proxy_hosts,
-            allow_loopback,
         })
     }
 
@@ -471,12 +573,66 @@ impl Http {
             _ => self.clients.select(profile),
         }
     }
+}
 
-    async fn request(
+#[derive(Clone, Copy)]
+pub(crate) enum RequestMethod<'a> {
+    Head,
+    Get,
+    Form(&'a str),
+}
+
+impl Http {
+    #[cfg(test)]
+    pub(crate) fn new(
+        allow_loopback: bool,
+        timeout: Duration,
+        config: &EngineProxyConfig,
+    ) -> Result<Self> {
+        Self::configured(
+            allow_loopback,
+            timeout,
+            config.clone(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn configured(
+        allow_loopback: bool,
+        timeout: Duration,
+        config: EngineProxyConfig,
+        rules: Arc<SiteRuleMatcher>,
+        modes: Arc<ConnectionModes>,
+        limits: Arc<HostLimits>,
+    ) -> Result<Self> {
+        let base = RoutedClients::new(allow_loopback, timeout, &config)?;
+        let site_clients = rules
+            .rules
+            .iter()
+            .map(|rule| {
+                rule.proxy()
+                    .map(|proxy| RoutedClients::new(allow_loopback, timeout, &proxy))
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            config,
+            rules,
+            modes,
+            limits,
+            base,
+            site_clients,
+            allow_loopback,
+        })
+    }
+
+    pub(crate) async fn request(
         &self,
         source: &Source,
         profile: FetchProfile,
-        method: Method,
+        mut method: RequestMethod<'_>,
         range: Option<(u64, u64)>,
         if_range: Option<&str>,
     ) -> Result<Response> {
@@ -508,20 +664,78 @@ impl Http {
             );
         }
         let mut first_rtt = None;
+        let mut secure_chain = url.scheme() == "https"
+            || headers
+                .get(REFERER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("https://"));
+        let mut allow_site_credentials = url.origin() == source.credential_scope;
         for hop in 0..=10 {
             if profile.ipv4_only && matches!(url.host(), Some(Host::Ipv6(_))) {
                 return Err(EngineError::InvalidRequest(
                     FetchProfile::IPV4_REQUIRED.into(),
                 ));
             }
+            let rule_index = self.rules.find(&url);
+            let route = rule_index
+                .and_then(|i| self.site_clients[i].as_ref())
+                .unwrap_or(&self.base);
+            let host = url.host_str().unwrap_or_default();
+            let rule = rule_index.map(|i| &self.rules.rules[i]);
+            let connection = self
+                .limits
+                .acquire(host, rule.and_then(|rule| rule.max_connections()))
+                .await;
+            let modes = self
+                .modes
+                .get(host)
+                .attempts(rule.is_some_and(|rule| rule.browserlike()));
+            let modes = if profile.single_connection_mode {
+                &modes[..1]
+            } else {
+                modes
+            };
+            let mut scoped = headers.clone();
+            if let Some(rule) = rule {
+                let mut previous = None;
+                for (name, value) in rule.headers(allow_site_credentials) {
+                    if let Some(name) = name {
+                        scoped.remove(&name);
+                        previous = Some(name);
+                    }
+                    if let Some(name) = &previous {
+                        scoped.append(name, value);
+                    }
+                }
+            }
+            let browser_cookie = !profile.strip_cookies
+                && (!secure_chain || url.scheme() == "https")
+                && (hop == 0 || url != source.url)
+                && source.browser_cookies.get(&url).is_some_and(|cookie| {
+                    scoped.insert(COOKIE, cookie.clone());
+                    true
+                });
+            if profile.strip_cookies
+                || secure_chain && url.scheme() == "http" && !source.browser_cookies.is_empty()
+            {
+                scoped.remove(COOKIE);
+                scoped.remove("cookie2");
+            }
+            if profile.strip_referer {
+                scoped.remove(REFERER);
+                scoped.remove(ORIGIN);
+            }
             let started = Instant::now();
             let mut response = self
-                .client(&url, profile)
-                .request(method.clone(), url.clone())
-                .headers(headers.clone())
-                .send()
-                .await
-                .map_err(request_error)?;
+                .send_hop(
+                    route.client(&url, profile),
+                    &url,
+                    &mut scoped,
+                    method,
+                    modes,
+                    profile,
+                )
+                .await?;
             let rtt = *first_rtt.get_or_insert_with(|| {
                 u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
             });
@@ -533,9 +747,18 @@ impl Http {
                     | StatusCode::TEMPORARY_REDIRECT
                     | StatusCode::PERMANENT_REDIRECT
             ) {
+                if !route.proxy_hosts.is_empty() {
+                    response
+                        .extensions_mut()
+                        .insert(slipstream_protocol::ObservedConnection::Proxy);
+                }
                 response.extensions_mut().insert(ConnectRtt(rtt));
-                if response.status() == StatusCode::FORBIDDEN && headers.contains_key(COOKIE) {
+                response.extensions_mut().insert(connection);
+                if response.status() == StatusCode::FORBIDDEN && scoped.contains_key(COOKIE) {
                     response.extensions_mut().insert(SentCookie);
+                }
+                if let Some(cookie) = scoped.get(COOKIE).cloned() {
+                    response.extensions_mut().insert(ChainCookie(cookie));
                 }
                 return Ok(response);
             }
@@ -550,13 +773,80 @@ impl Http {
                     "missing or invalid redirect location",
                 ))?;
             let next = validate_redirect_target(&url, location, self.allow_loopback)?;
+            if matches!(method, RequestMethod::Form(_)) {
+                if matches!(
+                    response.status(),
+                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    return Err(EngineError::InvalidResponse(
+                        "redirect would repeat form POST",
+                    ));
+                } else {
+                    method = RequestMethod::Get;
+                    headers.remove(CONTENT_TYPE);
+                }
+            }
             if !profile.strip_cookies && url.origin() == next.origin() {
+                if !browser_cookie {
+                    if let Some(cookie) = scoped.get(COOKIE).cloned() {
+                        headers.insert(COOKIE, cookie);
+                    }
+                }
                 merge_redirect_cookies(&mut headers, response.headers(), &next);
+            } else if url.origin() != next.origin() {
+                allow_site_credentials = false;
             }
             apply_redirect_header_policy(&mut headers, &url, &next);
+            secure_chain |= next.scheme() == "https";
             url = next;
         }
         unreachable!("request loop returns after its final hop")
+    }
+
+    async fn send_hop(
+        &self,
+        client: &Client,
+        url: &Url,
+        headers: &mut HeaderMap,
+        method: RequestMethod<'_>,
+        modes: &[HostConnectionMode],
+        profile: FetchProfile,
+    ) -> Result<Response> {
+        for (index, &mode) in modes.iter().enumerate() {
+            let actual_method = match method {
+                RequestMethod::Head => Method::HEAD,
+                RequestMethod::Get => Method::GET,
+                RequestMethod::Form(_) => Method::POST,
+            };
+            let mut wire_headers = mode.headers(headers, url);
+            if matches!(method, RequestMethod::Form(_)) {
+                wire_headers.remove(CONTENT_TYPE);
+            }
+            let mut request = client
+                .request(actual_method, url.clone())
+                .headers(wire_headers);
+            if let RequestMethod::Form(body) = method {
+                request = request
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.to_owned());
+            }
+            let response = request.send().await.map_err(request_error)?;
+            if !browserlike::is_refusal(&response) {
+                if response.status().is_success() || response.status().is_redirection() {
+                    self.modes
+                        .remember(url.host_str().unwrap_or_default(), mode);
+                }
+                return Ok(response);
+            }
+            // A POST is counted and retried by the resolver to bound duplicate submissions.
+            if index + 1 == modes.len() || matches!(method, RequestMethod::Form(_)) {
+                return Ok(response);
+            }
+            if !profile.strip_cookies {
+                merge_redirect_cookies(headers, response.headers(), url);
+            }
+        }
+        unreachable!("each connection mode has at least one attempt")
     }
 
     pub(crate) async fn probe(
@@ -567,9 +857,10 @@ impl Http {
     ) -> Result<Metadata> {
         let mut head_name = None;
         let mut initial_rtt = None;
+        let mut page_hint = false;
         if mode == ProbeMode::HeadThenRange {
             let head = match self
-                .request(source, profile, Method::HEAD, None, None)
+                .request(source, profile, RequestMethod::Head, None, None)
                 .await
             {
                 Ok(response) => Some(response),
@@ -583,8 +874,21 @@ impl Http {
                 Err(error) => return Err(error),
             };
             initial_rtt = head.as_ref().and_then(connect_rtt_ms);
+            if let Some(head) = &head {
+                page_hint = is_html(head);
+                if matches!(
+                    head.status(),
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                ) && !browserlike::is_refusal(head)
+                {
+                    return Err(status_error(head));
+                }
+            }
             if let Some(response) = head.filter(|response| {
-                response.status() == StatusCode::OK && ensure_identity(response).is_ok()
+                response.status() == StatusCode::OK
+                    && ensure_identity(response).is_ok()
+                    && !is_html(response)
+                    && !browserlike::is_refusal(response)
             }) {
                 head_name = filename(&response)?;
                 let total = length(&response)?;
@@ -601,6 +905,7 @@ impl Http {
                     });
                 if total == Some(0) || (total.is_some() && range_hint) {
                     return Ok(Metadata {
+                        url: response.url().clone(),
                         total,
                         ranges: range_hint,
                         validators: Validators::from_response(&response),
@@ -608,20 +913,33 @@ impl Http {
                         protocol: protocol(&response),
                         response: None,
                         connect_rtt_ms: initial_rtt,
+                        connection: observed_connection(&response),
                     });
                 }
             }
         }
 
-        if mode != ProbeMode::Full {
+        if mode != ProbeMode::Full && !page_hint {
             let response = self
-                .request(source, profile, Method::GET, Some((0, 0)), None)
+                .request(source, profile, RequestMethod::Get, Some((0, 0)), None)
                 .await?;
             initial_rtt = initial_rtt.or_else(|| connect_rtt_ms(&response));
+            if browserlike::is_refusal(&response)
+                && !matches!(
+                    response.status(),
+                    StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED
+                )
+            {
+                return Err(status_error(&response));
+            }
             let total = match response.status() {
                 StatusCode::PARTIAL_CONTENT => {
                     ensure_identity(&response)?;
-                    content_range(&response, 0, 0)?
+                    if is_html(&response) {
+                        None
+                    } else {
+                        content_range(&response, 0, 0)?
+                    }
                 }
                 StatusCode::OK if !response.headers().contains_key(CONTENT_RANGE) => {
                     return full_metadata(response, head_name, initial_rtt);
@@ -641,6 +959,7 @@ impl Http {
             };
             if total.is_some() {
                 return Ok(Metadata {
+                    url: response.url().clone(),
                     total,
                     ranges: true,
                     validators: Validators::from_response(&response),
@@ -648,11 +967,12 @@ impl Http {
                     protocol: protocol(&response),
                     response: None,
                     connect_rtt_ms: initial_rtt,
+                    connection: observed_connection(&response),
                 });
             }
         }
         let response = self
-            .request(source, profile, Method::GET, None, None)
+            .request(source, profile, RequestMethod::Get, None, None)
             .await?;
         full_metadata(response, head_name, initial_rtt)
     }
@@ -675,8 +995,11 @@ impl Http {
             None
         };
         let response = self
-            .request(source, profile, Method::GET, range, if_range)
+            .request(source, profile, RequestMethod::Get, range, if_range)
             .await?;
+        if browserlike::is_refusal(&response) && response.status().is_success() {
+            return Err(status_error(&response));
+        }
         if let Some((start, last)) = range {
             match response.status() {
                 StatusCode::OK | StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -876,6 +1199,30 @@ pub(crate) fn protocol(response: &Response) -> &'static str {
     }
 }
 
+pub(crate) fn is_html(response: &Response) -> bool {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let mime = value.split(';').next().unwrap_or_default().trim();
+            mime.eq_ignore_ascii_case("text/html")
+                || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+        && !response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("attachment")
+            })
+}
+
 fn length(response: &Response) -> Result<Option<u64>> {
     response
         .headers()
@@ -892,6 +1239,9 @@ fn length(response: &Response) -> Result<Option<u64>> {
 }
 
 fn full_length(response: &Response) -> Result<Option<u64>> {
+    if browserlike::is_refusal(response) && response.status().is_success() {
+        return Err(status_error(response));
+    }
     match response.status() {
         StatusCode::OK if !response.headers().contains_key(CONTENT_RANGE) => {
             if ContentCoding::from_response(response)? == ContentCoding::Identity {
@@ -917,24 +1267,30 @@ fn full_length(response: &Response) -> Result<Option<u64>> {
     }
 }
 
-fn full_metadata(
+pub(crate) fn full_metadata(
     response: Response,
     head_name: Option<String>,
     initial_rtt: Option<u32>,
 ) -> Result<Metadata> {
     Ok(Metadata {
+        url: response.url().clone(),
         total: full_length(&response)?,
         ranges: false,
         validators: Validators::from_response(&response),
         filename: filename(&response)?.or(head_name),
         protocol: protocol(&response),
         connect_rtt_ms: initial_rtt.or_else(|| connect_rtt_ms(&response)),
+        connection: observed_connection(&response),
         response: Some(response),
     })
 }
 
-fn status_error(response: &Response) -> EngineError {
-    let status = response.status();
+pub(crate) fn status_error(response: &Response) -> EngineError {
+    let status = if response.status().is_success() && browserlike::is_refusal(response) {
+        StatusCode::FORBIDDEN
+    } else {
+        response.status()
+    };
     let retry_after = if matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -951,6 +1307,7 @@ fn status_error(response: &Response) -> EngineError {
         status,
         retry_after,
         sent_cookie: response.extensions().get::<SentCookie>().is_some(),
+        host: response.url().host_str().unwrap_or_default().into(),
     }
 }
 
@@ -995,11 +1352,26 @@ impl ContentCoding {
         Err(EngineError::InvalidResponse("unsupported Content-Encoding"))
     }
 
-    pub(crate) fn reader(self, response: Response) -> Pin<Box<dyn AsyncRead + Send>> {
-        let reader =
-            StreamReader::new(response.bytes_stream().fuse().map_err(|error| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, error.without_url())
-            }));
+    pub(crate) fn reader(
+        self,
+        response: Response,
+        prefix: Vec<u8>,
+    ) -> Pin<Box<dyn AsyncRead + Send>> {
+        use tokio::io::AsyncReadExt;
+        let connection = response.extensions().get::<Arc<HostConnection>>().cloned();
+        let transport = StreamReader::new(response.bytes_stream().fuse().map(move |chunk| {
+            let _hold_connection = &connection;
+            chunk.map_err(|error| io::Error::new(io::ErrorKind::UnexpectedEof, error.without_url()))
+        }));
+        self.decode(tokio::io::BufReader::new(
+            io::Cursor::new(prefix).chain(transport),
+        ))
+    }
+
+    pub(crate) fn decode<R: AsyncBufRead + Unpin + Send + 'static>(
+        self,
+        reader: R,
+    ) -> Pin<Box<dyn AsyncRead + Send>> {
         match self {
             Self::Identity => Box::pin(reader),
             Self::Gzip => {
@@ -1066,7 +1438,7 @@ impl<D: AsyncRead + Unpin, R: AsyncBufRead> AsyncRead for VerifiedCompressedRead
     }
 }
 
-fn ensure_identity(response: &Response) -> Result<()> {
+pub(crate) fn ensure_identity(response: &Response) -> Result<()> {
     for encoding in response.headers().get_all(CONTENT_ENCODING) {
         if !encoding.as_bytes().eq_ignore_ascii_case(b"identity") {
             return Err(EngineError::InvalidResponse("unsupported Content-Encoding"));
@@ -1075,7 +1447,7 @@ fn ensure_identity(response: &Response) -> Result<()> {
     Ok(())
 }
 
-fn content_range(response: &Response, start: u64, last: u64) -> Result<Option<u64>> {
+pub(crate) fn content_range(response: &Response, start: u64, last: u64) -> Result<Option<u64>> {
     let malformed = || EngineError::InvalidResponse("unexpected Content-Range");
     let value = response
         .headers()

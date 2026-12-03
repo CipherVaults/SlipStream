@@ -1,8 +1,8 @@
 use crate::{
     bencode::{self, BencodeValue as Value},
-    magnet::validated_tracker_urls,
     parse_torrent_bytes,
     storage::{is_link, open_regular_file, path_text, reject_existing_links, validate_local_path},
+    trackers::validated_tracker_urls,
     TorrentError, MAX_TORRENT_BYTES,
 };
 use chrono::Utc;

@@ -1,6 +1,9 @@
+import { getDomain } from "tldts";
+
 export interface InterceptionSettings {
   enabled: boolean;
   interceptMagnets: boolean;
+  interceptInlineOpen?: boolean;
   showInFullscreen: boolean;
   extensions: string[];
   minBytes: number;
@@ -11,6 +14,7 @@ export interface InterceptionSettings {
 export const defaults: InterceptionSettings = {
   enabled: true,
   interceptMagnets: true,
+  interceptInlineOpen: false,
   showInFullscreen: false,
   extensions: [
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "bin", "cab",
@@ -18,6 +22,12 @@ export const defaults: InterceptionSettings = {
     "mp4", "webm", "mkv", "avi", "mov", "m4v",
     "mp3", "flac", "wav", "m4a", "ogg", "opus",
     "pdf", "torrent",
+    "epub", "mobi", "djvu",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv",
+    "jar", "war", "whl", "nupkg", "vsix", "crx", "xpi",
+    "rom", "nsp", "xci", "chd", "cia", "wbfs", "pak", "vpk",
+    "gguf", "safetensors", "onnx",
+    "m3u8", "srt", "vtt", "meta4", "metalink",
   ],
   minBytes: 0,
   excludedSites: [],
@@ -33,6 +43,7 @@ export function readSettings(value: unknown): InterceptionSettings {
     enabled: typeof saved?.enabled === "boolean" ? saved.enabled : defaults.enabled,
     interceptMagnets: typeof saved?.interceptMagnets === "boolean" ? saved.interceptMagnets : defaults.interceptMagnets,
     showInFullscreen: saved?.showInFullscreen === true,
+    interceptInlineOpen: saved?.interceptInlineOpen === true,
     extensions: strings(saved?.extensions, defaults.extensions),
     minBytes: typeof minBytes === "number" && Number.isSafeInteger(minBytes) && minBytes >= 0 ? minBytes : defaults.minBytes,
     excludedSites: strings(saved?.excludedSites, defaults.excludedSites),
@@ -88,11 +99,15 @@ export function sameDownloadOrigin(item: { url: string; finalUrl?: string }): bo
 const DOWNLOADABLE_MIMES = new Set([
   "application/octet-stream",
   "application/binary",
+  "application/force-download",
+  "application/x-download",
   "application/x-msdownload",
   "application/x-msi",
+  "application/x-ms-installer",
   "application/zip",
   "application/x-7z-compressed",
   "application/x-rar-compressed",
+  "application/x-rar",
   "application/gzip",
   "application/x-gzip",
   "application/x-tar",
@@ -102,6 +117,13 @@ const DOWNLOADABLE_MIMES = new Set([
   "application/vnd.android.package-archive",
   "application/pdf",
   "application/x-bittorrent",
+  "application/epub+zip",
+  "application/java-archive",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/metalink4+xml",
 ]);
 
 const MIME_TO_EXTENSIONS: Record<string, readonly string[]> = {
@@ -109,6 +131,7 @@ const MIME_TO_EXTENSIONS: Record<string, readonly string[]> = {
   "application/x-zip-compressed": ["zip"],
   "application/x-7z-compressed": ["7z"],
   "application/x-rar-compressed": ["rar"],
+  "application/x-rar": ["rar"],
   "application/vnd.rar": ["rar"],
   "application/x-tar": ["tar"],
   "application/gzip": ["gz", "tgz"],
@@ -120,6 +143,7 @@ const MIME_TO_EXTENSIONS: Record<string, readonly string[]> = {
   "application/x-msdownload": ["exe", "msi"],
   "application/x-dosexec": ["exe"],
   "application/x-msi": ["msi"],
+  "application/x-ms-installer": ["msi"],
   "application/vnd.apple.installer+xml": ["pkg"],
   "application/x-apple-diskimage": ["dmg"],
   "application/vnd.debian.binary-package": ["deb"],
@@ -127,6 +151,13 @@ const MIME_TO_EXTENSIONS: Record<string, readonly string[]> = {
   "application/vnd.android.package-archive": ["apk"],
   "application/pdf": ["pdf"],
   "application/x-bittorrent": ["torrent"],
+  "application/epub+zip": ["epub"],
+  "application/java-archive": ["jar", "war"],
+  "application/msword": ["doc"],
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ["docx"],
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ["xlsx"],
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ["pptx"],
+  "application/metalink4+xml": ["meta4", "metalink"],
   "video/mp4": ["mp4", "m4v"],
   "video/webm": ["webm"],
   "video/x-matroska": ["mkv"],
@@ -146,6 +177,8 @@ const GENERIC_BINARY_EXTENSIONS = new Set([
   "bin", "iso", "img", "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "cab",
 ]);
 
+const SCRIPT_ENDPOINT_EXTENSIONS = new Set(["php", "aspx", "jsp", "do", "cgi"]);
+
 function matchesAllowedMime(rawMime: string | undefined, allowed: ReadonlySet<string>): boolean {
   const mime = rawMime?.split(";")[0].trim().toLowerCase() ?? "";
   if (!mime || !DOWNLOADABLE_MIMES.has(mime) && !mime.startsWith("video/") && !mime.startsWith("audio/")) {
@@ -155,7 +188,8 @@ function matchesAllowedMime(rawMime: string | undefined, allowed: ReadonlySet<st
   if (inferred) {
     return inferred.some((ext) => allowed.has(ext));
   }
-  if (mime === "application/octet-stream" || mime === "application/binary") {
+  if (mime === "application/octet-stream" || mime === "application/binary"
+    || mime === "application/force-download" || mime === "application/x-download") {
     return [...GENERIC_BINARY_EXTENSIONS].some((ext) => allowed.has(ext));
   }
   if (mime.startsWith("video/") || mime.startsWith("audio/")) {
@@ -163,6 +197,32 @@ function matchesAllowedMime(rawMime: string | undefined, allowed: ReadonlySet<st
     return Boolean(sub && allowed.has(sub));
   }
   return false;
+}
+
+export function toggleExcludedSite(settings: InterceptionSettings, url: URL): InterceptionSettings {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const belongs = (entry: string) => entry.trim().toLowerCase().replace(/\.$/, "") === host;
+  return {
+    ...settings,
+    excludedSites: settings.excludedSites.some(belongs)
+      ? settings.excludedSites.filter((entry) => !belongs(entry))
+      : [...settings.excludedSites, host],
+  };
+}
+
+export function interceptionReason(
+  item: { url: string; finalUrl?: string; filename: string; fileSize: number; referrer?: string; mime?: string },
+  settings: InterceptionSettings,
+  context: { connected: boolean; altHeld: boolean; tabUrl?: string },
+): string | undefined {
+  if (!context.connected) return "Desktop disconnected";
+  if (context.altHeld) return "Alt held";
+  if (!settings.enabled) return "Interception paused";
+  const urls = [item.url, item.finalUrl || item.url];
+  if (urls.some((url) => !isPublicHttpUrl(url))) return "Unsupported URL";
+  if (settings.minBytes > 0 && !(item.fileSize >= settings.minBytes)) return "Below the minimum size";
+  if ([...urls, item.referrer, context.tabUrl].some((url) => blockedSite(httpUrl(url), settings))) return "Site excluded";
+  if (!shouldIntercept(item, settings, context)) return "File type excluded";
 }
 
 export function shouldIntercept(
@@ -183,8 +243,12 @@ export function shouldIntercept(
   const fileExt = item.filename ? /\.([^.\\/]+)$/.exec(item.filename)?.[1].toLowerCase() : undefined;
   const urlExt = /\.([^.\\/]+)$/.exec(target.pathname)?.[1].toLowerCase();
   if ((fileExt && allowed.has(fileExt)) || (urlExt && allowed.has(urlExt))) return true;
-  // Never override an explicit non-matching filename extension via MIME heuristics.
-  if (fileExt) return false;
+  // Never override an explicit non-matching filename extension via MIME heuristics,
+  // unless the filename is empty or only a dynamic script endpoint.
+  if (fileExt && !SCRIPT_ENDPOINT_EXTENSIONS.has(fileExt)) return false;
+  if (!fileExt && urlExt && SCRIPT_ENDPOINT_EXTENSIONS.has(urlExt)) {
+    return matchesAllowedMime(item.mime, allowed);
+  }
   return matchesAllowedMime(item.mime, allowed);
 }
 
@@ -253,4 +317,84 @@ export function downloadLinks(values: unknown[], limit = MAX_DOWNLOAD_LINKS): st
     if (url.href.length <= 8192) links.add(url.href);
   }
   return [...links];
+}
+export function isSameSiteHostname(siteHost: string, targetHost: string): boolean {
+  const a = siteHost.toLowerCase().replace(/\.$/, "");
+  const b = targetHost.toLowerCase().replace(/\.$/, "");
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const options = { allowPrivateDomains: true };
+  const domain = getDomain(a, options);
+  return domain !== null && domain === getDomain(b, options);
+}
+
+export function isYouTubeHostname(hostname: string): boolean {
+  return /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\.?$/i.test(hostname);
+}
+
+// The srcset URL token ends at ASCII whitespace. A trailing comma ends the
+// candidate, while commas inside the URL are part of that URL.
+export function srcsetUrls(raw: string): string[] {
+  return srcsetCandidates(raw).map(({ url }) => url);
+}
+
+export function srcsetCandidates(raw: string): { url: string; width?: number; density?: number }[] {
+  const space = /[\t\n\f\r ]/;
+  const urls: { url: string; width?: number; density?: number }[] = [];
+  let pos = 0;
+  while (pos < raw.length) {
+    while (pos < raw.length && (space.test(raw[pos]) || raw[pos] === ",")) pos++;
+    const start = pos;
+    while (pos < raw.length && !space.test(raw[pos])) pos++;
+    const token = raw.slice(start, pos);
+    if (!token) break;
+    if (token.endsWith(",")) {
+      urls.push({ url: token.replace(/,+$/, "") });
+      continue;
+    }
+
+    const descriptors: string[] = [];
+    let inParens = false;
+    let descriptor = "";
+    for (; pos < raw.length; pos++) {
+      const ch = raw[pos];
+      if (!inParens && (ch === "," || space.test(ch))) {
+        if (descriptor) descriptors.push(descriptor);
+        descriptor = "";
+        if (ch === ",") break;
+      } else {
+        descriptor += ch;
+        if (ch === "(") inParens = true;
+        if (ch === ")") inParens = false;
+      }
+    }
+    if (descriptor) descriptors.push(descriptor);
+    if (validSrcsetDescriptors(descriptors)) {
+      const score = (suffix: string) => descriptors.find((value) => value.endsWith(suffix))?.slice(0, -1);
+      const width = score("w");
+      const density = score("x");
+      urls.push({ url: token, width: width === undefined ? undefined : Number(width), density: density === undefined ? undefined : Number(density) });
+    }
+  }
+  return urls;
+}
+
+function validSrcsetDescriptors(descriptors: string[]): boolean {
+  let width = false;
+  let height = false;
+  let density = false;
+  for (const value of descriptors) {
+    if (/^\d*[1-9]\d*w$/.test(value) && !width && !density) {
+      width = true;
+    } else if (/^\d*[1-9]\d*h$/.test(value) && !height && !density) {
+      height = true;
+    } else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/.test(value) && !width && !height && !density) {
+      const number = Number(value.slice(0, -1));
+      if (!Number.isFinite(number) || number < 0) return false;
+      density = true;
+    } else {
+      return false;
+    }
+  }
+  return !height || width;
 }

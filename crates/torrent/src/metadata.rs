@@ -1,4 +1,4 @@
-use crate::{bencode, bencode::BencodeValue as Value, magnet::allowed_tracker_url, TorrentError};
+use crate::{bencode, bencode::BencodeValue as Value, trackers::allowed_tracker_url, TorrentError};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use slipstream_protocol::{
@@ -30,6 +30,7 @@ pub struct TorrentFileSpec {
 
 #[derive(Debug, Clone)]
 pub struct TorrentMetadata {
+    pub(crate) multi_file: bool,
     pub version: TorrentVersion,
     pub info_hash_v1: Option<[u8; 20]>,
     pub info_hash_v2: Option<[u8; 32]>,
@@ -105,19 +106,8 @@ fn parse_metadata(
         return Err(invalid("invalid piece length"));
     }
 
-    let name = info
-        .get(b"name".as_slice())
-        .map(path_component)
-        .transpose()?;
-    for component in [
-        name,
-        info.get(b"name.utf-8".as_slice())
-            .map(path_component)
-            .transpose()?,
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let name = preferred_field(info, b"name", b"name.utf-8", path_component)?;
+    if let Some(component) = name {
         safe_join_under(save_dir, component)?;
     }
     let root_padding = attributes(info)?;
@@ -171,7 +161,7 @@ fn parse_metadata(
     } else {
         Vec::new()
     };
-    let files = file_specs
+    let files: Vec<_> = file_specs
         .iter()
         .enumerate()
         .map(|(index, spec)| TorrentFileEntry {
@@ -203,6 +193,7 @@ fn parse_metadata(
     };
 
     Ok(TorrentMetadata {
+        multi_file: info.contains_key(b"files".as_slice()) || files.len() > 1,
         version,
         info_hash_v1: v1.then(|| Sha1::digest(info_raw).into()),
         info_hash_v2: v2.then(|| Sha256::digest(info_raw).into()),
@@ -251,10 +242,8 @@ fn v1_files(
             .iter()
             .map(|file| {
                 let file = dict(file)?;
-                let relative_path = v1_path(required(file, b"path")?)?;
-                if let Some(utf8) = file.get(b"path.utf-8".as_slice()) {
-                    v1_path(utf8)?;
-                }
+                let relative_path = preferred_field(file, b"path", b"path.utf-8", v1_path)?
+                    .ok_or_else(|| invalid("missing path"))?;
                 Ok(TorrentFileSpec {
                     relative_path,
                     size_bytes: unsigned(required(file, b"length")?)?,
@@ -265,6 +254,19 @@ fn v1_files(
             .collect(),
         _ => Err(invalid("v1 torrents require either length or files")),
     }
+}
+
+fn preferred_field<'a, T>(
+    fields: &'a Dict,
+    legacy: &[u8],
+    utf8: &[u8],
+    parse: impl Fn(&'a Value) -> Result<T, TorrentError>,
+) -> Result<Option<T>, TorrentError> {
+    fields
+        .get(utf8)
+        .or_else(|| fields.get(legacy))
+        .map(parse)
+        .transpose()
 }
 
 fn v1_path(value: &Value) -> Result<String, TorrentError> {

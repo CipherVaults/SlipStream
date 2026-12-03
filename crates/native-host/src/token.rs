@@ -17,6 +17,36 @@ use windows_sys::Win32::{
 const TOKEN_BYTES: usize = 32;
 const TOKEN_HEX_BYTES: usize = TOKEN_BYTES * 2;
 
+/// A regular marker beside the executable selects an adjacent application data directory.
+pub fn portable_data_directory() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    let markers_in = |directory: &std::path::Path| {
+        ["portable.flag", "slipstream.portable"].iter().any(|name| {
+            std::fs::symlink_metadata(directory.join(name)).is_ok_and(|metadata| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    metadata.is_file() && metadata.file_attributes() & 0x400 == 0
+                }
+                #[cfg(not(windows))]
+                metadata.is_file()
+            })
+        })
+    };
+    if markers_in(directory) {
+        return Some(directory.join("SlipStreamData"));
+    }
+    if directory
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        let app = directory.parent()?;
+        return markers_in(app).then(|| app.join("SlipStreamData"));
+    }
+    None
+}
+
 pub fn local_app_directory() -> io::Result<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .map(|path| PathBuf::from(path).join("SlipStream"))
@@ -25,7 +55,8 @@ pub fn local_app_directory() -> io::Result<PathBuf> {
 }
 
 pub fn default_token_path() -> io::Result<PathBuf> {
-    Ok(local_app_directory()?.join("session.token"))
+    let dir = portable_data_directory().map_or_else(local_app_directory, Ok)?;
+    Ok(dir.join("session.token"))
 }
 
 pub struct SessionToken(String);

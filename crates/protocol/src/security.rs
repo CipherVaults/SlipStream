@@ -263,6 +263,27 @@ pub fn validate_http_url(raw: &str) -> Result<Url, UrlSecurityError> {
     }
 }
 
+/// Validate an automation URL before the download engine resolves its hostname.
+pub fn validate_public_http_url(raw: &str) -> Result<Url, UrlSecurityError> {
+    let url = validate_http_url(raw)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(UrlSecurityError::InvalidFormat);
+    }
+    let blocked = match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => is_private_or_loopback_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_private_or_loopback_ip(ip.into()),
+        None => true,
+    };
+    if blocked {
+        return Err(UrlSecurityError::InvalidFormat);
+    }
+    Ok(url)
+}
+
 /// Validates a proxy endpoint before configuring a client or sidecar.
 pub fn validate_http_proxy_url(raw: &str) -> Result<Url, UrlSecurityError> {
     let Some((scheme, authority)) = raw.trim().split_once("://") else {

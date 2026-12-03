@@ -1,6 +1,6 @@
 {
   "name": "@slipstream/browser-extension",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,8 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@slipstream/ipc-types": "workspace:*"
+    "@slipstream/ipc-types": "workspace:*",
+    "tldts": "7.5.5"
   },
   "devDependencies": {
     "@types/chrome": "^0.1.32",

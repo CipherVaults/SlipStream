@@ -3,9 +3,8 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
@@ -192,15 +191,121 @@ async fn phase4_private_proxy_hostname_does_not_allow_bypassed_connections() {
     engine.shutdown().await.unwrap();
 }
 
+pub(super) async fn listing_fixture(
+    route: impl Fn(&str) -> (&'static str, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+) -> (String, impl Fn() -> Vec<String>, impl Drop) {
+    let server = Server::new(move |request| {
+        let (status, mut headers, text) = route(&request.path);
+        let data = Arc::new(text.into_bytes());
+        headers.push(("Content-Length", data.len().to_string()));
+        Reply {
+            headers,
+            content: Some((data.clone(), 0..data.len())),
+            ..Reply::empty(status)
+        }
+    })
+    .await;
+    let requests = server.requests.clone();
+    (
+        server.url.clone(),
+        move || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.path.clone())
+                .collect()
+        },
+        server,
+    )
+}
+
+#[tokio::test]
+async fn browser_post_falls_back_with_exact_cookie_scopes_and_never_persists_private_headers() {
+    use slipstream_protocol::ScopedCookie;
+    let content = payload(CHUNK, 51);
+    let bytes = content.clone();
+    let final_server = Server::new(move |req| {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.header("Cookie"), Some("final=isolated"));
+        assert_eq!(req.header("Authorization"), None);
+        Reply::resource(req, &bytes, "\"fallback\"")
+    })
+    .await;
+    let intermediate = Server::new(|req| {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.header("Cookie"), Some("hop=isolated"));
+        Reply::empty("410 Gone")
+    })
+    .await;
+    let redirect = intermediate.url("/already-used");
+    let primary = Server::new(move |req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body, b"ticket=a%2Bb&tag=one&tag=two");
+        assert_eq!(
+            req.header("Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(req.header("Cookie"), Some("initial=isolated"));
+        Reply::redirect(&redirect)
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let config = dir.config();
+    let engine = DownloadEngine::new(config.clone()).await.unwrap();
+    let mut request = request(primary.url("/download"), Some("browser.bin"), 2);
+    request.browser.private_window = true;
+    request.browser.final_url = Some(final_server.url("/file"));
+    request.browser.form_body = Some("ticket=a%2Bb&tag=one&tag=two".into());
+    request.browser.cookies = [
+        (request.url.clone(), "initial=isolated"),
+        (intermediate.url("/already-used"), "hop=isolated"),
+        (final_server.url("/file"), "final=isolated"),
+    ]
+    .into_iter()
+    .map(|(url, value)| ScopedCookie {
+        url,
+        value: value.into(),
+    })
+    .collect();
+    request
+        .headers
+        .insert("Cookie".into(), "regular=never".into());
+    request
+        .headers
+        .insert("Authorization".into(), "Bearer browser-secret".into());
+    request.start_paused = true;
+    let id = engine.add_http_download(request).await.unwrap();
+    let db = Database::open(&config.db_path).unwrap();
+    let stored = &db.transfers().unwrap()[0].0;
+    assert!(stored.headers.is_empty());
+    assert!(stored.browser.is_empty());
+    assert!(stored.private_window);
+    drop(db);
+    engine.resume_transfer(&id).await.unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("browser.bin", &content).await;
+    assert_eq!(primary.requests().len(), 1);
+    assert_eq!(intermediate.requests().len(), 1);
+    assert_eq!(final_server.requests().len(), 1);
+    engine.shutdown().await.unwrap();
+}
+
 const KIB: usize = 1024;
 const CHUNK: usize = 16 * KIB;
 const WAIT: Duration = Duration::from_secs(20);
+
+#[path = "tests/mister.rs"]
+mod mister;
 
 #[derive(Debug, Clone)]
 struct Request {
     method: String,
     path: String,
     headers: HashMap<String, String>,
+    header_order: Vec<String>,
+    body: Vec<u8>,
 }
 
 impl Request {
@@ -404,6 +509,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
     let method = first.next().ok_or_else(invalid)?.to_owned();
     let path = first.next().ok_or_else(invalid)?.to_owned();
     let mut headers = HashMap::new();
+    let mut header_order = Vec::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -411,12 +517,24 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
             break;
         }
         let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        header_order.push(key.to_ascii_lowercase());
         headers.insert(key.to_owned(), value.trim().into());
     }
+    let mut body = vec![
+        0;
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value): (&String, &String)| value.parse().ok())
+            .unwrap_or(0)
+    ];
+    reader.read_exact(&mut body).await?;
     Ok(Request {
         method,
         path,
         headers,
+        header_order,
+        body,
     })
 }
 
@@ -435,9 +553,7 @@ impl TestDir {
 
     async fn with_slots(slots: u32) -> Self {
         let permit = IO_TESTS.acquire_many(slots).await.unwrap();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("engine-test-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("slipstream-engine-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         Self {
             path,
@@ -1614,10 +1730,15 @@ async fn retries_rejected_range_probes_with_one_plain_get() {
             .filter(|req| req.path == path)
             .map(|req| (req.method.as_str(), req.header("range")))
             .collect();
-        assert_eq!(
-            methods_and_ranges,
-            [("HEAD", None), ("GET", Some("bytes=0-0")), ("GET", None),]
-        );
+        let attempts = if matches!(path, "/403" | "/412" | "/206") {
+            3
+        } else {
+            1
+        };
+        let mut expected = vec![("HEAD", None); attempts];
+        expected.extend(std::iter::repeat_n(("GET", Some("bytes=0-0")), attempts));
+        expected.push(("GET", None));
+        assert_eq!(methods_and_ranges, expected);
     }
     let partial = engine
         .add_http_download(request(server.url("/partial"), None, 4))
@@ -1811,7 +1932,7 @@ async fn restarts_rejected_single_worker_ranges_with_one_full_get() {
     .await;
     let dir = TestDir::new().await;
     let engine = DownloadEngine::new(dir.config()).await.unwrap();
-    for (path, range_attempts) in [("/403", 2), ("/503", 1), ("/416", 1)] {
+    for (path, range_attempts) in [("/403", 3), ("/503", 1), ("/416", 1)] {
         let id = engine
             .add_http_download(request(server.url(path), None, 1))
             .await
@@ -1887,7 +2008,12 @@ async fn rejected_ranges_after_a_socket_drop_wait_for_a_successful_full_get() {
             .filter(|req| req.method == "GET" && req.path == path)
             .map(|req| req.range().map(|range| range.start))
             .collect();
-        assert_eq!(gets, [Some(0), Some(CHUNK), None]);
+        let mut expected = vec![Some(0), Some(CHUNK)];
+        if path != "/503" {
+            expected.extend([Some(CHUNK); 2]);
+        }
+        expected.push(None);
+        assert_eq!(gets, expected);
     }
     engine.shutdown().await.unwrap();
     let reopened = DownloadEngine::new(config).await.unwrap();
@@ -1982,7 +2108,7 @@ async fn forbidden_cookie_and_hotlink_headers_fall_back_to_winning_profiles() {
             .iter()
             .filter(|req| req.method == "HEAD" && req.header("cookie").is_some())
             .count(),
-        2
+        4
     );
     let winning_head = cookie
         .iter()
@@ -1998,10 +2124,17 @@ async fn forbidden_cookie_and_hotlink_headers_fall_back_to_winning_profiles() {
         .iter()
         .filter(|req| req.path == "/hotlink" && req.method == "GET")
         .collect();
-    let [default, ipv4, no_cookie, bare] = hotlink.as_slice() else {
-        panic!("expected four GET profiles: {hotlink:?}");
+    let [default, browser, explicit, ipv4, no_cookie, bare] = hotlink.as_slice() else {
+        panic!("expected six GET profiles: {hotlink:?}");
     };
     assert_eq!(default.header("cookie"), Some("session=stale"));
+    assert_eq!(browser.header("cookie"), Some("session=stale"));
+    assert_eq!(browser.header("sec-fetch-mode"), Some("navigate"));
+    assert_eq!(explicit.header("cookie"), Some("session=stale"));
+    assert!(explicit
+        .header("user-agent")
+        .unwrap()
+        .starts_with("SlipStream/"));
     assert_eq!(ipv4.header("cookie"), Some("session=stale"));
     assert!(ipv4.headers.contains_key("User-Agent"));
     assert_eq!(no_cookie.header("cookie"), None);
@@ -2044,10 +2177,12 @@ async fn ipv6_forbidden_responses_can_still_retry_without_cookie_or_referer() {
     completed(&engine, &id).await;
     let requests = server.requests();
     let gets: Vec<_> = requests.iter().filter(|req| req.method == "GET").collect();
-    let [with_cookie, without_cookie, bare] = gets.as_slice() else {
-        panic!("expected three GET profiles: {gets:?}");
+    let [with_cookie, browser, explicit, without_cookie, bare] = gets.as_slice() else {
+        panic!("expected five GET profiles: {gets:?}");
     };
     assert_eq!(with_cookie.header("cookie"), Some("session=stale"));
+    assert_eq!(browser.header("cookie"), Some("session=stale"));
+    assert_eq!(explicit.header("cookie"), Some("session=stale"));
     assert_eq!(without_cookie.header("cookie"), None);
     assert!(without_cookie.header("referer").is_some());
     assert_eq!(bare.header("referer"), None);
@@ -2308,7 +2443,7 @@ async fn compressed_members_require_clean_http_eof() {
                 .unwrap();
             let mut reader = ContentCoding::from_response(&response)
                 .unwrap()
-                .reader(response);
+                .reader(response, Vec::new());
             let mut decoded = Vec::new();
             let error = reader.read_to_end(&mut decoded).await.unwrap_err();
             assert_eq!(error.kind(), kind, "{coding}/{case}: {error}");

@@ -81,7 +81,7 @@ export class ObservedNetwork {
     const mime = mediaMime(headers);
     const hasRange = headers.some(({ name }) => name.toLowerCase() === "content-range");
     const sizeBytes = parseContentRangeTotal(headers) ?? (hasRange ? undefined : mediaLength(headers));
-    const detectBytes = sizeBytes ?? mediaLength(headers);
+    const detectBytes = hasRange ? sizeBytes : (sizeBytes ?? mediaLength(headers));
     if (!scope || !target || !isMediaStream(target.href, mime, detectBytes)) return false;
     const key = frameKey(details.tabId, scope.frameId);
     const current = this.streams.get(key);

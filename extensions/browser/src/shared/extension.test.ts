@@ -3,7 +3,7 @@
 import type { NativeBridgeRequest, NativeBridgeResponse, TransferSnapshot } from "@slipstream/ipc-types";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import popupHtml from "../../popup.html?raw";
-import { downloadLinks, magnetUri, readSettings, safeFilename, type InterceptionSettings } from "./downloads";
+import { defaults, downloadLinks, magnetUri, readSettings, safeFilename, shouldIntercept, type InterceptionSettings } from "./downloads";
 import { applyAppearance, canUseSiteStorage, emptyState, PILL_SPOTS_KEY, readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY, type BrowserMessage } from "./state";
 import { resolveVideoPostUrl } from "./streams";
 
@@ -618,12 +618,16 @@ describe("download handoff", () => {
     { name: "Authorization", value: "Bearer private" },
   ];
 
-  async function setup(preferences?: Partial<InterceptionSettings>) {
+  async function setup(preferences?: Partial<InterceptionSettings>, firefox = false) {
     vi.resetModules();
     vi.useFakeTimers();
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(browserAgent);
     const onCreated = listener<(item: { id: number }) => void>();
+    const onBeforeRequest = listener<(details: object) => void>();
     const onHeaders = listener<(details: object) => void>();
+    const onResponse = listener<(details: object) => void>();
+    const sendMessage = vi.fn(async () => ({ viewer: false }));
+    const goBack = vi.fn(async () => {});
     const onMenu = listener<(info: object, tab: object) => void>();
     const onMessage = listener<(message: object, sender: object, reply: (value: unknown) => void) => true | undefined>();
     const port = makeFakePort();
@@ -638,14 +642,14 @@ describe("download handoff", () => {
     (globalThis as Record<string, unknown>).chrome = {
       runtime: {
         id: "ext-test-id", getURL: (file: string) => "chrome-extension://ext-test-id/" + file,
-        getManifest: () => ({ background: { service_worker: "background.js" } }),
+        getManifest: () => ({ background: firefox ? { scripts: ["background.js"] } : { service_worker: "background.js" } }),
         onMessage, onConnect: listener(), onInstalled: listener(), connectNative: vi.fn(() => port),
       },
       downloads: { onCreated, search, cancel },
       contextMenus: { onClicked: onMenu },
       alarms: { onAlarm: listener(), create: vi.fn() },
-      tabs: { get: vi.fn(async () => tab), query: vi.fn(async () => [tab]), onUpdated: listener(), onRemoved: listener() },
-      webRequest: { onSendHeaders: onHeaders, onHeadersReceived: listener() },
+      tabs: { get: vi.fn(async () => tab), query: vi.fn(async () => [tab]), onUpdated: listener(), onRemoved: listener(), sendMessage, goBack },
+      webRequest: { onBeforeRequest, onSendHeaders: onHeaders, onHeadersReceived: onResponse },
       storage: {
         onChanged: listener(), local: { get: vi.fn(async () => ({ [SETTINGS_KEY]: preferences })), set: vi.fn(async () => {}) },
         session: { get: sessionGet, set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
@@ -680,7 +684,8 @@ describe("download handoff", () => {
       return posted;
     }
 
-    return { intercept, observe, onMenu, onMessage, port, sessionGet, tab };
+    return { intercept, observe, onCreated, item, cancel, onMenu, onMessage, port, sessionGet, tab,
+      onBeforeRequest, onResponse, sendMessage, goBack };
   }
 
   describe("magnet links", () => {
@@ -752,22 +757,60 @@ describe("download handoff", () => {
     });
   });
 
-  it("uses the final URL's captured headers after a cross-origin redirect", async () => {
+  it("keeps the clicked URL and supplies the browser's final URL after a cross-origin redirect", async () => {
     const { observe, intercept } = await setup();
     await observe(start);
     await observe(cdn);
     expect(await intercept()).toEqual({ type: "add_http_download", request: {
-      url: cdn, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000,
+      url: start, browser: { finalUrl: cdn, cookies: [] }, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000,
       headers: { Referer: page, Origin: "https://vidtube.example", "User-Agent": "Captured Browser/2.0", "Accept-Language": "en-US,en;q=0.9" },
     } });
   });
 
-  it("uses the browser's referrer and agent when the relocated URL has no exact capture", async () => {
+  it("reports why an onCreated download stayed in the browser when the desktop is disconnected", async () => {
+    const { onCreated, item, cancel, onMessage, port } = await setup();
+    port.emitDisconnect();
+    vi.mocked(chrome.runtime.connectNative).mockImplementationOnce(() => { throw new Error("Native host unavailable"); });
+    onCreated.addListener.mock.calls[0][0](item);
+    await vi.waitFor(async () => {
+      const reply = await new Promise((resolve) => onMessage.addListener.mock.calls[0][0](
+        { kind: "diagnostic" }, { id: chrome.runtime.id, url: chrome.runtime.getURL("popup.html") }, resolve,
+      ));
+      expect(reply).toEqual({ ok: true, message: "Desktop disconnected" });
+    });
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("hands off a Firefox inline navigation without pendingUrl and skips a JavaScript PDF viewer", async () => {
+    const { onBeforeRequest, onResponse, sendMessage, goBack, port, tab } = await setup({ interceptInlineOpen: true }, true);
+    const url = new URL("/manual.pdf", page).href;
+    const navigation = { type: "main_frame", method: "GET", tabId: tab.id, frameId: 0, requestId: "inline", url, documentUrl: page };
+    const response = { ...navigation, statusCode: 200,
+      responseHeaders: [{ name: "Content-Type", value: "application/pdf" }, { name: "Content-Length", value: "500000" }] };
+    const before = onBeforeRequest.addListener.mock.calls[0][0];
+    const headers = onResponse.addListener.mock.calls[0][0];
+
+    sendMessage.mockResolvedValueOnce({ viewer: true });
+    before({ ...navigation, type: "sub_frame", requestId: "subframe", frameId: 2 });
+    headers({ ...response, type: "sub_frame", requestId: "subframe", frameId: 2, parentFrameId: 0 });
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    expect(port.posted).toEqual([{ type: "get_status" }]);
+
+    before(navigation);
+    headers(response);
+    await vi.waitFor(() => expect(port.posted.at(-1)).toMatchObject({ type: "add_http_download", request: { url, filename: "manual.pdf" } }));
+    tab.url = url;
+    port.emitMessage({ type: "transfer_created", transfer_id: "inline-id" });
+    await vi.waitFor(() => expect(goBack).toHaveBeenCalledWith(tab.id));
+    expect(port.posted).toHaveLength(2);
+  });
+
+  it("uses the browser's referrer and agent when the clicked URL has no exact capture", async () => {
     const { observe, intercept } = await setup();
-    await observe(start);
+    await observe(start + "-different");
     await observe(cdn + "-different");
     expect(await intercept({ referrer: page + "#private" })).toEqual({ type: "add_http_download", request: {
-      url: cdn, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
+      url: start, browser: { finalUrl: cdn, cookies: [] }, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
     } });
   });
 
@@ -776,7 +819,7 @@ describe("download handoff", () => {
     const insecure = cdn.replace("https:", "http:");
     await observe(insecure);
     expect(await intercept({ finalUrl: insecure })).toEqual({ type: "add_http_download", request: {
-      url: insecure, filename: "file.mp4", referrer: undefined, expected_size_bytes: 500_000, headers: { "User-Agent": "Captured Browser/2.0", "Accept-Language": "en-US,en;q=0.9" },
+      url: start, browser: { finalUrl: insecure, cookies: [] }, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
     } });
   });
 
@@ -785,17 +828,17 @@ describe("download handoff", () => {
     await observe(cdn);
     for (const overrides of [{ incognito: true }, { cookieStoreId: "firefox-container-1" }]) {
       expect(await intercept(overrides)).toEqual({ type: "add_http_download", request: {
-        url: cdn, filename: "file.mp4", referrer: undefined, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
+        url: start, browser: { finalUrl: cdn, cookies: [], private_window: "incognito" in overrides ? true : undefined }, filename: "file.mp4", referrer: page, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
       } });
     }
     const unrelated = cdn + "-unrelated";
     await observe(unrelated, { initiator: "https://unrelated.example" });
     expect(await intercept({ finalUrl: unrelated, referrer: "" })).toEqual({ type: "add_http_download", request: {
-      url: unrelated, filename: "file.mp4", referrer: undefined, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
+      url: start, browser: { finalUrl: unrelated, cookies: [] }, filename: "file.mp4", referrer: undefined, expected_size_bytes: 500_000, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
     } });
   });
 
-  it("keeps same-origin cookies limited to attributed downloads without cross-origin redirects", async () => {
+  it("keeps observed cookie headers out of the generic replay headers", async () => {
     const { observe, intercept } = await setup();
     await observe(start);
     const publicHeaders = { Referer: page, Origin: "https://vidtube.example", "User-Agent": "Captured Browser/2.0", "Accept-Language": "en-US,en;q=0.9" };
@@ -803,9 +846,9 @@ describe("download handoff", () => {
       const response = await intercept(overrides);
       return response?.type === "add_http_download" ? response.request.headers : undefined;
     };
-    expect(await requestHeaders({ finalUrl: start })).toEqual({ ...publicHeaders, Cookie: "private=session" });
+    expect(await requestHeaders({ finalUrl: start })).toEqual(publicHeaders);
     expect(await requestHeaders({ finalUrl: start, referrer: "" })).toEqual(publicHeaders);
-    expect(await requestHeaders({ url: cdn, finalUrl: start })).toEqual(publicHeaders);
+    expect(await requestHeaders({ url: cdn, finalUrl: start })).not.toHaveProperty("Cookie");
   });
 
   it("uses a scoped referrer and browser agent for context menu downloads and refreshes", async () => {
@@ -813,7 +856,7 @@ describe("download handoff", () => {
     onMenu.addListener.mock.calls[0][0]({ menuItemId: "download", linkUrl: cdn, pageUrl: page }, tab);
     const originReferrer = "https://vidtube.example/";
     await vi.waitFor(() => expect(port.posted.at(-1)).toEqual({ type: "add_http_download", request: {
-      url: cdn, filename: undefined, referrer: originReferrer, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
+      url: cdn, browser: { finalUrl: cdn, cookies: [] }, filename: undefined, referrer: originReferrer, headers: { "User-Agent": browserAgent, "Accept-Language": "en-US,en;q=0.9" },
     } }));
     port.emitMessage({ type: "transfer_created", transfer_id: "http-id" });
 
@@ -880,7 +923,7 @@ describe("frame-scoped media handoff", () => {
         local: { get: localGet, set: localSet },
       },
     };
-    await import("../background");
+    const { fetchManifest: loadManifest } = await import("../background");
     port.emitMessage({ type: "status", theme: "light", accent: "blue", batch: {
       aggregate_down_bps: 0, aggregate_up_bps: 0, active_count: 0, active_threads: 0,
       speed_limit_bps: null, transfers: [], timestamp: "2026-11-20T00:00:00Z",
@@ -902,7 +945,7 @@ describe("frame-scoped media handoff", () => {
     expect(localSet.mock.calls.every(([values]) => !Object.hasOwn(values, PILL_SPOTS_KEY))).toBe(true);
 
     const master = "https://media.example/hls/master.m3u8";
-    const fetchManifest = vi.fn(async () => new Response(
+    const fetchManifest = vi.fn(async (_url: string, _options?: RequestInit) => new Response(
       "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720.m3u8",
     ));
     vi.stubGlobal("fetch", fetchManifest);
@@ -924,7 +967,32 @@ describe("frame-scoped media handoff", () => {
       url: master,
       formats: [{ id: "hls:https://media.example/hls/720.m3u8", label: "720p · HLS" }],
     }));
-    expect(fetchManifest).toHaveBeenCalledWith(master, expect.objectContaining({ credentials: "omit", redirect: "error" }));
+    expect(fetchManifest).toHaveBeenCalledWith(master, expect.objectContaining({
+      credentials: "omit",
+      redirect: "manual",
+      referrerPolicy: "origin",
+      referrer: "https://media.example/",
+    }));
+    fetchManifest.mockClear().mockResolvedValueOnce(new Response(null, {
+      status: 302, headers: { Location: "http://127.0.0.1/master.m3u8" },
+    }));
+    expect(await loadManifest(master, new AbortController().signal, page)).toBeUndefined();
+    expect(fetchManifest).toHaveBeenCalledTimes(1);
+    const publicTarget = "http://cdn.media.example/redirected.m3u8";
+    fetchManifest.mockClear().mockResolvedValueOnce(new Response(null, {
+      status: 302, headers: { Location: publicTarget },
+    }));
+    expect(await loadManifest(master, new AbortController().signal, page))
+      .toMatchObject({ finalUrl: publicTarget });
+    expect(fetchManifest).toHaveBeenNthCalledWith(2, publicTarget, expect.objectContaining({
+      redirect: "manual", referrerPolicy: "no-referrer",
+    }));
+    expect(fetchManifest.mock.calls[1][1]).not.toHaveProperty("referrer");
+    fetchManifest.mockClear().mockImplementation(async () => new Response(null, {
+      status: 302, headers: { Location: "/next.m3u8" },
+    }));
+    expect(await loadManifest(master, new AbortController().signal, page)).toBeUndefined();
+    expect(fetchManifest).toHaveBeenCalledTimes(6);
     expect(await request({ kind: "stream" }, privateSender)).toMatchObject({ url: undefined });
     expect(probePorts).toHaveLength(0);
 
@@ -1005,7 +1073,17 @@ describe("frame-scoped media handoff", () => {
     expect(localSet.mock.calls.every(([values]) => !Object.hasOwn(values, SETTINGS_KEY))).toBe(true);
 
     // F-03: cross-origin known video page is allowed for pillOpen, private mediaAction probe is blocked, and oversized URLs are rejected.
-    expect(await request({ kind: "pill-open", url: "https://youtu.be/dQw4w9WgXcQ", requestId: 4 })).toEqual({ ok: true });
+    const youtube = "https://youtu.be/dQw4w9WgXcQ";
+    expect(await request({ kind: "pill-open", url: youtube, requestId: 4 })).toEqual({ ok: true });
+    const youtubeProbe = probePorts.at(-1)!.posted[0];
+    expect(youtubeProbe).toMatchObject({ type: "probe_media", url: youtube });
+    expect(youtubeProbe.type === "probe_media" && youtubeProbe.headers).not.toHaveProperty("User-Agent");
+    const youtubeAction = request({ kind: "media", action: "format:137", url: youtube });
+    await vi.waitFor(() => expect(port.posted.at(-1)).toMatchObject({ type: "add_media_download", request: { url: youtube } }));
+    const youtubeDownload = port.posted.at(-1);
+    expect(youtubeDownload?.type === "add_media_download" && youtubeDownload.request.headers).not.toHaveProperty("User-Agent");
+    port.emitMessage({ type: "ack", ok: true, message: null });
+    expect(await youtubeAction).toMatchObject({ ok: true });
     expect(await request({ kind: "media", action: "1080p", url }, privateSender)).toEqual({
       ok: false, message: "Automatic format probing is disabled in private windows.",
     });
@@ -1126,13 +1204,13 @@ describe("frame-scoped media handoff", () => {
       type: "add_http_download",
       request: {
         url: "https://releases.example/download?id=99",
+        browser: { finalUrl: "https://releases.example/download?id=99", cookies: [{ url: "https://releases.example/download?id=99", value: "auth=tok123" }] },
         filename: "installer-v2.bin",
         referrer: "https://releases.example/project",
         expected_size_bytes: 4_000_000,
         headers: {
           "User-Agent": "Fixture Browser/1.0",
           "Accept-Language": "en-US,en;q=0.9",
-          Cookie: "auth=tok123",
         },
       },
     }));
@@ -1265,7 +1343,9 @@ describe("frame-scoped media handoff", () => {
     }));
     const privateStoreReq = port.posted.at(-1);
     expect(privateStoreReq?.type === "add_http_download" ? privateStoreReq.request.headers : {}).not.toHaveProperty("Cookie");
-    expect(getAllCookies).not.toHaveBeenCalled();
+    expect(privateStoreReq).toMatchObject({ request: { browser: { private_window: true } } });
+    expect(getAllCookies).toHaveBeenCalled();
+    expect(getAllCookies.mock.calls.every(([query]) => query.storeId === "firefox-private-1")).toBe(true);
     port.emitMessage({ type: "transfer_created", transfer_id: "tr-104" });
     await vi.waitFor(() => expect(suggest4).toHaveBeenCalledOnce());
   });
@@ -1386,5 +1466,213 @@ describe("frame-scoped media handoff", () => {
     }));
     port.emitMessage({ type: "transfer_created", transfer_id: "vid-1" });
     expect(await downloadPromise).toEqual({ ok: true });
+  });
+
+  it("supports expanded extensions, new downloadable MIMEs, and script endpoint MIME fallback", () => {
+    const ctx = { connected: true, altHeld: false, tabUrl: "https://files.example/page" };
+    for (const ext of ["epub", "docx", "xlsx", "pptx", "jar", "whl", "gguf", "safetensors", "meta4", "m3u8"]) {
+      expect(defaults.extensions).toContain(ext);
+      expect(shouldIntercept({
+        url: `https://files.example/item.${ext}`, filename: `item.${ext}`, fileSize: 1024,
+      }, defaults, ctx)).toBe(true);
+    }
+    for (const mime of [
+      "application/force-download",
+      "application/x-download",
+      "application/epub+zip",
+      "application/java-archive",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/x-rar",
+      "application/x-ms-installer",
+      "application/metalink4+xml",
+    ]) {
+      expect(shouldIntercept({
+        url: "https://files.example/download.php?id=1", filename: "", fileSize: 1024, mime,
+      }, defaults, ctx)).toBe(true);
+    }
+    expect(shouldIntercept({
+      url: "https://files.example/download.php?id=1", filename: "download.php", fileSize: 1024, mime: "application/zip",
+    }, defaults, ctx)).toBe(true);
+    expect(shouldIntercept({
+      url: "https://files.example/download.php?id=1", filename: "", fileSize: 1024, mime: "text/html",
+    }, defaults, ctx)).toBe(false);
+    expect(shouldIntercept({
+      url: "https://files.example/readme.txt", filename: "readme.txt", fileSize: 1024, mime: "application/octet-stream",
+    }, defaults, ctx)).toBe(false);
+  });
+
+  it("forwards same-site subdomain cookies on file-host redirects, keeps streams on hash changes, and accepts 206 wildcard ranges", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Fixture Browser/1.0");
+    const onDeterminingFilename = listener<(item: object, suggest: () => void) => boolean | undefined>();
+    const onMessage = listener<(message: object, sender: chrome.runtime.MessageSender, reply: (value: unknown) => void) => true | undefined>();
+    const onResponse = listener<(details: object) => void>();
+    const tabUpdated = listener<(id: number, change: object, tab?: object) => void>();
+    const port = makeFakePort();
+    const cancel = vi.fn(async (_id: number) => {});
+    const erase = vi.fn(async (_query: object) => []);
+    const page = "https://filehost.example/files/123";
+    const tab = { id: 21, url: page, incognito: false } as chrome.tabs.Tab;
+    const getAllCookies = vi.fn(async ({ url }: { url: string }) =>
+      url.includes("filehost.example") ? [
+        { name: "sid", value: "subtok", sameSite: "lax", secure: true },
+        { name: "strict", value: "withheld", sameSite: "strict", secure: true },
+      ] : [],
+    );
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        id: "ext-test-id",
+        getURL: (file: string) => "chrome-extension://ext-test-id/" + file,
+        getManifest: () => ({ background: { service_worker: "background.js" } }),
+        onMessage,
+        onConnect: listener(),
+        onInstalled: listener(),
+        connectNative: vi.fn(() => port),
+      },
+      downloads: { onDeterminingFilename, onCreated: listener(), cancel, erase, search: vi.fn(async () => []) },
+      cookies: { getAll: getAllCookies },
+      contextMenus: { onClicked: listener() },
+      alarms: { onAlarm: listener(), create: vi.fn() },
+      tabs: { get: vi.fn(async () => tab), query: vi.fn(async () => [tab]), onUpdated: tabUpdated, onRemoved: listener(), sendMessage: vi.fn(async () => {}) },
+      webRequest: { onSendHeaders: listener(), onHeadersReceived: onResponse },
+      storage: {
+        onChanged: listener(),
+        local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+      },
+    };
+    await import("../background");
+    port.emitMessage({
+      type: "status", theme: "dark", accent: "blue",
+      batch: { aggregate_down_bps: 0, aggregate_up_bps: 0, active_count: 0, active_threads: 0, speed_limit_bps: null, transfers: [], timestamp: "2026-11-26T00:00:00Z" },
+    });
+    await Promise.resolve();
+
+    // Same-site subdomain redirect forwards cookies.
+    const suggestSub = vi.fn();
+    onDeterminingFilename.addListener.mock.calls[0][0]({
+      id: 201,
+      url: "https://filehost.example/dl/123",
+      finalUrl: "https://fs21.filehost.example/archive.zip",
+      filename: "archive.zip",
+      mime: "application/zip",
+      fileSize: 2_000_000,
+      referrer: page,
+      incognito: false,
+    }, suggestSub);
+    await vi.waitFor(() => expect(port.posted.at(-1)).toMatchObject({
+      type: "add_http_download",
+      request: {
+        url: "https://filehost.example/dl/123",
+        browser: { finalUrl: "https://fs21.filehost.example/archive.zip", cookies: expect.arrayContaining([
+          { url: "https://fs21.filehost.example/archive.zip", value: "sid=subtok" },
+        ]) },
+      },
+    }));
+    port.emitMessage({ type: "transfer_created", transfer_id: "tr-201" });
+    await vi.waitFor(() => expect(suggestSub).toHaveBeenCalledOnce());
+
+    // Same-site subdomain HTTPS -> HTTP downgrade blocks cookies.
+    const suggestDowngrade = vi.fn();
+    onDeterminingFilename.addListener.mock.calls[0][0]({
+      id: 202,
+      url: "https://filehost.example/dl/123",
+      finalUrl: "http://fs21.filehost.example/archive.zip",
+      filename: "archive.zip",
+      mime: "application/zip",
+      fileSize: 2_000_000,
+      referrer: page,
+      incognito: false,
+    }, suggestDowngrade);
+    await vi.waitFor(() => expect(port.posted.at(-1)).toMatchObject({
+      type: "add_http_download",
+      request: { url: "https://filehost.example/dl/123", browser: { finalUrl: "http://fs21.filehost.example/archive.zip" } },
+    }));
+    const downgradeReq = port.posted.at(-1);
+    expect(downgradeReq?.type === "add_http_download" ? downgradeReq.request.headers : {}).not.toHaveProperty("Cookie");
+    port.emitMessage({ type: "transfer_created", transfer_id: "tr-202" });
+    await vi.waitFor(() => expect(suggestDowngrade).toHaveBeenCalledOnce());
+
+    // 206 video/mp4 with Content-Range /* and missing Content-Length is accepted; video/mp2t is rejected.
+    const sender = { id: "ext-test-id", url: page, origin: new URL(page).origin, frameId: 0, tab };
+    const receive = onMessage.addListener.mock.calls[0][0];
+    const request = (msg: object) => new Promise((resolve) => {
+      if (receive(msg, sender, resolve) !== true) resolve(undefined);
+    });
+    const detect = onResponse.addListener.mock.calls[0][0];
+    detect({
+      tabId: 21, frameId: 0, initiator: page, url: "https://cdn.filehost.example/seg.ts", statusCode: 206, requestId: "ts-206",
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp2t" },
+        { name: "Content-Range", value: "bytes 0-65535/*" },
+      ],
+    });
+    await Promise.resolve();
+    expect(await request({ kind: "stream" })).toMatchObject({ url: undefined });
+
+    const noLenVideo = "https://cdn.filehost.example/stream.mp4";
+    detect({
+      tabId: 21, frameId: 0, initiator: page, url: noLenVideo, statusCode: 206, requestId: "nolen-206",
+      responseHeaders: [
+        { name: "Content-Type", value: "video/mp4" },
+        { name: "Content-Range", value: "bytes 0-65535/*" },
+      ],
+    });
+    await vi.waitFor(async () => expect(await request({ kind: "stream" })).toMatchObject({ url: noLenVideo }));
+
+    // Hash-only tab update does NOT clear captured streams.
+    tabUpdated.addListener.mock.calls[0][0](21, { url: page + "#section-2" }, tab);
+    expect(await request({ kind: "stream" })).toMatchObject({ url: noLenVideo });
+
+    // Real URL change clears captured streams.
+    tabUpdated.addListener.mock.calls[0][0](21, { url: "https://filehost.example/files/456" }, tab);
+    expect(await request({ kind: "stream" })).toMatchObject({ url: undefined });
+  });
+
+  it("collectLinks gathers img[src], [data-src], [data-href], and source[srcset]", async () => {
+    vi.resetModules();
+    const onMessage = listener<(message: object, sender: chrome.runtime.MessageSender, reply: (value: unknown) => void) => void>();
+    const sendMessage = vi.fn(async (_message: object) => ({}));
+    vi.stubGlobal("chrome", {
+      runtime: { id: "ext-test-id", sendMessage, onMessage },
+      storage: { local: { get: vi.fn(async () => ({})) }, onChanged: listener() },
+    });
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn() }));
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} });
+    vi.stubGlobal("MutationObserver", class { observe() {} });
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => { cb(0); return 1; });
+    document.body.innerHTML = `
+      <a href="https://media.example/a.zip">A</a>
+      <img src="https://media.example/pic.png" data-src="/lazy.png" data-srcset="/w_800,q_auto/lazy.webp 800w">
+      <div data-href="/extra.pdf"></div>
+      <picture><source srcset="/v1.webp 1x, https://media.example/v2.webp 2x"></picture>
+    `;
+    await import("../content");
+    const original = location.href;
+    try {
+      history.replaceState(null, "", "#chapter");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+      expect(sendMessage).not.toHaveBeenCalledWith({ kind: "frame-reset" });
+      history.replaceState(null, "", "?video=2#chapter");
+      window.dispatchEvent(new Event("popstate"));
+      expect(sendMessage).toHaveBeenCalledWith({ kind: "frame-reset" });
+    } finally {
+      history.replaceState(null, "", original);
+    }
+    let collected: unknown;
+    onMessage.addListener.mock.calls[0][0]({ kind: "collect-links" }, { id: "ext-test-id" }, (val) => { collected = val; });
+    expect(collected).toEqual([
+      "https://media.example/a.zip",
+      "https://media.example/pic.png",
+      "https://media.example/lazy.png",
+      "https://media.example/extra.pdf",
+      "https://media.example/w_800,q_auto/lazy.webp",
+      "https://media.example/v1.webp",
+      "https://media.example/v2.webp",
+    ]);
   });
 });

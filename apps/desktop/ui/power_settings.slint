@@ -1,0 +1,197 @@
+import { Theme } from "./tokens.slint";
+import { PowerSettingRow } from "./app_types.slint";
+import { CheckBoxRow, GhostButton, StyledLineEdit, StyledSelect } from "./widgets.slint";
+
+component Section inherits Rectangle {
+    in property <string> title;
+    min-height: content.min-height;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.bg-canvas;
+    content := VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Text { text: root.title; font-size: Theme.text-size; font-weight: Theme.semibold; color: Theme.text-1; vertical-alignment: center; min-width: 0px; overflow: elide; }
+        @children
+    }
+}
+
+component Note inherits Text {
+    color: Theme.text-2;
+    font-size: Theme.caption-size;
+    min-width: 0px;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+
+component Description inherits VerticalLayout {
+    in property <PowerSettingRow> entry;
+    spacing: 2px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    Text { text: root.entry.title; color: Theme.text-1; font-weight: Theme.semibold; vertical-alignment: center; min-width: 0px; overflow: elide; }
+    Text { text: root.entry.detail; color: Theme.text-2; font-size: Theme.caption-size; vertical-alignment: center; min-width: 0px; overflow: elide; }
+}
+
+export component PowerSettingsPanel inherits VerticalLayout {
+    in-out property <bool> helper-auto: true;
+    in-out property <string> runtime-path: "";
+    in-out property <string> gallery-path: "";
+    in-out property <bool> aria-enabled: false;
+    in-out property <string> aria-port: "6800";
+    in-out property <bool> remote-enabled: false;
+    in-out property <string> remote-address: "127.0.0.1";
+    in-out property <string> remote-port: "6801";
+    in-out property <bool> mark-downloads: true;
+    in property <string> mark-policy: "";
+    in property <string> portable-status: "";
+    in property <string> pair-code: "";
+    in property <string> aria-secret: "";
+    in property <bool> power-busy: false;
+    in property <string> power-notice: "";
+    in property <bool> power-error: false;
+    in property <[PowerSettingRow]> power-rules: [];
+    in property <[PowerSettingRow]> power-learned: [];
+    in property <[PowerSettingRow]> power-helpers: [];
+    in property <[PowerSettingRow]> power-devices: [];
+    in property <[PowerSettingRow]> power-accounts: [];
+    in-out property <int> debrid-provider: 0;
+    in-out property <string> debrid-user: "";
+    in-out property <string> debrid-secret: "";
+    in-out property <string> rule-host: "";
+    in-out property <string> rule-cap: "";
+    in-out property <string> rule-agent: "";
+    in-out property <bool> rule-browser: false;
+    in-out property <string> rule-headers: "";
+    in-out property <string> rule-proxy-url: "";
+    in-out property <int> rule-proxy: 0;
+    callback power-action(string, string);
+    spacing: 10px;
+
+    if root.power-notice != "" : Note {
+        text: root.power-notice;
+        color: root.power-error ? Theme.danger : Theme.text-1;
+    }
+
+    Section {
+        title: "Site rules";
+        Note { text: "Match a host or wildcard to set connection, browser, and proxy behavior."; }
+        for rule in root.power-rules : HorizontalLayout {
+            spacing: 6px;
+            Description { entry: rule; }
+            GhostButton { label: "Edit"; enabled: !root.power-busy; clicked => { root.power-action("rule-edit", rule.id); } }
+            GhostButton { label: "Remove"; enabled: !root.power-busy; clicked => { root.power-action("rule-remove", rule.id); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            StyledLineEdit { horizontal-stretch: 2; mono: true; text <=> root.rule-host; placeholder: "*.example.org"; }
+            StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.rule-cap; placeholder: "Connections (1–32)"; }
+        }
+        StyledLineEdit { text <=> root.rule-agent; placeholder: "Custom user agent (optional)"; }
+        StyledLineEdit { mono: true; text <=> root.rule-headers; placeholder: "Headers (Name: value, separated by |)"; }
+        HorizontalLayout {
+            spacing: 8px;
+            CheckBoxRow { horizontal-stretch: 1; checked <=> root.rule-browser; label: "Use browser-like requests"; }
+            StyledSelect {
+                horizontal-stretch: 1;
+                options: ["Default proxy", "Direct", "Custom proxy"];
+                current-index <=> root.rule-proxy;
+                current-value: self.options[root.rule-proxy];
+            }
+            GhostButton { label: "Save Rule"; enabled: !root.power-busy && root.rule-host != ""; clicked => { root.power-action("rule-save", ""); } }
+        }
+        if root.rule-proxy == 2 : StyledLineEdit { mono: true; text <=> root.rule-proxy-url; placeholder: "http://proxy.example.org:8080"; }
+    }
+
+    Section {
+        title: "Auto-learned host limits";
+        Note { text: root.power-learned.length == 0 ? "No host limits have been learned in this session." : "SlipStream reduces concurrent connections when a server asks it to slow down."; }
+        for limit in root.power-learned : HorizontalLayout {
+            spacing: 6px;
+            Description { entry: limit; }
+            GhostButton { label: "Forget"; enabled: !root.power-busy; clicked => { root.power-action("forget", limit.id); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { label: "Refresh"; enabled: !root.power-busy; clicked => { root.power-action("refresh", ""); } }
+        }
+    }
+
+    Section {
+        title: "Media helpers and JavaScript runtimes";
+        CheckBoxRow { checked <=> root.helper-auto; label: "Automatically update managed helpers"; }
+        StyledLineEdit { mono: true; text <=> root.gallery-path; placeholder: "Custom gallery-dl executable (optional)"; }
+        StyledLineEdit { mono: true; text <=> root.runtime-path; placeholder: "Custom JavaScript executable (optional)"; }
+        for helper in root.power-helpers : HorizontalLayout {
+            spacing: 6px;
+            Description { entry: helper; }
+            if helper.id != "" : GhostButton { label: helper.detail == "Not installed" ? "Install" : "Update"; enabled: !root.power-busy; clicked => { root.power-action("helper-update", helper.id); } }
+            if helper.id != "" : GhostButton { label: "Roll Back"; enabled: !root.power-busy; clicked => { root.power-action("helper-rollback", helper.id); } }
+        }
+    }
+
+    Section {
+        title: "Debrid accounts";
+        for account in root.power-accounts : HorizontalLayout {
+            spacing: 6px;
+            Description { entry: account; }
+            GhostButton { label: "Remove"; enabled: !root.power-busy; clicked => { root.power-action("account-remove", account.id); } }
+        }
+        StyledSelect {
+            options: ["Real-Debrid", "AllDebrid", "Premiumize", "TorBox", "Mega-Debrid"];
+            current-index <=> root.debrid-provider;
+            current-value: self.options[root.debrid-provider];
+        }
+        if root.debrid-provider == 4 : StyledLineEdit { text <=> root.debrid-user; placeholder: "Mega-Debrid username"; input-type: InputType.password; }
+        HorizontalLayout {
+            spacing: 6px;
+            StyledLineEdit {
+                horizontal-stretch: 1;
+                text <=> root.debrid-secret;
+                input-type: InputType.password;
+                placeholder: root.debrid-provider == 4 ? "Password" : "API token";
+            }
+            GhostButton { label: "Save Account"; enabled: !root.power-busy && root.debrid-secret != ""; clicked => { root.power-action("account-save", ""); } }
+        }
+    }
+
+    Section {
+        title: "Local integrations and LAN remote control";
+        HorizontalLayout {
+            spacing: 8px;
+            CheckBoxRow { horizontal-stretch: 1; checked <=> root.aria-enabled; label: "Enable aria2 JSON-RPC · 127.0.0.1"; }
+            StyledLineEdit { width: 100px; mono: true; text <=> root.aria-port; placeholder: "Port"; }
+        }
+        if root.aria-enabled : HorizontalLayout {
+            spacing: 6px;
+            Note { horizontal-stretch: 1; text: root.aria-secret == "" ? "Save settings, then load the RPC secret." : "RPC secret copied to the clipboard."; }
+            GhostButton { label: "Copy RPC Secret"; enabled: !root.power-busy; clicked => { root.power-action("aria-secret", ""); } }
+        }
+        CheckBoxRow { checked <=> root.remote-enabled; label: "Enable LAN remote control"; }
+        HorizontalLayout {
+            spacing: 8px;
+            StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.remote-address; placeholder: "LAN IP address"; }
+            StyledLineEdit { width: 100px; mono: true; text <=> root.remote-port; placeholder: "Port"; }
+        }
+        if root.remote-enabled : HorizontalLayout {
+            spacing: 6px;
+            Note { horizontal-stretch: 1; text: root.pair-code == "" ? "Save settings, then generate a code to pair a device." : "Pairing code  " + root.pair-code; font-family: root.pair-code == "" ? Theme.font-sans : Theme.font-mono; }
+            GhostButton { label: "Generate Code"; enabled: !root.power-busy; clicked => { root.power-action("pair", ""); } }
+            GhostButton { label: "Refresh Devices"; enabled: !root.power-busy; clicked => { root.power-action("refresh", ""); } }
+        }
+        for device in root.power-devices : HorizontalLayout {
+            spacing: 6px;
+            Description { entry: device; }
+            GhostButton { label: "Revoke"; enabled: !root.power-busy; clicked => { root.power-action("revoke", device.id); } }
+        }
+    }
+
+    Section {
+        title: "Portable mode and file security";
+        Note { text: root.portable-status; }
+        CheckBoxRow { checked <=> root.mark-downloads; enabled: root.mark-policy == ""; label: "Mark files downloaded from the internet"; }
+        if root.mark-policy != "" : Note { text: root.mark-policy; }
+    }
+}

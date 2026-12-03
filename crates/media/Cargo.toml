@@ -6,13 +6,20 @@ license.workspace = true
 
 [dependencies]
 slipstream-protocol = { path = "../protocol" }
+slipstream-engine = { path = "../engine" }
 chrono.workspace = true
+futures-util.workspace = true
+flate2 = "1"
 hex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }

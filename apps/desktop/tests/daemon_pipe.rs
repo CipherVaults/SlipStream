@@ -584,6 +584,15 @@ async fn batch_import_metadata_exports_and_native_diagnostics_round_trip() {
         updated.tags
     );
     assert!(restarted.get_transfer_snapshot(&other_id).await.is_err());
+    let torrent = restarted.get_transfer_snapshot(&torrent_id).await.unwrap();
+    assert_eq!(torrent.category_id.as_deref(), Some("video"));
+    assert_eq!(torrent.status, TransferStatus::Paused);
+    assert_eq!(
+        restarted
+            .bulk_remove(std::slice::from_ref(&torrent_id), false)
+            .await,
+        1
+    );
     let sidecar: serde_json::Value =
         serde_json::from_slice(&fs::read(metadata_path).unwrap()).unwrap();
     assert!(sidecar.get(&torrent_id).is_none());
@@ -1172,6 +1181,7 @@ async fn local_torrent_picker_and_preview_cache_are_available_to_the_desktop() {
         selected_file_indices: None,
         sequential: false,
         start_paused: false,
+        ..Default::default()
     };
     let mut stale_request = request.clone();
     stale_request.selected_file_indices = Some(vec![0]);
@@ -1234,6 +1244,7 @@ async fn local_torrent_picker_and_preview_cache_are_available_to_the_desktop() {
             selected_file_indices: None,
             sequential: false,
             start_paused: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1422,6 +1433,7 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
                     selected_file_indices: None,
                     sequential: false,
                     start_paused: false,
+                    ..Default::default()
                 },
             })
             .await,
@@ -1436,6 +1448,7 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
                     selected_file_indices: None,
                     sequential: false,
                     start_paused: false,
+                    ..Default::default()
                 },
             })
             .await,
@@ -1485,6 +1498,7 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
             selected_file_indices: Some(vec![0]),
             sequential: false,
             start_paused: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1497,6 +1511,7 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
                 selected_file_indices: None,
                 sequential: false,
                 start_paused: false,
+                ..Default::default()
             },
         })
         .await;
@@ -1777,6 +1792,7 @@ async fn settings_reload_and_rebase_an_empty_torrent_manager() {
             selected_file_indices: None,
             sequential: true,
             start_paused: false,
+            ..Default::default()
         })
         .await
         .unwrap();

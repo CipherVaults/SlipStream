@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SlipStream Remote</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #15181d; color: #e9edf3; }
+  body { max-width: 58rem; margin: auto; padding: 1.5rem 1rem; }
+  h1 { margin-top: 0; }
+  form, .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+  label { width: 100%; }
+  input, button { font: inherit; border: 1px solid #6d7888; border-radius: .4rem; padding: .5rem .7rem; }
+  input { min-width: 0; flex: 1 1 12rem; background: #20262e; color: inherit; }
+  button { background: #283e59; color: inherit; cursor: pointer; }
+  button:hover, button:focus-visible { background: #33577e; }
+  ul { padding: 0; list-style: none; }
+  li { padding: .75rem 0; border-top: 1px solid #424a55; overflow-wrap: anywhere; }
+  #status, #notice { color: #b6c9df; }
+</style>
+<script src="/dashboard.js" defer></script>
+</head>
+<body>
+<h1>SlipStream Remote</h1>
+<form id="pair">
+  <label for="code">Pairing code</label>
+  <input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
+  <button>Pair device</button>
+</form>
+<section id="control" hidden>
+  <p id="status"></p>
+  <form id="add">
+    <label for="url">Download URL</label>
+    <input id="url" type="url" required>
+    <button>Add</button>
+  </form>
+  <form id="limit">
+    <label for="rate">Speed limit in bytes per second (blank for unlimited)</label>
+    <input id="rate" type="number" min="1" step="1">
+    <button>Set limit</button>
+  </form>
+  <h2>Downloads</h2>
+  <ul id="downloads"></ul>
+</section>
+<p id="notice" role="status"></p>
+</body>
+</html>

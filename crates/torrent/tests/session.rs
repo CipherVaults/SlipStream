@@ -32,6 +32,152 @@ fn local_config(path: &Path) -> TorrentManagerConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claims_cover_writes_and_moves_even_when_payload_is_absent() {
+    let dir = tempdir().unwrap();
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    let first = build_v1_single_file_torrent("data.bin", b"first", PIECE as u32).unwrap();
+    let second = build_v1_single_file_torrent("data.bin", b"second", PIECE as u32).unwrap();
+    let paused = TorrentAddOptions {
+        start_paused: true,
+        ..Default::default()
+    };
+    let id = manager
+        .add_torrent_bytes(
+            &first,
+            TorrentAddOptions {
+                selected_file_indices: Some(vec![]),
+                ..paused.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!dir.path().join("data.bin").exists());
+    assert!(matches!(
+        manager
+            .add_torrent_bytes(
+                &second,
+                TorrentAddOptions {
+                    overwrite: true,
+                    ..paused.clone()
+                }
+            )
+            .await,
+        Err(TorrentError::InvalidState(_))
+    ));
+    let other_id = manager
+        .add_torrent_bytes(
+            &second,
+            TorrentAddOptions {
+                save_dir: Some("other".into()),
+                ..paused
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        manager.move_storage(&other_id, dir.path()).await,
+        Err(TorrentError::InvalidState(_))
+    ));
+    assert!(dir.path().join("other/data.bin").is_file());
+    assert!(!dir.path().join("data.bin").exists());
+    manager.remove(&id, false).await.unwrap();
+    manager.move_storage(&other_id, dir.path()).await.unwrap();
+    manager.remove(&other_id, true).await.unwrap();
+    assert!(!dir.path().join("data.bin").exists());
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_preserves_unselected_and_preexisting_files_and_default_add_reuses_owned_files() {
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("pack");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("existing.bin"), b"existing").unwrap();
+    fs::write(output.join("skip.bin"), b"user data").unwrap();
+    let manifest = build_v1_multi_file_torrent(
+        "pack",
+        &[
+            ("existing.bin", &b"existing"[..]),
+            ("owned.bin", &b"owned"[..]),
+            ("untouched.bin", &b"untouched"[..]),
+            ("skip.bin", &b"skip"[..]),
+            ("absent.bin", &b"absent"[..]),
+        ],
+        PIECE as u32,
+    )
+    .unwrap();
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    let paused = TorrentAddOptions {
+        start_paused: true,
+        selected_file_indices: Some(vec![0, 1, 2]),
+        ..Default::default()
+    };
+    assert!(
+        matches!(manager.add_torrent_bytes(&manifest, paused.clone()).await,
+        Err(TorrentError::ExistingFileConflict { paths }) if paths == [output.join("existing.bin")])
+    );
+    assert!(!output.join("owned.bin").exists());
+    let id = manager
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                overwrite: true,
+                ..paused.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!output.join("absent.bin").exists());
+    manager.remove(&id, false).await.unwrap();
+
+    let id = manager
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                selected_file_indices: Some(vec![1, 2]),
+                ..paused
+            },
+        )
+        .await
+        .unwrap();
+    manager.set_file_selected(&id, 2, false).await.unwrap();
+    manager.remove(&id, true).await.unwrap();
+    assert!(!output.join("owned.bin").exists());
+    assert!(output.join("untouched.bin").is_file());
+    assert_eq!(fs::read(output.join("existing.bin")).unwrap(), b"existing");
+    assert_eq!(fs::read(output.join("skip.bin")).unwrap(), b"user data");
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overwrite_refuses_hard_links_for_normal_and_archive_payloads() {
+    let dir = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    let original = elsewhere.path().join("user-file");
+    fs::write(&original, b"user data").unwrap();
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    for name in ["test.bin", "test.zip"] {
+        fs::hard_link(&original, dir.path().join(name)).unwrap();
+        let manifest = build_v1_single_file_torrent(name, b"torrent", PIECE as u32).unwrap();
+        assert!(manager
+            .add_torrent_bytes(
+                &manifest,
+                TorrentAddOptions {
+                    start_paused: true,
+                    overwrite: true,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("hard-linked"));
+    }
+    assert_eq!(fs::read(original).unwrap(), b"user data");
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_recheck_verifies_existing_pieces_and_resets_completion_after_corruption() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("payload.bin");
@@ -52,7 +198,10 @@ async fn force_recheck_verifies_existing_pieces_and_resets_completion_after_corr
         .await
         .unwrap();
     manager.wait_until_completed(&id, WAIT).await.unwrap();
+    assert_eq!(manager.stats(&id).unwrap().seeding_seconds, 0);
+    manager.resume(&id).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
+    manager.pause(&id).await.unwrap();
     let elapsed = manager.stats(&id).unwrap().seeding_seconds;
     assert!(elapsed >= 1);
     manager.force_recheck(&id).await.unwrap();
@@ -68,13 +217,13 @@ async fn force_recheck_verifies_existing_pieces_and_resets_completion_after_corr
     assert_eq!(report.snapshot.status, TransferStatus::Paused);
     assert!(!report.finished);
     assert_eq!(report.completed_pieces, 1);
-    assert_eq!(report.seeding_seconds, 0);
+    assert_eq!(report.seeding_seconds, elapsed);
     assert_eq!(fs::read(&path).unwrap(), corrupt);
 
     fs::write(&path, &payload).unwrap();
     manager.force_recheck(&id).await.unwrap();
     manager.wait_until_completed(&id, WAIT).await.unwrap();
-    assert_eq!(manager.stats(&id).unwrap().seeding_seconds, 0);
+    assert_eq!(manager.stats(&id).unwrap().seeding_seconds, elapsed);
     manager.shutdown().await;
 }
 
@@ -181,8 +330,11 @@ async fn adding_a_tracker_resolves_a_magnet_into_its_new_save_dir() {
     let seed_dir = tempdir().unwrap();
     let leech_dir = tempdir().unwrap();
     let payload = b"payload from a tracker-discovered peer";
-    fs::write(seed_dir.path().join("tracker-seed.bin"), payload).unwrap();
-    let manifest = build_v1_single_file_torrent("tracker-seed.bin", payload, PIECE as u32).unwrap();
+    fs::create_dir(seed_dir.path().join("pack")).unwrap();
+    fs::write(seed_dir.path().join("pack/tracker-seed.bin"), payload).unwrap();
+    let manifest =
+        build_v1_multi_file_torrent("pack", &[("tracker-seed.bin", payload)], PIECE as u32)
+            .unwrap();
     let seed = TorrentManager::new(TorrentManagerConfig {
         listen_port_range: Some(0..1),
         ..local_config(seed_dir.path())
@@ -229,27 +381,36 @@ async fn adding_a_tracker_resolves_a_magnet_into_its_new_save_dir() {
     leech.wait_until_completed(&id, WAIT).await.unwrap();
     assert_eq!(leech.peer_summary(&id).unwrap().trackers, [tracker]);
     assert_eq!(
-        fs::read(leech_dir.path().join("magnet/tracker-seed.bin")).unwrap(),
+        fs::read(leech_dir.path().join("magnet/pack/tracker-seed.bin")).unwrap(),
         payload
     );
     assert!(!leech_dir.path().join("tracker-seed.bin").exists());
+    leech
+        .move_storage(&id, Path::new("relocated"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(leech_dir.path().join("relocated/pack/tracker-seed.bin")).unwrap(),
+        payload
+    );
     tokio::join!(leech.shutdown(), seed.shutdown());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn move_storage_rolls_back_on_collision_then_moves_payload_and_updates_removal_paths() {
     let dir = tempdir().unwrap();
-    let outside = tempdir().unwrap();
     let source = dir.path().join("old");
+    let source_effective = source.join("payloads");
     let target = dir.path().join("new");
     let files = [
         ("nested/a.bin", &b"first"[..]),
         ("nested/b.bin", &b"second"[..]),
     ];
-    fs::create_dir_all(source.join("nested")).unwrap();
-    fs::create_dir_all(target.join("nested")).unwrap();
+    fs::create_dir_all(source_effective.join("nested")).unwrap();
+    let target_effective = target.join("payloads");
+    fs::create_dir_all(target_effective.join("nested")).unwrap();
     for (path, bytes) in files {
-        fs::write(source.join(path), bytes).unwrap();
+        fs::write(source_effective.join(path), bytes).unwrap();
     }
     let manifest = build_v1_multi_file_torrent("payloads", &files, PIECE as u32).unwrap();
     let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
@@ -266,22 +427,31 @@ async fn move_storage_rolls_back_on_collision_then_moves_payload_and_updates_rem
         .await
         .unwrap();
     manager.wait_until_completed(&id, WAIT).await.unwrap();
-    for bad in [outside.path(), Path::new("../escape")] {
+    for bad in [Path::new(r"\\server\share\escape"), Path::new("../escape")] {
         assert!(matches!(
             manager.move_storage(&id, bad).await,
             Err(TorrentError::PathSecurity(_))
         ));
     }
 
-    let collision = target.join(files[1].0);
+    let collision = target_effective.join(files[1].0);
     fs::write(&collision, b"unrelated").unwrap();
     assert!(matches!(manager.move_storage(&id, &target).await,
         Err(TorrentError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
-    assert_eq!(Path::new(&manager.snapshot(&id).unwrap().save_dir), source);
-    assert_eq!(fs::read(source.join(files[0].0)).unwrap(), files[0].1);
-    assert_eq!(fs::read(source.join(files[1].0)).unwrap(), files[1].1);
+    assert_eq!(
+        Path::new(&manager.snapshot(&id).unwrap().save_dir),
+        source_effective
+    );
+    assert_eq!(
+        fs::read(source_effective.join(files[0].0)).unwrap(),
+        files[0].1
+    );
+    assert_eq!(
+        fs::read(source_effective.join(files[1].0)).unwrap(),
+        files[1].1
+    );
     assert_eq!(fs::read(&collision).unwrap(), b"unrelated");
-    assert!(!target.join(files[0].0).exists());
+    assert!(!target_effective.join(files[0].0).exists());
 
     fs::remove_file(collision).unwrap();
     manager.move_storage(&id, Path::new("new")).await.unwrap();
@@ -289,13 +459,22 @@ async fn move_storage_rolls_back_on_collision_then_moves_payload_and_updates_rem
     manager.wait_until_completed(&id, WAIT).await.unwrap();
     let report = manager.stats(&id).unwrap();
     assert_eq!(report.snapshot.status, TransferStatus::Paused);
-    assert_eq!(Path::new(&report.snapshot.save_dir), target);
-    assert!(!source.join("nested").exists());
+    assert_eq!(Path::new(&report.snapshot.save_dir), target_effective);
+    assert!(source_effective.join("nested").is_dir());
+    assert_eq!(
+        fs::read_dir(source_effective.join("nested"))
+            .unwrap()
+            .count(),
+        0
+    );
     for (path, bytes) in files {
-        assert_eq!(fs::read(target.join(path)).unwrap(), bytes);
+        assert_eq!(fs::read(target_effective.join(path)).unwrap(), bytes);
     }
     manager.remove(&id, true).await.unwrap();
-    assert!(!target.join("nested").exists());
+    // These explicitly reused files were present before the torrent was added.
+    for (path, bytes) in files {
+        assert_eq!(fs::read(target_effective.join(path)).unwrap(), bytes);
+    }
     manager.shutdown().await;
 }
 
@@ -569,24 +748,20 @@ async fn hostile_manifests_create_no_files() {
             ),
             "single {segment:?}"
         );
-        assert!(
-            matches!(
-                manager
-                    .add_torrent_bytes(&utf8_name_fixture(segment), TorrentAddOptions::default())
-                    .await,
-                Err(TorrentError::PathSecurity(_))
-            ),
-            "name.utf-8 {segment:?}"
-        );
-        assert!(
-            matches!(
-                manager
-                    .add_torrent_bytes(&utf8_path_fixture(segment), TorrentAddOptions::default())
-                    .await,
-                Err(TorrentError::PathSecurity(_))
-            ),
-            "path.utf-8 {segment:?}"
-        );
+        for (field, manifest) in [
+            ("name.utf-8", utf8_name_fixture(segment)),
+            ("path.utf-8", utf8_path_fixture(segment)),
+        ] {
+            assert!(
+                matches!(
+                    manager
+                        .add_torrent_bytes(&manifest, TorrentAddOptions::default())
+                        .await,
+                    Err(TorrentError::PathSecurity(_))
+                ),
+                "{field} {segment:?}"
+            );
+        }
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
     for v2_bad in [
@@ -676,6 +851,7 @@ async fn hostile_manifests_create_no_files() {
                 selected_file_indices: None,
                 sequential: false,
                 start_paused: false,
+                ..Default::default()
             })
             .await,
         Err(TorrentError::PathSecurity(_))
@@ -719,6 +895,7 @@ async fn add_torrent_from_disk_and_hybrid_metadata_and_empty_selection() {
             selected_file_indices: None,
             sequential: true,
             start_paused: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -870,7 +1047,7 @@ async fn preview_torrent_file_and_attach_cached_magnet_metadata_offline() {
     let manager = TorrentManager::new(local_config(temp.path()))
         .await
         .unwrap();
-    let (preview, bytes) = manager
+    let (preview, bytes, seen_peers) = manager
         .preview_source(
             path.to_str().unwrap(),
             Some(Path::new("outputs")),
@@ -878,6 +1055,7 @@ async fn preview_torrent_file_and_attach_cached_magnet_metadata_offline() {
         )
         .await
         .unwrap();
+    assert!(seen_peers.is_empty());
     assert_eq!(preview.name, "preview.bin");
     assert_eq!(preview.version, "BTv1");
     assert_eq!(preview.total_bytes, 7);
@@ -969,6 +1147,7 @@ async fn offline_magnets_are_registered_and_lifecycle_is_prompt() {
         selected_file_indices: None,
         sequential: true,
         start_paused: false,
+        ..Default::default()
     };
     let id = tokio::time::timeout(Duration::from_secs(1), manager.add_torrent(request.clone()))
         .await
@@ -1008,7 +1187,9 @@ async fn offline_magnets_are_registered_and_lifecycle_is_prompt() {
         manager.snapshot(&paused).unwrap().status,
         TransferStatus::Paused
     );
-    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert!(fs::read_dir(temp.path())
+        .unwrap()
+        .all(|entry| entry.unwrap().file_name() == ".slipstream-torrents"));
     manager.shutdown().await;
 }
 
@@ -1023,12 +1204,13 @@ async fn real_tcp_transfer_and_magnet_selection() {
             (0..(19 * PIECE + 137)).map(|i| (i % 251) as u8).collect(),
         ),
     ];
+    let torrent_folder = "Collection 📦";
     for (name, data) in &files {
-        let path = seed_dir.path().join(name);
+        let path = seed_dir.path().join(torrent_folder).join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, data).unwrap();
     }
-    let manifest = build_v1_multi_file_torrent("Collection 📦", &files, PIECE as u32).unwrap();
+    let manifest = build_v1_multi_file_torrent(torrent_folder, &files, PIECE as u32).unwrap();
     let mut seed_config = local_config(seed_dir.path());
     seed_config.listen_port_range = Some(0..1);
     let seed = TorrentManager::new(seed_config).await.unwrap();
@@ -1146,8 +1328,9 @@ async fn real_tcp_transfer_and_magnet_selection() {
         .iter()
         .any(|tag| tag == "sequential"));
     assert!(report.seen_peers >= 1);
+    let leech_root = leech_dir.path().join(torrent_folder);
     for (name, data) in &files {
-        assert_eq!(&fs::read(leech_dir.path().join(name)).unwrap(), data);
+        assert_eq!(&fs::read(leech_root.join(name)).unwrap(), data);
     }
     let uploaded = seed.stats(&seed_id).unwrap();
     assert!(uploaded.snapshot.uploaded_bytes > 0);
@@ -1167,8 +1350,9 @@ async fn real_tcp_transfer_and_magnet_selection() {
     seed.resume(&seed_id).await.unwrap();
     leech.remove(&id, true).await.unwrap();
     for (name, _) in &files {
-        assert!(!leech_dir.path().join(name).exists());
+        assert!(!leech_root.join(name).exists());
     }
+    assert!(!leech_root.exists());
 
     let magnet = format!("magnet:?xt=urn:btih:{seed_id}&so=1");
     let id = leech
@@ -1183,7 +1367,9 @@ async fn real_tcp_transfer_and_magnet_selection() {
         .await
         .unwrap();
     assert_eq!(leech.snapshot(&id).unwrap().status, TransferStatus::Paused);
-    assert_eq!(fs::read_dir(leech_dir.path()).unwrap().count(), 0);
+    assert!(fs::read_dir(leech_dir.path())
+        .unwrap()
+        .all(|entry| entry.unwrap().file_name() == ".slipstream-torrents"));
     leech.resume(&id).await.unwrap();
     leech.wait_until_completed(&id, WAIT).await.unwrap();
     let report = leech.stats(&id).unwrap();
@@ -1196,18 +1382,10 @@ async fn real_tcp_transfer_and_magnet_selection() {
     assert!(!listed[0].selected);
     assert_eq!(listed[0].downloaded_bytes, 0);
     assert!(listed[1].selected);
-    assert_eq!(
-        &fs::read(leech_dir.path().join(files[1].0)).unwrap(),
-        &files[1].1
-    );
-    assert_eq!(
-        fs::metadata(leech_dir.path().join(files[0].0))
-            .unwrap()
-            .len(),
-        0
-    );
+    assert_eq!(&fs::read(leech_root.join(files[1].0)).unwrap(), &files[1].1);
+    assert!(!leech_root.join(files[0].0).exists());
     leech.remove(&id, false).await.unwrap();
-    assert!(leech_dir.path().join(files[1].0).is_file());
+    assert!(leech_root.join(files[1].0).is_file());
     tokio::join!(leech.shutdown(), seed.shutdown());
 }
 
@@ -1243,6 +1421,7 @@ async fn rejects_oversized_and_non_regular_torrent_sources() {
                 selected_file_indices: None,
                 sequential: false,
                 start_paused: false,
+                ..Default::default()
             })
             .await,
         Err(TorrentError::Metadata(_))
@@ -1256,6 +1435,7 @@ async fn rejects_oversized_and_non_regular_torrent_sources() {
                 selected_file_indices: None,
                 sequential: false,
                 start_paused: false,
+                ..Default::default()
             })
             .await,
         Err(TorrentError::Metadata(_))
@@ -1272,6 +1452,7 @@ async fn rejects_oversized_and_non_regular_torrent_sources() {
                     selected_file_indices: None,
                     sequential: false,
                     start_paused: false,
+                    ..Default::default()
                 })
                 .await,
             Err(TorrentError::PathSecurity(_))
@@ -1284,6 +1465,7 @@ async fn rejects_oversized_and_non_regular_torrent_sources() {
                     selected_file_indices: None,
                     sequential: false,
                     start_paused: false,
+                    ..Default::default()
                 })
                 .await,
             Err(TorrentError::PathSecurity(_))
@@ -1305,6 +1487,7 @@ async fn rejects_oversized_and_non_regular_torrent_sources() {
                     selected_file_indices: None,
                     sequential: false,
                     start_paused: false,
+                    ..Default::default()
                 })
                 .await,
             Err(TorrentError::PathSecurity(_))
@@ -1326,7 +1509,7 @@ async fn shutdown_preserves_uploads_and_remove_recovers_after_delete_failure() {
 
     let mut seed_cfg = local_config(seed_dir.path());
     seed_cfg.listen_port_range = Some(0..1);
-    let seed = TorrentManager::new(seed_cfg).await.unwrap();
+    let seed = TorrentManager::new(seed_cfg.clone()).await.unwrap();
     let leech = TorrentManager::new(local_config(leech_dir.path()))
         .await
         .unwrap();
@@ -1373,6 +1556,21 @@ async fn shutdown_preserves_uploads_and_remove_recovers_after_delete_failure() {
         seed.resume(&seed_id).await,
         Err(TorrentError::InvalidState(_))
     ));
+    drop(seed);
+    let restored_seed = TorrentManager::new(seed_cfg).await.unwrap();
+    restored_seed
+        .wait_until_initialized(&seed_id, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_seed
+            .stats(&seed_id)
+            .unwrap()
+            .snapshot
+            .uploaded_bytes,
+        post_shutdown.snapshot.uploaded_bytes
+    );
+    restored_seed.shutdown().await;
 
     #[cfg(windows)]
     {
@@ -1430,7 +1628,7 @@ async fn remove_rejects_ancestor_junction_without_deleting_outside_file() {
         .unwrap();
     manager.wait_until_initialized(&id, WAIT).await.unwrap();
 
-    let sub_dir = save_dir.path().join("sub");
+    let sub_dir = save_dir.path().join("pack/sub");
     let target_file = sub_dir.join("secret.bin");
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -1559,4 +1757,210 @@ fn create_junction(junction: &Path, target: &Path) {
         "DeviceIoControl FSCTL_SET_REPARSE_POINT failed: {}",
         std::io::Error::last_os_error()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absolute_save_dir_outside_default_dir_is_allowed_and_unsafe_paths_are_rejected() {
+    let default_dir = tempdir().unwrap();
+    let external_dir = tempdir().unwrap();
+    let payload = b"saved outside default_save_dir";
+    let manifest = build_v1_single_file_torrent("game.bin", payload, PIECE as u32).unwrap();
+    fs::write(external_dir.path().join("game.bin"), payload).unwrap();
+
+    let manager = TorrentManager::new(local_config(default_dir.path()))
+        .await
+        .unwrap();
+
+    // Unsafe absolute/relative save dirs must still be rejected.
+    let mut bad_dirs = vec![
+        Path::new(r"\\server\share\Games").to_path_buf(),
+        Path::new(r"\\?\UNC\server\share\Games").to_path_buf(),
+        external_dir.path().join("..").join("escape"),
+        external_dir.path().join("file:ads"),
+        Path::new("../escape").to_path_buf(),
+    ];
+    #[cfg(windows)]
+    let junction_holder = {
+        let holder = tempdir().unwrap();
+        let junction = holder.path().join("linked-games");
+        create_junction(&junction, external_dir.path());
+        bad_dirs.push(junction);
+        holder
+    };
+    for bad in &bad_dirs {
+        assert!(
+            matches!(
+                manager
+                    .add_torrent_bytes(
+                        &manifest,
+                        TorrentAddOptions {
+                            save_dir: Some(bad.clone()),
+                            start_paused: true,
+                            overwrite: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(TorrentError::PathSecurity(_))
+            ),
+            "expected PathSecurity error for {}",
+            bad.display()
+        );
+    }
+
+    // Ordinary absolute path outside default_save_dir succeeds.
+    let id = manager
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                save_dir: Some(external_dir.path().to_path_buf()),
+                start_paused: true,
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    manager.wait_until_completed(&id, WAIT).await.unwrap();
+    assert_eq!(
+        Path::new(&manager.snapshot(&id).unwrap().save_dir),
+        external_dir.path()
+    );
+    // Removing preserves pre-existing files even when explicitly reused.
+    manager.remove(&id, true).await.unwrap();
+    assert!(external_dir.path().is_dir());
+    assert_eq!(
+        fs::read(external_dir.path().join("game.bin")).unwrap(),
+        payload
+    );
+
+    // Windows verbatim disk prefix `\\?\C:\...` is normalized and accepted.
+    #[cfg(windows)]
+    {
+        fs::write(external_dir.path().join("game.bin"), payload).unwrap();
+        let verbatim = Path::new(&format!(r"\\?\{}", external_dir.path().display())).to_path_buf();
+        let id = manager
+            .add_torrent_bytes(
+                &manifest,
+                TorrentAddOptions {
+                    save_dir: Some(verbatim),
+                    start_paused: true,
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manager.wait_until_completed(&id, WAIT).await.unwrap();
+        assert_eq!(
+            Path::new(&manager.snapshot(&id).unwrap().save_dir),
+            external_dir.path()
+        );
+        manager.remove(&id, false).await.unwrap();
+        drop(junction_holder);
+    }
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_file_torrents_save_in_named_subfolders_without_colliding_and_resume_with_overwrite()
+{
+    let default_dir = tempdir().unwrap();
+    let games_dir = tempdir().unwrap();
+    let alpha_files = [
+        ("MD5/fitgirl-bins.md5", &b"alpha-md5-checksum"[..]),
+        ("setup.exe", &b"alpha-installer-binary"[..]),
+    ];
+    let beta_files = [
+        ("MD5/fitgirl-bins.md5", &b"beta-md5-checksum"[..]),
+        ("setup.exe", &b"beta-installer-binary"[..]),
+    ];
+    let alpha_manifest =
+        build_v1_multi_file_torrent("Repack Alpha", &alpha_files, PIECE as u32).unwrap();
+    let beta_manifest =
+        build_v1_multi_file_torrent("Repack Beta", &beta_files, PIECE as u32).unwrap();
+
+    // Pre-populate Alpha's files to verify overwrite: true resumes existing files without os error 80.
+    let alpha_dir = games_dir.path().join("Repack Alpha");
+    let beta_dir = games_dir.path().join("Repack Beta");
+    for (rel, data) in alpha_files {
+        let p = alpha_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    for (rel, data) in beta_files {
+        let p = beta_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+
+    let manager = TorrentManager::new(local_config(default_dir.path()))
+        .await
+        .unwrap();
+
+    // Both torrents target the same top-level `games_dir` without colliding on `MD5/fitgirl-bins.md5`.
+    let alpha_id = manager
+        .add_torrent_bytes(
+            &alpha_manifest,
+            TorrentAddOptions {
+                save_dir: Some(games_dir.path().to_path_buf()),
+                start_paused: true,
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let beta_id = manager
+        .add_torrent_bytes(
+            &beta_manifest,
+            TorrentAddOptions {
+                save_dir: Some(games_dir.path().to_path_buf()),
+                start_paused: true,
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    manager.wait_until_completed(&alpha_id, WAIT).await.unwrap();
+    manager.wait_until_completed(&beta_id, WAIT).await.unwrap();
+    assert_eq!(
+        Path::new(&manager.snapshot(&alpha_id).unwrap().save_dir),
+        alpha_dir
+    );
+    assert_eq!(
+        Path::new(&manager.snapshot(&beta_id).unwrap().save_dir),
+        beta_dir
+    );
+
+    // Removing a seeded torrent preserves explicitly reused data.
+    manager.remove(&alpha_id, true).await.unwrap();
+    assert!(alpha_dir.join("MD5/fitgirl-bins.md5").is_file());
+    assert!(games_dir.path().is_dir());
+    assert!(beta_dir.join("MD5/fitgirl-bins.md5").is_file());
+
+    // If save_dir already ends with the torrent folder name, do not double-nest it.
+    manager.remove(&beta_id, false).await.unwrap();
+    let beta_id2 = manager
+        .add_torrent_bytes(
+            &beta_manifest,
+            TorrentAddOptions {
+                save_dir: Some(beta_dir.clone()),
+                start_paused: true,
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    manager.wait_until_completed(&beta_id2, WAIT).await.unwrap();
+    assert_eq!(
+        Path::new(&manager.snapshot(&beta_id2).unwrap().save_dir),
+        beta_dir
+    );
+    assert!(!beta_dir.join("Repack Beta").exists());
+    manager.shutdown().await;
 }

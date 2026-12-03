@@ -261,19 +261,20 @@ export class StreamNavigationState {
   private lastHref: string;
 
   constructor(initialHref: string) {
-    this.lastHref = initialHref;
+    this.lastHref = withoutFragment(initialHref);
   }
 
   sync(currentHref: string): boolean {
-    if (currentHref === this.lastHref) return false;
-    this.lastHref = currentHref;
+    const href = withoutFragment(currentHref);
+    if (href === this.lastHref) return false;
+    this.lastHref = href;
     this.streamUrl = undefined;
     this.epoch += 1;
     return true;
   }
 
   update(epochAtRequest: number, hrefAtRequest: string, currentHref: string, observedUrl: string | undefined): void {
-    if (epochAtRequest === this.epoch && hrefAtRequest === currentHref) {
+    if (epochAtRequest === this.epoch && withoutFragment(hrefAtRequest) === withoutFragment(currentHref)) {
       this.streamUrl = observedUrl;
     }
   }
@@ -282,4 +283,8 @@ export class StreamNavigationState {
     this.sync(currentHref);
     return httpUrl(videoSrc)?.href ?? this.streamUrl ?? currentHref;
   }
+}
+
+export function withoutFragment(href: string): string {
+  return href.split("#", 1)[0];
 }

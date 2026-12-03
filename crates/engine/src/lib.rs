@@ -1,21 +1,36 @@
 //! HTTP downloads with resumable ranges, persistent queues, and batched telemetry.
 
+mod browser_replay;
+mod browserlike;
 mod download;
+pub mod folder;
+mod hosts;
 mod http;
+pub mod hub;
 mod limiter;
 mod output;
 mod proxy;
+mod ranges;
+pub mod remotezip;
+pub mod repair;
+mod site_rules;
+pub mod sites;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod wildcard;
 
+pub use browserlike::HostConnectionMode;
+pub use hosts::{HostLimits, LearnedHostLimit};
 pub use http::validate_redirect_target;
 pub use output::numbered_filename;
 pub use proxy::{system_http_proxy_for, EngineProxyConfig};
+pub use remotezip::{RemoteZipEntry, RemoteZipPreview};
+pub use repair::ResumeMetadata;
+pub use site_rules::SiteRuleMatcher;
 pub use slipstream_protocol::{
     AddHttpDownloadRequest, PostQueueAction, RefreshDownloadUrlRequest, SegmentSnapshot,
-    SegmentState, TelemetryBatch, TransferSnapshot, TransferStatus,
+    SegmentState, SiteProxyMode, SiteRule, TelemetryBatch, TransferSnapshot, TransferStatus,
 };
 pub use wildcard::{expand_wildcard_url, MAX_WILDCARD_EXPANSION};
 
@@ -49,6 +64,10 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error(transparent)]
+    Site(#[from] sites::SiteRefusal),
+    #[error("download form failed: {0}")]
+    Form(Box<EngineError>),
+    #[error(transparent)]
     Url(#[from] slipstream_protocol::UrlSecurityError),
     #[error(transparent)]
     Path(#[from] slipstream_protocol::PathSecurityError),
@@ -67,6 +86,7 @@ pub enum EngineError {
         status: reqwest::StatusCode,
         retry_after: Option<Duration>,
         sent_cookie: bool,
+        host: String,
     },
     #[error("invalid HTTP response: {0}")]
     InvalidResponse(&'static str),
@@ -84,6 +104,8 @@ pub enum EngineError {
     Interrupted,
     #[error("download representation changed or server refused its range")]
     RestartRequired,
+    #[error("remote file changed")]
+    FileChanged,
     #[error("download engine is closed")]
     Closed,
 }
@@ -236,7 +258,8 @@ pub(crate) struct Inner {
     wake: Notify,
     outputs: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
-    host_connection_caps: Mutex<HashMap<String, (usize, Instant)>>,
+    mark_downloads: std::sync::atomic::AtomicBool,
+    host_limits: Arc<HostLimits>,
 }
 
 struct State {
@@ -263,6 +286,7 @@ pub(crate) struct Job {
     segments: Segments,
     limiter: Arc<Limiter>,
     pub connect_rtt_ms: Option<u32>,
+    pub connection: Option<slipstream_protocol::ObservedConnection>,
 }
 
 impl State {
@@ -308,7 +332,22 @@ impl DownloadEngine {
     }
 
     pub async fn new_with_proxy(config: EngineConfig, proxy: EngineProxyConfig) -> Result<Self> {
-        let http = Http::new(config.allow_loopback, config.request_timeout, &proxy)?;
+        Self::new_with_site_rules(config, proxy, Vec::new()).await
+    }
+
+    pub async fn new_with_site_rules(
+        config: EngineConfig,
+        proxy: EngineProxyConfig,
+        site_rules: Vec<SiteRule>,
+    ) -> Result<Self> {
+        let http = Http::configured(
+            config.allow_loopback,
+            config.request_timeout,
+            proxy,
+            Arc::new(SiteRuleMatcher::new(site_rules)?),
+            Arc::default(),
+            Arc::default(),
+        )?;
         let path = config.db_path.clone();
         let (database, queues, jobs) = tokio::task::spawn_blocking(move || {
             let mut db = Database::open(&path)?;
@@ -346,11 +385,13 @@ impl DownloadEngine {
                 ) {
                     let prev_headers = !record.headers.is_empty();
                     let prev_referrer = record.referrer.is_some();
+                    let prev_origin = record.origin_page_url.is_some();
                     let prev_url = record.source_url.clone();
                     let prev_mirrors = record.mirror_urls.clone();
                     scrub_record_credentials(&mut record);
                     if prev_headers
                         || prev_referrer
+                        || prev_origin
                         || record.source_url != prev_url
                         || record.mirror_urls != prev_mirrors
                     {
@@ -364,6 +405,7 @@ impl DownloadEngine {
                         segments,
                         record,
                         connect_rtt_ms: None,
+                        connection: None,
                     },
                 );
             }
@@ -386,6 +428,8 @@ impl DownloadEngine {
             .collect();
         let inner = Arc::new(Inner {
             site_authorization: RwLock::default(),
+            mark_downloads: std::sync::atomic::AtomicBool::new(true),
+            host_limits: Arc::clone(&http.limits),
             http: RwLock::new(Arc::new(http)),
             global_limiter: Limiter::new(config.global_speed_limit_bps),
             events: broadcast::channel(256).0,
@@ -403,7 +447,6 @@ impl DownloadEngine {
                 scheduling_paused: false,
                 closing: false,
             }),
-            host_connection_caps: Mutex::new(HashMap::new()),
             config,
         });
         let supervisor = tokio::spawn(Arc::clone(&inner).supervise());
@@ -417,15 +460,50 @@ impl DownloadEngine {
     }
 
     pub fn set_proxy_config(&self, config: EngineProxyConfig) -> Result<()> {
-        let http = Http::new(
+        let mut current = self.inner.http.write().unwrap();
+        let http = Http::configured(
             self.inner.config.allow_loopback,
             self.inner.config.request_timeout,
-            &config,
+            config,
+            Arc::clone(&current.rules),
+            Arc::clone(&current.modes),
+            Arc::clone(&current.limits),
         )?;
-        *self.inner.http.write().unwrap() = Arc::new(http);
+        *current = Arc::new(http);
         Ok(())
     }
 
+    pub fn set_site_rules(&self, rules: Vec<SiteRule>) -> Result<()> {
+        let rules = Arc::new(SiteRuleMatcher::new(rules)?);
+        let mut current = self.inner.http.write().unwrap();
+        *current = Arc::new(Http::configured(
+            self.inner.config.allow_loopback,
+            self.inner.config.request_timeout,
+            current.config.clone(),
+            rules,
+            Arc::clone(&current.modes),
+            Arc::clone(&current.limits),
+        )?);
+        Ok(())
+    }
+
+    pub fn learned_host_limits(&self) -> Vec<LearnedHostLimit> {
+        self.inner.host_limits.learned()
+    }
+
+    pub fn set_mark_downloads(&self, enabled: bool) {
+        self.inner
+            .mark_downloads
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn forget_host_limit(&self, host: &str) {
+        self.inner.host_limits.forget(host);
+    }
+
+    pub fn host_connection_mode(&self, host: &str) -> HostConnectionMode {
+        self.inner.http.read().unwrap().modes.get(host)
+    }
     /// Resolve managed authorization when a primary or mirror source is used.
     /// These headers are scoped to the attempt and never written to the database.
     pub fn set_site_authorization_provider(
@@ -494,6 +572,7 @@ impl DownloadEngine {
             request.referrer.as_deref(),
             self.inner.config.allow_loopback,
         )?;
+        browser_replay::validate(request, self.inner.config.allow_loopback)?;
         let filename = match request.filename.as_deref() {
             Some(filename) => sanitize_filename(filename)?,
             None => filename_from_url(&source.url),
@@ -570,11 +649,22 @@ impl DownloadEngine {
             .unwrap_or_else(|| self.inner.config.default_download_dir.clone());
         let now = Utc::now();
         Ok(Record {
+            browser_form_required: request.browser.form_body.is_some(),
+            private_window: request.browser.private_window,
+            browser: request.browser,
             id: Uuid::new_v4().to_string(),
             filename,
             use_server_filename: request.filename.is_none(),
             source_domain: source.url.host_str().unwrap_or_default().to_owned(),
             source_url: source.url.to_string(),
+            origin_page_url: request
+                .origin_page_url
+                .map(|url| {
+                    http::validate_download_url(&url, self.inner.config.allow_loopback)
+                        .map(String::from)
+                })
+                .transpose()?,
+            resolved_page: false,
             mirror_urls: request.mirror_urls,
             representation_source: 0,
             expected_size_bytes: request.expected_size_bytes,
@@ -627,10 +717,39 @@ impl DownloadEngine {
                 record,
                 segments: Segments::new(),
                 connect_rtt_ms: None,
+                connection: None,
             },
         );
         self.inner.status(&id, status);
         id
+    }
+
+    /// Returns canonical URLs already represented by registered HTTP transfers.
+    pub fn existing_download_urls<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a str>,
+    ) -> HashSet<String> {
+        let state = self.inner.lock();
+        let current = state
+            .jobs
+            .values()
+            .filter_map(|job| duplicate_url(&job.record.source_url))
+            .collect::<HashSet<_>>();
+        let redacted = state
+            .jobs
+            .values()
+            .filter_map(|job| job.record.duplicate_url_digest.as_deref())
+            .collect::<HashSet<_>>();
+        urls.into_iter()
+            .filter(|raw| {
+                duplicate_url(raw).is_some_and(|url| {
+                    current.contains(&url)
+                        || url.query().is_some()
+                            && redacted.contains(duplicate_url_digest(&url).as_str())
+                })
+            })
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn find_duplicate(
@@ -761,7 +880,12 @@ impl DownloadEngine {
                 None => {
                     record.queue_id = DEFAULT_QUEUE.into();
                     record.queue_paused = false;
-                    if running.is_some_and(|run| run.desired != Some(TransferStatus::Canceled)) {
+                    if running.is_some_and(|run| {
+                        !matches!(
+                            run.desired,
+                            Some(TransferStatus::Canceled | TransferStatus::Completed)
+                        )
+                    }) {
                         stop.push((record.id.clone(), TransferStatus::Paused));
                     }
                 }
@@ -1079,6 +1203,7 @@ impl DownloadEngine {
         let mut record = job.record.clone();
         record.source_domain = source.url.host_str().unwrap_or_default().to_owned();
         record.source_url = source.url.to_string();
+        record.resolved_page = false;
         record.headers = request.headers;
         record.referrer = request
             .referrer
@@ -1111,6 +1236,14 @@ impl DownloadEngine {
         self.stop_transfer(id, TransferStatus::Canceled).await
     }
 
+    /// Publish the bytes already saved from an active unknown-size stream.
+    pub async fn stop_and_keep(&self, id: &str) -> Result<()> {
+        self.stop_transfer(id, TransferStatus::Completed).await
+    }
+
+    pub async fn keep_partial(&self, id: &str) -> Result<()> {
+        self.stop_and_keep(id).await
+    }
     /// Remove credentials from a terminal row, including records from older versions.
     pub fn scrub_transfer_credentials(&self, id: &str) -> Result<()> {
         let mut state = self.inner.lock();
@@ -1134,6 +1267,25 @@ impl DownloadEngine {
             let mut state = self.inner.lock();
             state.open()?;
             let current = state.job(id)?.record.status;
+            if target == TransferStatus::Completed {
+                let job = state.job(id)?;
+                if current != TransferStatus::Active
+                    || job.record.total.is_some()
+                    || job.record.ranges
+                    || !job
+                        .segments
+                        .values()
+                        .any(|segment| segment.cursor > segment.start)
+                    || !state
+                        .running
+                        .get(id)
+                        .is_some_and(|run| run.desired.is_none() || run.desired == Some(target))
+                {
+                    return Err(EngineError::InvalidState(
+                        "stop and keep requires an active unknown-size stream with saved bytes",
+                    ));
+                }
+            }
             if state.job(id)?.record.queue_paused {
                 let (db, job) = state.job_mut(id)?;
                 let mut record = job.record.clone();
@@ -1151,7 +1303,10 @@ impl DownloadEngine {
                 return Err(EngineError::InvalidState("transfer has already finished"));
             }
             if let Some(control) = state.running.get_mut(id) {
-                if control.desired != Some(TransferStatus::Canceled) {
+                if !matches!(
+                    control.desired,
+                    Some(TransferStatus::Canceled | TransferStatus::Completed)
+                ) {
                     control.desired = Some(target);
                 }
                 control.stop.send_replace(true);
@@ -1169,6 +1324,16 @@ impl DownloadEngine {
             Some(Ok(final_status)) if final_status == target => Ok(()),
             Some(Ok(TransferStatus::Completed | TransferStatus::Canceled)) => {
                 Err(EngineError::InvalidState("transfer has already finished"))
+            }
+            Some(Ok(_)) if target == TransferStatus::Completed => {
+                let state = self.inner.lock();
+                let record = &state.job(id)?.record;
+                Err(EngineError::InvalidRequest(
+                    record
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "stream could not be finalized".into()),
+                ))
             }
             Some(Ok(_)) => Ok(()),
             Some(Err(message)) => Err(EngineError::InvalidRequest(message)),
@@ -1340,8 +1505,10 @@ fn save_completed(db: &mut Database, jobs: &mut HashMap<String, Job>, id: &str) 
 }
 
 fn scrub_record_credentials(record: &mut Record) {
+    record.browser = Default::default();
     record.headers.clear();
     record.referrer = None;
+    record.origin_page_url = None;
     if record.duplicate_url_digest.is_none() {
         // Retain exact duplicate matching after redacting a signed query string.
         record.duplicate_url_digest = duplicate_url(&record.source_url)
@@ -1378,46 +1545,6 @@ impl Inner {
             transfer_id: id.to_owned(),
             status,
         });
-    }
-
-    fn learned_host_cap(&self, host: &str) -> Option<usize> {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return None;
-        }
-        const HOST_CAP_TTL: Duration = Duration::from_secs(15 * 60);
-        let now = Instant::now();
-        let mut caps = self.host_connection_caps.lock().unwrap();
-        caps.retain(|_, (_, recorded_at)| now.duration_since(*recorded_at) < HOST_CAP_TTL);
-        caps.get(&key).map(|(cap, _)| (*cap).max(1))
-    }
-
-    fn record_host_cap(&self, host: &str, cap: usize) {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return;
-        }
-        const MAX_HOST_CAPS: usize = 128;
-        const HOST_CAP_TTL: Duration = Duration::from_secs(15 * 60);
-        let now = Instant::now();
-        let clamped = cap.max(1);
-        let mut caps = self.host_connection_caps.lock().unwrap();
-        caps.retain(|_, (_, recorded_at)| now.duration_since(*recorded_at) < HOST_CAP_TTL);
-        if let Some((existing, recorded_at)) = caps.get_mut(&key) {
-            *existing = (*existing).min(clamped);
-            *recorded_at = now;
-            return;
-        }
-        if caps.len() >= MAX_HOST_CAPS {
-            if let Some(oldest) = caps
-                .iter()
-                .min_by_key(|(_, (_, recorded_at))| *recorded_at)
-                .map(|(k, _)| k.clone())
-            {
-                caps.remove(&oldest);
-            }
-        }
-        caps.insert(key, (clamped, now));
     }
 
     fn request_shutdown(&self) {
@@ -1566,6 +1693,9 @@ impl Inner {
             }
             Err(error) => {
                 let (status, error) = match (run.desired, error) {
+                    (Some(TransferStatus::Completed), error) => {
+                        (TransferStatus::Failed, Some(error.to_string()))
+                    }
                     (Some(desired), _) => (desired, None),
                     (_, EngineError::Interrupted) => (TransferStatus::Paused, None),
                     (_, error) => (TransferStatus::Failed, Some(error.to_string())),
@@ -1702,6 +1832,7 @@ impl Job {
             playlist_total: None,
             speed_limit_bps: record.speed_limit_bps,
             connect_rtt_ms: self.connect_rtt_ms,
+            connection: self.connection,
             description: record.description.clone(),
             category_id: None,
             tags: Vec::new(),

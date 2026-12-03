@@ -1,14 +1,17 @@
+use crate::browser_replay::{self, Replay};
 use crate::http::{
-    connect_rtt_ms, protocol, ContentCoding, FetchProfile, GetOutcome, Http, Metadata, ProbeMode,
-    RestartReason, Source, Validators,
+    connect_rtt_ms, observed_connection, protocol, ContentCoding, FetchProfile, GetOutcome, Http,
+    ProbeMode, RestartReason, Source, Validators,
 };
 use crate::limiter::Limiter;
 use crate::output;
+use crate::sites::{self, ResolvedProbe};
 use crate::storage::{Record, Segment, Segments};
 use crate::{EngineError, EngineEvent, Inner, Result, SegmentState, TransferStatus};
 use chrono::Utc;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::{header::AUTHORIZATION, Response, StatusCode};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::path::PathBuf;
@@ -17,23 +20,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{watch, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Instant;
+use url::Url;
 
 const SPLIT_THRESHOLD: u64 = 512 * 1024;
 const WRITE_SIZE: usize = 16 * 1024;
 const _: () = assert!(WRITE_SIZE as u64 <= SPLIT_THRESHOLD / 2);
 const RETRIES: u32 = 6;
 const RESTARTS: usize = 3;
+const MAX_LINK_REFRESHES: usize = 8;
+const SLOW_SAMPLE: Duration = Duration::from_secs(1);
 
 struct Run<'a> {
     engine: &'a Inner,
     id: &'a str,
-    source_domain: String,
     source: Source,
+    active_source: AsyncMutex<ActiveSource>,
     source_index: usize,
     expected_mirror_size: Option<u64>,
     more_sources: bool,
+    replay: Option<Replay>,
     http: Arc<Http>,
     limiter: Arc<Limiter>,
     queue_limiter: Arc<Limiter>,
@@ -44,12 +51,20 @@ struct Run<'a> {
     range_fallback_tried: AtomicBool,
 }
 
+struct ActiveSource {
+    source: Source,
+    refresh_seed: Option<Source>,
+    attempted: HashSet<Url>,
+    generation: u32,
+}
+
 struct ConcurrencyState {
     effective_max_workers: usize,
     active_workers: usize,
     retiring_workers: usize,
     retry_at: Option<Instant>,
     retired_on_congestion: bool,
+    host: String,
 }
 
 struct Plan {
@@ -58,7 +73,7 @@ struct Plan {
     ranges: bool,
     conditional: bool,
     indices: Vec<u8>,
-    response: Option<Response>,
+    response: Option<(Response, Vec<u8>)>,
 }
 
 enum SegmentOutcome {
@@ -121,12 +136,13 @@ impl Inner {
                 Arc::clone(&state.queue_limiters[&job.record.queue_id]),
             )
         };
-        let primary = Source::new(
+        let mut primary = Source::new(
             &record.source_url,
             &record.headers,
             record.referrer.as_deref(),
             self.config.allow_loopback,
         )?;
+        let replay = browser_replay::prepare(&record, &mut primary, self.config.allow_loopback)?;
         let http = Arc::clone(&self.http.read().unwrap());
         let authorization = if primary.headers.contains_key(AUTHORIZATION) {
             None
@@ -151,19 +167,33 @@ impl Inner {
                     source.headers.insert(AUTHORIZATION, header);
                 }
             }
-            let source_domain = source.url.host_str().unwrap_or_default().to_owned();
-            let initial_workers = self.learned_host_cap(&source_domain).map_or_else(
-                || usize::from(record.max_connections),
-                |cap| cap.min(usize::from(record.max_connections)).max(1),
-            );
+            let initial_workers = worker_cap(self, &http, &source.url, record.max_connections);
+            let refresh_seed = if index == 0 {
+                record
+                    .origin_page_url
+                    .as_deref()
+                    .map(|url| source.for_mirror(url, self.config.allow_loopback))
+                    .transpose()?
+                    .or_else(|| {
+                        (record.resolved_page || sites::known_site(&source)).then(|| source.clone())
+                    })
+            } else {
+                sites::known_site(&source).then(|| source.clone())
+            };
             let run = Run {
                 engine: self,
                 id,
-                source_domain,
+                active_source: AsyncMutex::new(ActiveSource {
+                    source: source.clone(),
+                    refresh_seed,
+                    attempted: HashSet::new(),
+                    generation: 0,
+                }),
                 source,
                 source_index: index,
                 expected_mirror_size: mirror.and(record.expected_size_bytes),
                 more_sources: index < record.mirror_urls.len(),
+                replay: if index == 0 { replay.clone() } else { None },
                 http: Arc::clone(&http),
                 limiter: Arc::clone(&limiter),
                 queue_limiter: Arc::clone(&queue_limiter),
@@ -174,6 +204,7 @@ impl Inner {
                     retiring_workers: 0,
                     retry_at: None,
                     retired_on_congestion: false,
+                    host: record.source_domain.clone(),
                 }),
                 concurrency_changed: watch::channel(()).0,
                 has_written: AtomicBool::new(false),
@@ -185,6 +216,10 @@ impl Inner {
                 None
             };
             let resumed = resume.is_some();
+            if resumed && (record.resolved_page || sites::known_site(&run.source)) {
+                let resolved = run.probe(&mut stop, ProbeMode::HeadThenRange).await?;
+                run.active_source.lock().await.source = resolved.source;
+            }
             result = run.download(&mut stop, resume).await;
             if resumed
                 || run.has_written.load(Ordering::Relaxed)
@@ -215,8 +250,18 @@ impl Run<'_> {
             None => self.fresh_plan(stop, ProbeMode::HeadThenRange).await?,
         };
         for restarts in 0..=RESTARTS {
-            match self.execute_plan(&mut plan, stop).await {
-                Ok(None) => return self.finalize(stop).await,
+            let status = self.execute_plan(&mut plan, stop).await;
+            if self.keep_requested() {
+                return self.finalize_kept_stream(&plan).await;
+            }
+            match status {
+                Ok(None) => {
+                    let result = self.finalize(stop).await;
+                    if matches!(result, Err(EngineError::Interrupted)) && self.keep_requested() {
+                        return self.finalize_kept_stream(&plan).await;
+                    }
+                    return result;
+                }
                 Ok(Some(reason)) if restarts < RESTARTS => {
                     let mode = if reason == RestartReason::RangeUnsupported || !plan.ranges {
                         ProbeMode::Full
@@ -272,6 +317,7 @@ impl Run<'_> {
 
     async fn fetch<T, F: Future<Output = Result<T>>>(
         &self,
+        source: &Source,
         probing: bool,
         mut request: impl FnMut(FetchProfile) -> F,
     ) -> Result<T> {
@@ -312,10 +358,12 @@ impl Run<'_> {
             if !probing && (self.has_written.load(Ordering::Relaxed) || self.active_workers() > 1) {
                 break;
             }
-            let Some(next) = profile.fallback(&self.source, *sent_cookie, ipv4_exhausted) else {
+            let Some(next) = profile.fallback(source, *sent_cookie, ipv4_exhausted) else {
                 break;
             };
-            let attempted = request(next).await;
+            let mut attempted_profile = next;
+            attempted_profile.single_connection_mode = true;
+            let attempted = request(attempted_profile).await;
             if attempted
                 .as_ref()
                 .is_err_and(|error| next.ipv4_unavailable(error))
@@ -341,6 +389,78 @@ impl Run<'_> {
         self.concurrency.lock().unwrap().active_workers
     }
 
+    async fn get(
+        &self,
+        range: Option<(u64, u64)>,
+        total: Option<u64>,
+        validators: &Validators,
+        conditional: bool,
+    ) -> Result<GetOutcome> {
+        loop {
+            let (source, generation) = {
+                let current = self.active_source.lock().await;
+                (current.source.clone(), current.generation)
+            };
+            let result = self
+                .fetch(&source, false, |profile| {
+                    self.http.get_or_restart(
+                        &source,
+                        profile,
+                        range,
+                        total,
+                        validators,
+                        conditional || (range.is_some() && generation > 0),
+                    )
+                })
+                .await;
+            if !matches!(
+                result,
+                Err(EngineError::Status {
+                    status: StatusCode::FORBIDDEN | StatusCode::GONE,
+                    ..
+                })
+            ) {
+                return result;
+            }
+            let mut active = self.active_source.lock().await;
+            if generation != active.generation {
+                continue;
+            }
+            let Some(seed) = active.refresh_seed.clone() else {
+                return result;
+            };
+            if active.attempted.len() >= MAX_LINK_REFRESHES
+                || active.attempted.contains(&source.url)
+            {
+                return result;
+            }
+            let refreshed = self
+                .fetch(&seed, true, |profile| {
+                    sites::probe(&self.http, &seed, profile, ProbeMode::HeadThenRange)
+                })
+                .await;
+            active.attempted.insert(source.url.clone());
+            let refreshed = refreshed?;
+            let mut fresh_source = refreshed.source;
+            if fresh_source.url == seed.url && refreshed.metadata.url != seed.url {
+                fresh_source = match refreshed.metadata.response {
+                    Some(response) => fresh_source.follow_page(
+                        &response,
+                        &refreshed.metadata.url,
+                        self.http.allow_loopback,
+                    )?,
+                    None => fresh_source
+                        .for_mirror(refreshed.metadata.url.as_str(), self.http.allow_loopback)?,
+                };
+            }
+            if !refreshed.resolved && fresh_source.url == seed.url {
+                return result;
+            }
+            active.source = fresh_source;
+            active.generation += 1;
+        }
+    }
+
     async fn wait_for_server(&self, stop: &mut Stop) -> Result<()> {
         loop {
             let deadline = self.concurrency.lock().unwrap().retry_at;
@@ -352,12 +472,35 @@ impl Run<'_> {
         }
     }
 
-    async fn probe(&self, stop: &mut Stop, mode: ProbeMode) -> Result<Metadata> {
+    async fn probe(&self, stop: &mut Stop, mode: ProbeMode) -> Result<ResolvedProbe> {
         self.wait_for_server(stop).await?;
+        let source = self.active_source.lock().await.source.clone();
+        if let Some(replay) = &self.replay {
+            let form = if replay.requires_form() {
+                self.lock_browser_form()
+            } else {
+                None
+            };
+            return stop.during(replay.probe(&self.http, &source, form)).await;
+        }
         for retry in 0..=RETRIES {
             let response = stop
-                .during(self.fetch(true, |profile| self.http.probe(&self.source, profile, mode)))
+                .during(self.fetch(&source, true, |profile| {
+                    sites::probe(&self.http, &source, profile, mode)
+                }))
                 .await;
+            if let Err(EngineError::Status {
+                status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                host,
+                ..
+            }) = &response
+            {
+                let mut concurrency = self.concurrency.lock().unwrap();
+                concurrency.effective_max_workers = (concurrency.effective_max_workers / 2).max(1);
+                self.engine
+                    .host_limits
+                    .back_off(host, concurrency.effective_max_workers);
+            }
             match response {
                 Err(error) if error.is_transient() && retry < RETRIES && !self.more_sources => {
                     stop.wait(retry_delay(retry, true, &error)).await?
@@ -368,8 +511,24 @@ impl Run<'_> {
         unreachable!("probe loop returns after its final attempt")
     }
 
+    fn lock_browser_form(&self) -> Option<String> {
+        self.engine
+            .lock()
+            .jobs
+            .get_mut(self.id)?
+            .record
+            .browser
+            .form_body
+            .take()
+    }
+
     async fn fresh_plan(&self, stop: &mut Stop, mode: ProbeMode) -> Result<Plan> {
-        let meta = self.probe(stop, mode).await?;
+        let ResolvedProbe {
+            metadata: meta,
+            source,
+            prefix,
+            resolved,
+        } = self.probe(stop, mode).await?;
         if self
             .expected_mirror_size
             .is_some_and(|size| meta.total != Some(size))
@@ -389,6 +548,20 @@ impl Run<'_> {
             ));
         }
         stop.check()?;
+        {
+            let mut active = self.active_source.lock().await;
+            active.source = source;
+            if resolved && active.refresh_seed.is_none() {
+                active.refresh_seed = Some(self.source.clone());
+            }
+        }
+        let configured = self.engine.lock().job(self.id)?.record.max_connections;
+        let cap = worker_cap(self.engine, &self.http, &meta.url, configured);
+        {
+            let mut concurrency = self.concurrency.lock().unwrap();
+            concurrency.effective_max_workers = concurrency.effective_max_workers.min(cap);
+            concurrency.host = meta.url.host_str().unwrap_or_default().into();
+        }
         self.has_written.store(false, Ordering::Relaxed);
         let plan = {
             let mut state = self.engine.lock();
@@ -401,6 +574,7 @@ impl Run<'_> {
             let reprobe = record.status != TransferStatus::Probing;
             record.set_status(TransferStatus::Probing);
             record.representation_source = self.source_index;
+            record.resolved_page = record.resolved_page || resolved;
             record.total = meta.total;
             record.ranges = meta.ranges && meta.total.is_some();
             record.validators = meta.validators;
@@ -426,11 +600,12 @@ impl Run<'_> {
                 ranges: record.ranges,
                 conditional: false,
                 indices,
-                response: meta.response,
+                response: meta.response.map(|response| (response, prefix)),
             };
             job.record = record;
             job.segments = segments;
-            job.connect_rtt_ms = job.connect_rtt_ms.or(meta.connect_rtt_ms);
+            job.connect_rtt_ms = meta.connect_rtt_ms.or(job.connect_rtt_ms);
+            job.connection = meta.connection.or(job.connection);
             if destroys_progress {
                 db.checkpoint(false)?;
             }
@@ -468,16 +643,7 @@ impl Run<'_> {
                 let validators = self.validators()?;
                 for retry in 0..=RETRIES {
                     match stop
-                        .during(self.fetch(false, |profile| {
-                            self.http.get_or_restart(
-                                &self.source,
-                                profile,
-                                Some((0, 0)),
-                                plan.total,
-                                &validators,
-                                true,
-                            )
-                        }))
+                        .during(self.get(Some((0, 0)), plan.total, &validators, true))
                         .await
                     {
                         Err(error) if error.is_transient() && retry < RETRIES => {
@@ -588,7 +754,7 @@ impl Run<'_> {
         mut index: u8,
         restart: &Mutex<Option<RestartReason>>,
         mut stop: Stop,
-        mut response: Option<Response>,
+        mut response: Option<(Response, Vec<u8>)>,
         stagger: Duration,
     ) -> Result<bool> {
         if !stagger.is_zero() {
@@ -628,7 +794,7 @@ impl Run<'_> {
         file: &mut File,
         restart: &Mutex<Option<RestartReason>>,
         stop: &mut Stop,
-        mut probe_response: Option<Response>,
+        mut probe_response: Option<(Response, Vec<u8>)>,
     ) -> Result<SegmentOutcome> {
         for retry in 0..=RETRIES {
             stop.check()?;
@@ -653,29 +819,26 @@ impl Run<'_> {
                 )
             };
             let result = async {
-                let outcome = if let Some(response) = probe_response
+                let (outcome, prefix) = if let Some((response, prefix)) = probe_response
                     .take()
                     .filter(|_| index == 0 && range.is_none() && untouched)
                 {
-                    GetOutcome::Response(response)
+                    (GetOutcome::Response(response), prefix)
                 } else {
                     self.wait_for_server(stop).await?;
                     let mut concurrency_changed = self.concurrency_changed.subscribe();
+                    let allow_rebalance = self.active_source.lock().await.refresh_seed.is_none();
                     let outcome = stop.during(async {
                         tokio::select! {
                             biased;
-                            result = self.fetch(false, |profile| {
-                                self.http.get_or_restart(
-                                    &self.source, profile, range, total, &validators, conditional,
-                                )
-                            }) => result.map(Some),
-                            _ = concurrency_changed.changed() => Ok(None),
+                            result = self.get(range, total, &validators, conditional) => result.map(Some),
+                            _ = concurrency_changed.changed(), if allow_rebalance => Ok(None),
                         }
                     }).await?;
                     let Some(outcome) = outcome else {
                         return Ok(SegmentOutcome::Rebalance);
                     };
-                    outcome
+                    (outcome, Vec::new())
                 };
                 let response = match outcome {
                     GetOutcome::Response(response) => response,
@@ -700,15 +863,15 @@ impl Run<'_> {
                 }
                 file.seek(SeekFrom::Start(range.map_or(0, |(start, _)| start)))
                     .await?;
-                self.write_response(coding.reader(response), index, plan.ranges, file, stop)
-                    .await?;
-                Ok(SegmentOutcome::Complete)
+                self.write_response(coding.reader(response, prefix), index, plan.ranges, file, stop)
+                    .await
             }
             .await;
             let Err(error) = result else {
                 return result;
             };
-            if self.retire_on_congestion(index, &error)? {
+            stop.check()?;
+            if plan.ranges && self.retire_on_congestion(index, &error)? {
                 return Ok(SegmentOutcome::Retired);
             }
             let (single_worker, can_replace_ranges, post_backdown_grace) = {
@@ -755,10 +918,10 @@ impl Run<'_> {
             if (!error.is_transient() && !grace_retry) || retry == RETRIES {
                 return Err(error);
             }
-            if !plan.ranges {
-                self.reset_stream(index, file).await?;
-            }
             stop.wait(retry_delay(retry, single_worker, &error)).await?;
+            if !plan.ranges {
+                self.reset_stream(index, file, stop).await?;
+            }
         }
         unreachable!("segment loop returns after its final attempt")
     }
@@ -770,7 +933,8 @@ impl Run<'_> {
     fn note_response(&self, response: &Response, conditional: bool) -> Result<()> {
         let mut state = self.engine.lock();
         let (db, job) = state.job_mut(self.id)?;
-        job.connect_rtt_ms = job.connect_rtt_ms.or_else(|| connect_rtt_ms(response));
+        job.connect_rtt_ms = connect_rtt_ms(response).or(job.connect_rtt_ms);
+        job.connection = observed_connection(response).or(job.connection);
         let mut record = job.record.clone();
         let known = &mut record.validators;
         if known.changed(response, conditional) {
@@ -813,13 +977,26 @@ impl Run<'_> {
         if !is_parallel_backdown_error(error) {
             return Ok(false);
         }
-        let new_cap = {
+        let (new_cap, connection_host) = {
             let mut concurrency = self.concurrency.lock().unwrap();
             if concurrency.active_workers <= concurrency.retiring_workers + 1 {
+                if let EngineError::Status {
+                    status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                    host,
+                    ..
+                } = error
+                {
+                    self.engine
+                        .host_limits
+                        .back_off(host, concurrency.effective_max_workers / 2);
+                }
                 return Ok(false);
             }
             let mut state = self.engine.lock();
             let (db, job) = state.job_mut(self.id)?;
+            if !has_active_peer(&job.segments, index) {
+                return Ok(false);
+            }
             let segment = pending_segment(&job.segments[&index]);
             let has_progress = segment.cursor > segment.start;
             db.edit_segments(self.id, &[&segment], None)?;
@@ -836,20 +1013,31 @@ impl Run<'_> {
                 // Let workers waiting for response headers pick it up without dropping live bodies.
                 self.concurrency_changed.send_replace(());
             }
-            concurrency.effective_max_workers
+            (concurrency.effective_max_workers, concurrency.host.clone())
         };
         if should_learn_host_cap(error) {
-            self.engine.record_host_cap(&self.source_domain, new_cap);
+            if let EngineError::Status { host, .. } = error {
+                self.engine.host_limits.back_off(host, new_cap);
+            } else {
+                self.engine.host_limits.back_off(&connection_host, new_cap);
+            }
         }
         Ok(true)
     }
 
-    fn try_retire_for_cap(&self) -> bool {
+    fn try_retire_for_cap(&self, index: u8) -> bool {
         let mut concurrency = self.concurrency.lock().unwrap();
         let live = concurrency
             .active_workers
             .saturating_sub(concurrency.retiring_workers);
-        if live > 1 && live > concurrency.effective_max_workers {
+        if live > 1
+            && live > concurrency.effective_max_workers
+            && self
+                .engine
+                .lock()
+                .job(self.id)
+                .is_ok_and(|job| has_active_peer(&job.segments, index))
+        {
             concurrency.retiring_workers += 1;
             true
         } else {
@@ -858,7 +1046,7 @@ impl Run<'_> {
     }
 
     fn reassign_segment(&self, index: u8) -> Result<(Option<u8>, bool)> {
-        let retire = self.try_retire_for_cap();
+        let retire = self.try_retire_for_cap(index);
         let mut state = self.engine.lock();
         let (db, job) = state.job_mut(self.id)?;
         let current = pending_segment(&job.segments[&index]);
@@ -881,9 +1069,10 @@ impl Run<'_> {
         Ok((Some(next_index), false))
     }
 
-    async fn reset_stream(&self, index: u8, file: &File) -> Result<()> {
+    async fn reset_stream(&self, index: u8, file: &File, stop: &Stop) -> Result<()> {
         let total = {
             let mut state = self.engine.lock();
+            stop.check()?;
             let (db, job) = state.job_mut(self.id)?;
             let segment = job.segments.get_mut(&index).unwrap();
             db.save_cursor(self.id, index, 0)?;
@@ -921,15 +1110,43 @@ impl Run<'_> {
         ranges: bool,
         file: &mut File,
         stop: &mut Stop,
-    ) -> Result<()> {
+    ) -> Result<SegmentOutcome> {
         let mut buffer = [0; WRITE_SIZE];
+        let mut sample_after = Instant::now() + 2 * SLOW_SAMPLE;
+        let mut slow_samples = 0;
         loop {
             if ranges && self.remaining(index, 1)? == 0 {
-                return Ok(());
+                return Ok(SegmentOutcome::Complete);
             }
             let count = stop
-                .during(async { Ok(reader.read(&mut buffer).await?) })
+                .during(async {
+                    let read = reader.read(&mut buffer);
+                    tokio::pin!(read);
+                    if !ranges {
+                        return Ok(Some(read.await?));
+                    }
+                    loop {
+                        if Instant::now() >= sample_after {
+                            sample_after = Instant::now() + SLOW_SAMPLE;
+                            if self.is_slow_segment(index)? {
+                                slow_samples += 1;
+                                if slow_samples >= 2 && self.park_slow_segment(index)? {
+                                    return Ok(None);
+                                }
+                            } else {
+                                slow_samples = 0;
+                            }
+                        }
+                        tokio::select! {
+                            result = &mut read => return Ok(Some(result?)),
+                            _ = tokio::time::sleep_until(sample_after) => {}
+                        }
+                    }
+                })
                 .await?;
+            let Some(count) = count else {
+                return Ok(SegmentOutcome::Retired);
+            };
             if count == 0 {
                 let state = self.engine.lock();
                 let segment = &state.job(self.id)?.segments[&index];
@@ -940,7 +1157,7 @@ impl Run<'_> {
                     )
                     .into());
                 }
-                return Ok(());
+                return Ok(SegmentOutcome::Complete);
             }
             let chunk = &buffer[..count];
             let mut offset = 0;
@@ -948,7 +1165,7 @@ impl Run<'_> {
                 let available = self.remaining(index, (chunk.len() - offset).min(WRITE_SIZE))?;
                 if available == 0 {
                     return if ranges {
-                        Ok(())
+                        Ok(SegmentOutcome::Complete)
                     } else {
                         Err(EngineError::RestartRequired)
                     };
@@ -964,7 +1181,7 @@ impl Run<'_> {
                 let (start, count) = self.reserve(index, available)?;
                 if count == 0 {
                     return if ranges {
-                        Ok(())
+                        Ok(SegmentOutcome::Complete)
                     } else {
                         Err(EngineError::RestartRequired)
                     };
@@ -978,6 +1195,77 @@ impl Run<'_> {
                 offset += count;
             }
         }
+    }
+
+    fn is_slow_segment(&self, index: u8) -> Result<bool> {
+        if [
+            &self.engine.global_limiter,
+            &self.queue_limiter,
+            &self.limiter,
+        ]
+        .iter()
+        .any(|limiter| limiter.rate().is_some())
+        {
+            return Ok(false);
+        }
+        let state = self.engine.lock();
+        let segments = &state.job(self.id)?.segments;
+        let current = &segments[&index];
+        let (speed, count) = segments
+            .values()
+            .filter(|segment| segment.index != index && segment.state == SegmentState::Active)
+            .fold((0_u64, 0_u64), |(speed, count), segment| {
+                (speed.saturating_add(segment.speed), count + 1)
+            });
+        let average = speed.checked_div(count).unwrap_or_default();
+        Ok(average >= 64 * 1024
+            && current.speed < average / 5
+            && current
+                .end
+                .is_some_and(|end| end - current.cursor >= SPLIT_THRESHOLD / 4))
+    }
+
+    fn park_slow_segment(&self, index: u8) -> Result<bool> {
+        let mut concurrency = self.concurrency.lock().unwrap();
+        if concurrency.active_workers <= concurrency.retiring_workers + 1 {
+            return Ok(false);
+        }
+        let mut state = self.engine.lock();
+        let (db, job) = state.job_mut(self.id)?;
+        if !has_active_peer(&job.segments, index) {
+            return Ok(false);
+        }
+        let mut pending = pending_segment(&job.segments[&index]);
+        let end = pending.end.unwrap();
+        let remaining = end - pending.cursor;
+        if remaining >= SPLIT_THRESHOLD {
+            let (upper_index, merge) = free_index(&job.segments)?;
+            let split = pending.cursor + remaining / 2;
+            pending.end = Some(split);
+            let upper = Segment::new(upper_index, split, Some(end), SegmentState::Pending);
+            let mut changed = vec![&pending, &upper];
+            let removed = merge.as_ref().map(|(merged, removed)| {
+                changed.push(merged);
+                *removed
+            });
+            db.edit_segments(self.id, &changed, removed)?;
+            if let Some((merged, removed)) = merge {
+                job.segments.remove(&removed);
+                job.segments.insert(merged.index, merged);
+            }
+            job.segments.insert(upper_index, upper);
+            let _ = self.engine.events.send(EngineEvent::SegmentSplit {
+                transfer_id: self.id.into(),
+                lower_index: index,
+                upper_index,
+                split_point: split,
+            });
+        } else {
+            db.edit_segments(self.id, &[&pending], None)?;
+        }
+        job.segments.insert(index, pending);
+        concurrency.retiring_workers += 1;
+        Ok(true)
     }
 
     fn remaining(&self, index: u8, maximum: usize) -> Result<usize> {
@@ -1013,7 +1301,7 @@ impl Run<'_> {
     }
 
     fn finish_segment(&self, index: u8, ranges: bool) -> Result<(Option<u8>, bool)> {
-        let retire = self.try_retire_for_cap();
+        let retire = self.try_retire_for_cap(index);
         let can_continue = !retire;
         let mut state = self.engine.lock();
         let (db, job) = state.job_mut(self.id)?;
@@ -1104,8 +1392,12 @@ impl Run<'_> {
         let record = self.engine.lock().job(self.id)?.record.clone();
         let for_check = record.clone();
         let cancel = stop.clone();
+        let mark = self
+            .engine
+            .mark_downloads
+            .load(std::sync::atomic::Ordering::Relaxed);
         let verification = tokio::task::spawn_blocking(move || {
-            output::prepare_commit(&for_check, || cancel.check())
+            output::prepare_commit(&for_check, mark, || cancel.check())
         })
         .await??;
         {
@@ -1161,6 +1453,73 @@ impl Run<'_> {
         }
         unreachable!("filename suffixes are unbounded")
     }
+
+    fn keep_requested(&self) -> bool {
+        self.engine
+            .lock()
+            .running
+            .get(self.id)
+            .is_some_and(|run| run.desired == Some(TransferStatus::Completed))
+    }
+
+    async fn finalize_kept_stream(&self, plan: &Plan) -> Result<OwnedMutexGuard<()>> {
+        let cursor = {
+            let state = self.engine.lock();
+            let job = state.job(self.id)?;
+            if job.record.ranges || job.segments.len() != 1 {
+                return Err(EngineError::InvalidState("transfer is not a stream"));
+            }
+            job.segments[&0].cursor
+        };
+        let file = OpenOptions::new().write(true).open(&plan.part).await?;
+        if file.metadata().await?.len() < cursor {
+            return Err(EngineError::InvalidState(
+                "stream part is shorter than its saved cursor",
+            ));
+        }
+        file.set_len(cursor).await?;
+        file.sync_all().await?;
+        drop(file);
+        {
+            let mut state = self.engine.lock();
+            let (db, job) = state.job_mut(self.id)?;
+            let mut record = job.record.clone();
+            let mut segments = job.segments.clone();
+            let segment = segments
+                .get_mut(&0)
+                .ok_or(EngineError::InvalidState("stream has no saved segment"))?;
+            segment.end = Some(segment.cursor);
+            segment.state = SegmentState::Completed;
+            segment.speed = 0;
+            record.total = segment.end;
+            record.expected_sha256 = None;
+            record.expected_md5 = None;
+            db.replace_segments(&record, &segments)?;
+            job.record = record;
+            job.segments = segments;
+        }
+        let (_keep, transfer) = watch::channel(false);
+        self.finalize(&Stop {
+            group: transfer.clone(),
+            transfer,
+        })
+        .await
+    }
+}
+
+fn worker_cap(engine: &Inner, http: &Http, url: &Url, configured: u8) -> usize {
+    let site_cap = http
+        .rules
+        .matching_rule(url)
+        .and_then(|rule| rule.max_connections);
+    let learned = url.host_str().and_then(|host| engine.host_limits.get(host));
+    usize::from(
+        site_cap
+            .into_iter()
+            .chain(learned)
+            .fold(configured, u8::min)
+            .max(1),
+    )
 }
 
 fn retry_delay(retry: u32, single_worker: bool, error: &EngineError) -> Duration {
@@ -1183,6 +1542,12 @@ fn pending_segment(segment: &Segment) -> Segment {
     pending
 }
 
+fn has_active_peer(segments: &Segments, index: u8) -> bool {
+    segments
+        .values()
+        .any(|segment| segment.index != index && segment.state == SegmentState::Active)
+}
+
 fn is_parallel_backdown_error(error: &EngineError) -> bool {
     match error {
         EngineError::Status { status, .. } => {
@@ -1203,6 +1568,7 @@ fn should_learn_host_cap(error: &EngineError) -> bool {
             ) || matches!(status.as_u16(), 421 | 460..=499 | 509 | 520..=530)
         }
         EngineError::Http(_) => true,
+        EngineError::Io(error) => error.kind() == io::ErrorKind::UnexpectedEof,
         _ => false,
     }
 }

@@ -2,7 +2,7 @@
 Unicode true
 
 !ifndef VERSION
-  !error "VERSION must be defined (/DVERSION=x.y.z)"
+  !define VERSION "4.0.0"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined (/DSTAGE_DIR=path)"
@@ -15,6 +15,12 @@ Unicode true
 !include "FileFunc.nsh"
 !include "StrFunc.nsh"
 ${StrStr}
+
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "SlipStream"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileDescription" "SlipStream Setup"
 
 Name "SlipStream ${VERSION}"
 OutFile "${OUTFILE}"
@@ -113,6 +119,7 @@ Section "SlipStream" SecMain
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\SlipStream.exe"
+  File /nonfatal "${STAGE_DIR}\geoip.csv.gz"
   File "${STAGE_DIR}\THIRD_PARTY_NOTICES.md"
 
   SetOutPath "$INSTDIR\bin"
@@ -266,6 +273,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\SlipStream.exe"
   Delete "$INSTDIR\slipstream-desktop.exe"
+  Delete "$INSTDIR\geoip.csv.gz"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

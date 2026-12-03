@@ -16,6 +16,7 @@ pub struct TorrentStatsReport {
     pub finished: bool,
     pub seeding_seconds: u64,
     pub sequential: bool,
+    pub first_and_last_pieces_first: bool,
     pub download_limit_bps: Option<u64>,
     pub upload_limit_bps: Option<u64>,
     pub seen_peers: u32,
@@ -147,13 +148,10 @@ impl Entry {
             }
             state.reset_completion_after_recheck = false;
         }
-        let seeding_seconds = if finished {
-            let now = Utc::now();
-            let completed_at = state.completed_at.get_or_insert(now);
-            (now - *completed_at).num_seconds().max(0) as u64
-        } else {
-            0
-        };
+        if finished {
+            state.completed_at.get_or_insert_with(Utc::now);
+        }
+        let seeding_seconds = state.seeding_time().as_secs();
         let metadata = state.metadata.as_ref();
         let (total_bytes, downloaded_bytes) = metadata.map_or_else(
             || {
@@ -282,6 +280,7 @@ impl Entry {
             playlist_total: None,
             speed_limit_bps: state.options.download_limit_bps,
             connect_rtt_ms: None,
+            connection: None,
             description: None,
             category_id: None,
             tags: Vec::new(),
@@ -295,6 +294,7 @@ impl Entry {
             finished,
             seeding_seconds,
             sequential,
+            first_and_last_pieces_first: state.options.file_edge_priority(&manager.config),
             download_limit_bps: state.options.download_limit_bps,
             upload_limit_bps: state.options.upload_limit_bps,
             seen_peers,

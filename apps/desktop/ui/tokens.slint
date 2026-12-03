@@ -1,4 +1,4 @@
-// Exact design tokens mirrored 1:1 from CSS tokens.css & dialogs.css
+// Shared color and typography tokens for desktop windows.
 
 export global Theme {
     in-out property <bool> is-light: false;
@@ -45,26 +45,31 @@ export global Theme {
     out property <color> danger: is-light ? #B82433 : #FF797F;
     out property <color> red-hover: is-light ? #E81123 : #E81123D9;
 
-    // Add Download Porcelain surface (intentionally light in both app themes)
-    out property <color> add-surface: #FFFFFF;
-    out property <color> add-text: #14171F;
-    out property <color> add-muted: #5C6374;
-    out property <color> add-border: #0F172A14;
-    out property <color> add-border-strong: #0F172A24;
-    out property <color> add-control-border: #C4C9D4;
-    out property <color> add-input: #F1F3F7;
-    out property <color> add-raised: #F7F8FB;
-    out property <color> add-hover: #EFF1F6;
-    out property <color> add-switch-off: #D5D9E2;
-    out property <color> add-accent: is-mono ? #181B22 : #0071E3;
-    out property <color> add-accent-hover: is-mono ? #2C313D : #0077ED;
-    out property <color> add-accent-soft: is-mono ? #181B2214 : #0071E312;
-    out property <color> add-accent-ink: #FFFFFF;
-    out property <color> add-danger: #B82433;
+    // Add Download has its own control contrast in both themes.
+    out property <color> add-surface: is-light ? #FFFFFF : bg-elevated;
+    out property <color> add-text: text-1;
+    out property <color> add-muted: text-2;
+    out property <color> add-border: border;
+    out property <color> add-border-strong: border-strong;
+    out property <color> add-control-border: is-light ? #C4C9D4 : #50586A;
+    out property <color> add-input: is-light ? #F1F3F7 : bg-input;
+    out property <color> add-raised: is-light ? #F7F8FB : bg-canvas;
+    out property <color> add-hover: bg-hover;
+    out property <color> add-switch-off: is-light ? #D5D9E2 : track;
+    out property <color> add-accent: accent;
+    out property <color> add-accent-hover: accent-hover;
+    out property <color> add-accent-soft: accent-soft;
+    out property <color> add-accent-ink: accent-ink;
+    out property <color> add-danger: danger;
 
-    out property <string> font-sans: "Segoe UI Variable Text";
-    out property <string> font-display: "Segoe UI Variable Display";
-    out property <string> font-mono: "Consolas";
+    in-out property <string> font-sans: "Segoe UI Variable Text";
+    in-out property <string> font-display: "Segoe UI Variable Display";
+    in-out property <string> font-mono: "Cascadia Mono";
+    out property <length> text-size: 13px;
+    out property <length> caption-size: 12px;
+    out property <length> heading-size: 17px;
+    out property <int> semibold: 600;
+    out property <int> bold: 700;
 
     out property <length> radius-lg: 11px;
     out property <length> radius-md: 8px;

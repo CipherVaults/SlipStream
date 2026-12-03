@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 slipstream-protocol = { path = "../protocol" }
-async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
+async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli", "deflate"] }
 chrono.workspace = true
+crc32fast = "1"
 futures-util.workspace = true
 hex.workspace = true
 md-5.workspace = true
+percent-encoding = "2.3"
 reqwest = { workspace = true, features = ["http2"] }
 rusqlite.workspace = true
 serde.workspace = true

@@ -17,3 +17,7 @@ When redistributing the GPL-covered executables, retain the applicable notices a
 ## Slint UI Toolkit
 
 The SlipStream native Windows desktop binary embeds **Slint 1.19.1** (`slint`, `i-slint-backend-winit`, `i-slint-renderer-femtovg`, `i-slint-renderer-software`), distributed under the **Royalty-Free Desktop License** / GNU GPLv3 / Paid license options. SlipStream complies with the **Slint Royalty-Free Desktop and Mobile License** attribution terms for proprietary or open-source end-user desktop applications. [Slint licensing](https://slint.dev/licensing)
+
+### Optional offline country database
+
+IP Geolocation by [DB-IP](https://db-ip.com). The optional DB-IP Lite country database is available under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). SlipStream can load the country CSV or a local binary table converted from it.

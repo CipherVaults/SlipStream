@@ -30,6 +30,14 @@ pub enum MediaError {
     },
     #[error("{tool} is required for this operation")]
     MissingTool { tool: &'static str },
+    #[error("{0}")]
+    RuntimeDiagnostic(String),
+    #[error("media stream URL expired (HTTP 403 or 410)")]
+    ExpiredStream,
+    #[error("media HTTP transfer failed: {0}")]
+    Stream(String),
+    #[error("could not update {tool}: {reason}")]
+    HelperUpdate { tool: &'static str, reason: String },
     #[error("{tool} timed out after {timeout:?}")]
     Timeout {
         tool: &'static str,

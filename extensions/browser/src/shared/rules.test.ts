@@ -1,12 +1,36 @@
 import type { MediaProbeResult } from "@slipstream/ipc-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canAttributeTab, defaults, sameDownloadOrigin, shouldIntercept } from "./downloads";
+import { canAttributeTab, defaults, isSameSiteHostname, isYouTubeHostname, sameDownloadOrigin, shouldIntercept, srcsetUrls } from "./downloads";
 import { isPublicHttpUrl, ObservedNetwork } from "./network";
 import { isRefreshableHttpTransfer } from "./state";
 import { isMediaStream, mediaMime, parseContentRangeTotal, parseHlsMaster, probeFormats, scopedHeaders, selectPillFormatId, StreamNavigationState } from "./streams";
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("site and URL parsing", () => {
+  it.each(["co.uk", "org.uk", "com.au", "co.jp", "com.br", "github.io"])("uses the public suffix list for %s", (suffix) => {
+    expect(isSameSiteHostname("www.a." + suffix, "cdn.a." + suffix)).toBe(true);
+    expect(isSameSiteHostname("a." + suffix, "b." + suffix)).toBe(false);
+  });
+
+  it.each([["8.8.1.1", "1.1.1.1"], ["[2001:4860::1]", "[2001:4860::2]"]])("requires IP addresses to match exactly", (a, b) => {
+    expect(isSameSiteHostname(a, a)).toBe(true);
+    expect(isSameSiteHostname(a, b)).toBe(false);
+  });
+
+  it("identifies only YouTube hostnames for User-Agent suppression", () => {
+    for (const host of ["www.youtube.com", "music.youtube.com.", "youtu.be", "www.youtube-nocookie.com"]) {
+      expect(isYouTubeHostname(host)).toBe(true);
+    }
+    expect(isYouTubeHostname("youtube.com.example")).toBe(false);
+  });
+
+  it("preserves URL commas and rejects invalid srcset descriptors", () => {
+    expect(srcsetUrls(" /w_800,q_auto/image.webp 800w, /plain.png, /bad.png unknown(a,b), /two.png 2x "))
+      .toEqual(["/w_800,q_auto/image.webp", "/plain.png", "/two.png"]);
+  });
 });
 
 describe("media streams", () => {

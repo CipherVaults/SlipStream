@@ -4,20 +4,23 @@ use quick_xml::{
     events::{BytesStart, Event},
     Reader, XmlVersion,
 };
+use regex::{Regex, RegexBuilder};
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
-    header::LOCATION,
+    header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, LOCATION, USER_AGENT},
     redirect::Policy,
     Client, Response, StatusCode,
 };
 use sha2::{Digest, Sha256};
-use slipstream_protocol::{is_private_or_loopback_ip, validate_http_url, validate_magnet_uri};
+use slipstream_protocol::{
+    is_private_or_loopback_ip, validate_http_url, validate_magnet_uri, RssFeedRule,
+};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
@@ -79,6 +82,14 @@ impl RssSeenStore {
 }
 
 pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    pattern.trim().is_empty()
+        || pattern
+            .split('|')
+            .map(str::trim)
+            .any(|branch| !branch.is_empty() && wildcard_branch_matches(branch, text))
+}
+
+fn wildcard_branch_matches(pattern: &str, text: &str) -> bool {
     let pattern = pattern.trim().to_lowercase();
     let text = text.to_lowercase();
     if !pattern.contains(['*', '?']) {
@@ -109,6 +120,243 @@ pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
         }
     }
     pattern[p..].iter().all(|ch| *ch == '*')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EpisodeSpan {
+    season: u16,
+    episodes: Option<(u16, u16)>,
+}
+
+impl EpisodeSpan {
+    fn filter(text: &str) -> Result<Self, String> {
+        let invalid = || format!("Invalid RSS episode filter term: {text}");
+        let text = text.trim();
+        let Some((season, episodes)) = text.split_once(['x', 'X']) else {
+            return Ok(Self {
+                season: text.parse().map_err(|_| invalid())?,
+                episodes: None,
+            });
+        };
+        let season = season.trim().parse().map_err(|_| invalid())?;
+        let (first, last) = match episodes.split_once('-') {
+            Some((first, last)) => {
+                let first = first.trim().parse().map_err(|_| invalid())?;
+                let last = match last.trim() {
+                    "" => u16::MAX,
+                    value => value.parse().map_err(|_| invalid())?,
+                };
+                (first, last)
+            }
+            None => {
+                let episode = episodes.trim().parse().map_err(|_| invalid())?;
+                (episode, episode)
+            }
+        };
+        if first > last {
+            return Err(invalid());
+        }
+        Ok(Self {
+            season,
+            episodes: Some((first, last)),
+        })
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.season == other.season
+            && match (self.episodes, other.episodes) {
+                (Some((a, b)), Some((c, d))) => a <= d && c <= b,
+                _ => true,
+            }
+    }
+
+    fn key(self) -> String {
+        match self.episodes {
+            None => self.season.to_string(),
+            Some((first, last)) if first == last => format!("{}x{first}", self.season),
+            Some((first, u16::MAX)) => format!("{}x{first}-", self.season),
+            Some((first, last)) => format!("{}x{first}-{last}", self.season),
+        }
+    }
+}
+
+static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^\p{L}\p{N}])(?:s([0-9]{1,5})e([0-9]{1,5})|([0-9]{1,5})x([0-9]{1,5}))")
+        .unwrap()
+});
+static CONTINUATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:-(?:s([0-9]{1,5})e|([0-9]{1,5})x|e)?([0-9]{1,5})|[ex]([0-9]{1,5}))")
+        .unwrap()
+});
+static SEASON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^\p{L}\p{N}])(?:s|season[ ._-]+)([0-9]{1,5})(?:$|[^\p{L}\p{N}])")
+        .unwrap()
+});
+
+fn title_episodes(title: &str) -> Vec<EpisodeSpan> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while let Some(captures) = EPISODE.captures_at(title, start) {
+        start = captures.get(0).unwrap().end();
+        let first = captures
+            .get(2)
+            .or_else(|| captures.get(4))
+            .unwrap()
+            .as_str();
+        let season = captures
+            .get(1)
+            .or_else(|| captures.get(3))
+            .unwrap()
+            .as_str();
+        let (Ok(first), Ok(season)) = (first.parse::<u16>(), season.parse::<u16>()) else {
+            continue;
+        };
+        let mut last = first;
+        while let Some(tail) = CONTINUATION.captures(&title[start..]) {
+            let end = start + tail.get(0).unwrap().end();
+            let tail_season = tail.get(1).or_else(|| tail.get(2));
+            let candidate = tail
+                .get(3)
+                .or_else(|| tail.get(4))
+                .unwrap()
+                .as_str()
+                .parse::<u16>();
+            if tail_season.is_some_and(|value| value.as_str().parse::<u16>() != Ok(season))
+                || title[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_alphanumeric() && !matches!(ch, 'e' | 'E' | 'x' | 'X'))
+                || candidate.as_ref().is_ok_and(|value| *value < last)
+            {
+                break;
+            }
+            let Ok(candidate) = candidate else { break };
+            last = candidate;
+            start = end;
+        }
+        let suffix = &title[start..];
+        if suffix.starts_with('-') && suffix[1..].chars().next().is_none_or(char::is_whitespace) {
+            last = u16::MAX;
+        }
+        if !suffix.chars().next().is_some_and(char::is_alphanumeric) {
+            spans.push(EpisodeSpan {
+                season,
+                episodes: Some((first, last)),
+            });
+        }
+    }
+    if spans.is_empty() {
+        spans.extend(SEASON.captures_iter(title).filter_map(|capture| {
+            Some(EpisodeSpan {
+                season: capture[1].parse().ok()?,
+                episodes: None,
+            })
+        }));
+    }
+    spans
+}
+
+enum TitlePattern {
+    Wildcard(String),
+    Regex(Regex),
+}
+
+impl TitlePattern {
+    fn compile(text: &str, regex: bool) -> Result<Option<Self>, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !regex {
+            return Ok(Some(Self::Wildcard(text.to_owned())));
+        }
+        RegexBuilder::new(text)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .map(|pattern| Some(Self::Regex(pattern)))
+            .map_err(|error| format!("Invalid RSS regular expression: {error}"))
+    }
+
+    fn matches(&self, title: &str) -> bool {
+        match self {
+            Self::Wildcard(pattern) => wildcard_matches(pattern, title),
+            Self::Regex(pattern) => pattern.is_match(title),
+        }
+    }
+}
+
+pub(crate) struct RssRuleMatcher {
+    include: [Option<TitlePattern>; 2],
+    exclude: [Option<TitlePattern>; 2],
+    filters: Vec<EpisodeSpan>,
+}
+
+impl RssRuleMatcher {
+    pub(crate) fn new(rule: &RssFeedRule) -> Result<Self, String> {
+        let pattern = |text| TitlePattern::compile(text, rule.use_regex);
+        Ok(Self {
+            include: [
+                pattern(&rule.include_pattern)?,
+                pattern(&rule.must_contain)?,
+            ],
+            exclude: [
+                pattern(&rule.exclude_pattern)?,
+                pattern(&rule.must_not_contain)?,
+            ],
+            filters: rule
+                .episode_filter
+                .split(';')
+                .map(str::trim)
+                .filter(|term| !term.is_empty())
+                .map(EpisodeSpan::filter)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    pub(crate) fn matches(
+        &self,
+        title: &str,
+        downloaded: &BTreeSet<String>,
+    ) -> Option<Vec<EpisodeSpan>> {
+        if !self
+            .include
+            .iter()
+            .flatten()
+            .all(|pattern| pattern.matches(title))
+            || self
+                .exclude
+                .iter()
+                .flatten()
+                .any(|pattern| pattern.matches(title))
+        {
+            return None;
+        }
+        let episodes = title_episodes(title);
+        if !self.filters.is_empty()
+            && !episodes.iter().any(|episode| {
+                self.filters.iter().any(|filter| {
+                    (episode.episodes.is_some() || filter.episodes.is_none())
+                        && episode.overlaps(*filter)
+                })
+            })
+        {
+            return None;
+        }
+        let already_queued = downloaded
+            .iter()
+            .filter_map(|key| {
+                EpisodeSpan::filter(key)
+                    .ok()
+                    .or_else(|| title_episodes(key).into_iter().next())
+            })
+            .any(|seen| episodes.iter().any(|episode| episode.overlaps(seen)));
+        (!already_queued).then_some(episodes)
+    }
+}
+
+pub(crate) fn remember_episodes(episodes: &[EpisodeSpan], downloaded: &mut BTreeSet<String>) {
+    downloaded.extend(episodes.iter().map(|episode| episode.key()));
 }
 
 pub(crate) fn decode_reference(entity: &str) -> Option<char> {
@@ -434,8 +682,21 @@ pub struct FeedHttpClient {
     allow_loopback: bool,
 }
 
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 pub fn feed_http_client(allow_loopback: bool) -> Result<FeedHttpClient, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+
     Client::builder()
+        .default_headers(headers)
+        .http1_title_case_headers()
         .redirect(Policy::none())
         .no_proxy()
         // Apply the address policy at connection time as well as during URL
@@ -462,6 +723,30 @@ pub(crate) async fn check_http_host(url: &Url, allow_loopback: bool) -> Result<(
     Ok(())
 }
 
+pub(crate) fn is_www_equivalent_origin(a: &Url, b: &Url) -> bool {
+    let scheme_ok = a.scheme() == b.scheme()
+        || (a.scheme() == "http"
+            && b.scheme() == "https"
+            && a.port().is_none()
+            && b.port().is_none());
+    if !scheme_ok {
+        return false;
+    }
+    if a.scheme() == b.scheme() && a.port_or_known_default() != b.port_or_known_default() {
+        return false;
+    }
+    match (a.host(), b.host()) {
+        (Some(Host::Domain(ha)), Some(Host::Domain(hb))) => {
+            let na = ha.trim_end_matches('.').to_ascii_lowercase();
+            let nb = hb.trim_end_matches('.').to_ascii_lowercase();
+            let sa = na.strip_prefix("www.").unwrap_or(&na);
+            let sb = nb.strip_prefix("www.").unwrap_or(&nb);
+            !sa.is_empty() && sa == sb
+        }
+        _ => a.origin() == b.origin(),
+    }
+}
+
 pub(crate) async fn open_response(
     client: &FeedHttpClient,
     raw: &str,
@@ -469,12 +754,25 @@ pub(crate) async fn open_response(
     cap: usize,
     origin: Option<&url::Origin>,
 ) -> Result<Response, String> {
+    open_response_with_policy(client, raw, allow_loopback, cap, |url| {
+        origin.is_none_or(|expected| *expected == url.origin())
+    })
+    .await
+}
+
+pub(crate) async fn open_response_with_policy(
+    client: &FeedHttpClient,
+    raw: &str,
+    allow_loopback: bool,
+    cap: usize,
+    origin_allowed: impl Fn(&Url) -> bool,
+) -> Result<Response, String> {
     if client.allow_loopback != allow_loopback {
         return Err("HTTP client loopback policy does not match request".into());
     }
     let mut url = checked_url(raw, allow_loopback)?;
     for hop in 0..=MAX_REDIRECTS {
-        if origin.is_some_and(|origin| *origin != url.origin()) {
+        if !origin_allowed(&url) {
             return Err("cross-origin HTTP target rejected".into());
         }
         check_http_host(&url, allow_loopback).await?;
@@ -752,6 +1050,92 @@ pub(crate) mod tests {
         assert!(!wildcard_matches("fedora ?.iso", "Fedora 42.ISO"));
         assert!(wildcard_matches("**", ""));
         assert!(!wildcard_matches("?", ""));
+    }
+
+    #[test]
+    fn wildcard_alternatives_and_regex_include_and_exclude() {
+        assert!(wildcard_matches("1080p|2160p", "Series.2160P"));
+        assert!(!wildcard_matches("1080p|2160p", "Series.720p"));
+        assert!(wildcard_matches(
+            "*.[?]*|Series.?01E??.*",
+            "Series.S01E03.HEVC"
+        ));
+        let rule = RssFeedRule {
+            must_contain: r"\bshow\b.*(?:1080p|2160p)".into(),
+            must_not_contain: r"\b(?:cam|beta)\b".into(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let matcher = RssRuleMatcher::new(&rule).unwrap();
+        assert!(matcher
+            .matches("Show.S01E5.1080P", &BTreeSet::new())
+            .is_some());
+        assert!(matcher
+            .matches("Show.S01E5.1080P.Beta", &BTreeSet::new())
+            .is_none());
+        assert!(RssRuleMatcher::new(&RssFeedRule {
+            must_contain: "(".into(),
+            ..rule
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn smart_filter_matches_ranges_and_seasons_and_deduplicates_other_releases() {
+        let mut rule = RssFeedRule {
+            must_contain: "1080p|2160p".into(),
+            episode_filter: "1x2; 1x5-8; 2x1-; 3".into(),
+            ..Default::default()
+        };
+        let matcher = RssRuleMatcher::new(&rule).unwrap();
+        for title in [
+            "Show.S01E02.1080p",
+            "Show.S1E5.1080p",
+            "Show.1x05.1080p",
+            "Show_S01E05_1080p",
+            "Show.1x5.1080p",
+            "Show.S01E05-E08.1080p",
+            "Show.S01E05E06.1080p",
+            "Show.1x05-1x08.1080p",
+            "Show.2x23.2160p",
+            "Show.Season.3.1080p",
+        ] {
+            assert!(
+                matcher.matches(title, &rule.downloaded_episodes).is_some(),
+                "{title}"
+            );
+        }
+        for title in [
+            "Show.S01E03.1080p",
+            "Show.S04E05.1080p",
+            "Show.S01.1080p",
+            "Show.S01E05.720p",
+        ] {
+            assert!(
+                matcher.matches(title, &rule.downloaded_episodes).is_none(),
+                "{title}"
+            );
+        }
+        let episodes = matcher
+            .matches("Show.S1E5-7.1080p.First", &rule.downloaded_episodes)
+            .unwrap();
+        remember_episodes(&episodes, &mut rule.downloaded_episodes);
+        let rule: RssFeedRule =
+            serde_json::from_value(serde_json::to_value(rule).unwrap()).unwrap();
+        assert!(matcher
+            .matches("Show.1x06.2160p.Second", &rule.downloaded_episodes)
+            .is_none());
+        assert!(matcher
+            .matches("Show.1x08.2160p.Second", &rule.downloaded_episodes)
+            .is_some());
+        assert!(matcher
+            .matches("Show.1x08-1080p", &rule.downloaded_episodes)
+            .is_some());
+        assert!(RssRuleMatcher::new(&RssFeedRule {
+            episode_filter: "1x8-5".into(),
+            ..rule
+        })
+        .is_err());
     }
 
     #[test]

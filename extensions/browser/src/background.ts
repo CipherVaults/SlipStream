@@ -1,14 +1,16 @@
-import type { NativeBridgeResponse } from "@slipstream/ipc-types";
+import type { BrowserHandoff, BrowserLink, NativeBridgeResponse } from "@slipstream/ipc-types";
+import { browserHandoff, cleanUrl, DownloadTraces, scopedCookie } from "./shared/handoff";
+import { isInlineOpen } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
 import {
   blockedSite, canAttributeTab, defaults, downloadLinks, httpUrl, magnetUri, matchesSite,
-  readSettings, safeFilename, sameDownloadOrigin, shouldIntercept, type InterceptionSettings,
+  interceptionReason, isYouTubeHostname, readSettings, safeFilename, toggleExcludedSite, type InterceptionSettings,
 } from "./shared/downloads";
 import { NativeClient } from "./shared/native";
 import { isPublicHttpUrl, ObservedNetwork } from "./shared/network";
 import {
   APPEARANCE_KEY, canUseSiteStorage, formatBytes, isRefreshableHttpTransfer, PILL_SPOTS_KEY, PLAYER_PORT,
-  readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY,
+  readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY, toolbarBadge,
   type ActionResult, type BrowserMessage, type MediaAction, type PillFormat, type PillFormatsMessage,
 } from "./shared/state";
 import {
@@ -19,15 +21,20 @@ import {
 const popupUrl = api.runtime.getURL("popup.html");
 const refreshKey = (id: string) => "refresh:" + id;
 const network = new ObservedNetwork();
+const traces = new DownloadTraces();
+const topRequests = new Map<number, string>();
+const diagnostics = new Map<number, string>();
 const heldAlt = new Set<number>();
 let settings = defaults;
 let settingsWrites: Promise<unknown> = Promise.resolve();
 const settingsReady = api.storage.local.get(SETTINGS_KEY).then((values) => {
   settings = readSettings(values[SETTINGS_KEY]);
+  updateBadge();
 }).catch(report);
 api.storage.onChanged.addListener((values, area) => {
   if (area === "local" && SETTINGS_KEY in values) {
     settings = readSettings(values[SETTINGS_KEY].newValue);
+    updateBadge();
   }
 });
 
@@ -35,6 +42,7 @@ let appearance = "";
 let stateWrites: Promise<unknown> = Promise.resolve();
 const native = new NativeClient((state) => {
   network.prune();
+  updateBadge();
   stateWrites = stateWrites.then(async () => {
     await api.storage.session.set({ [STATE_KEY]: state });
     const { theme, accent } = state;
@@ -63,6 +71,13 @@ api.alarms.onAlarm.addListener(({ name }) => {
 });
 api.alarms.create("slipstream-connect", { periodInMinutes: 1 });
 native.start();
+updateBadge();
+
+function updateBadge(): void {
+  const badge = toolbarBadge(native.state, settings.enabled);
+  void api.action?.setBadgeText({ text: badge.text }).catch(report);
+  void api.action?.setBadgeBackgroundColor({ color: badge.color }).catch(report);
+}
 
 type Frame = {
   page: URL;
@@ -78,6 +93,14 @@ const probes = new Map<string, Probe>();
 const childPlayers = new Map<number, Set<chrome.runtime.Port>>();
 const hlsRequests = new Map<string, AbortController>();
 const tabLookups = new Map<number, Promise<chrome.tabs.Tab | undefined>>();
+const tabUrls = new Map<number, string>();
+
+function urlWithoutHash(raw: string | undefined): string | undefined {
+  const parsed = httpUrl(raw);
+  if (!parsed) return raw?.split("#", 1)[0];
+  parsed.hash = "";
+  return parsed.href;
+}
 
 function getFrame(sender: chrome.runtime.MessageSender): Frame | undefined {
   const page = httpUrl(sender.url);
@@ -136,11 +159,27 @@ function clearFrame(tabId: number, frameId?: number): void {
   }
 }
 api.tabs.onRemoved.addListener((id) => {
+  tabUrls.delete(id);
+  topRequests.delete(id);
+  traces.clear(id);
+  diagnostics.delete(id);
   clearFrame(id);
   childPlayers.delete(id);
 });
-api.tabs.onUpdated.addListener((id, change) => {
-  if (change.status === "loading" || change.url) clearFrame(id);
+api.tabs.onUpdated.addListener((id, change, tab) => {
+  if (change.status === "loading") {
+    const next = urlWithoutHash(change.url ?? tab?.url);
+    if (next !== undefined) tabUrls.set(id, next);
+    clearFrame(id);
+    return;
+  }
+  if (change.url) {
+    const next = urlWithoutHash(change.url);
+    const previous = tabUrls.get(id);
+    if (next !== undefined) tabUrls.set(id, next);
+    if (previous !== undefined && next === previous) return;
+    clearFrame(id);
+  }
 });
 
 function observedTab(tabId: number): Promise<chrome.tabs.Tab | undefined> {
@@ -149,6 +188,8 @@ function observedTab(tabId: number): Promise<chrome.tabs.Tab | undefined> {
   const lookup = api.tabs.get(tabId).then((tab): chrome.tabs.Tab | undefined => {
     if (tabLookups.get(tabId) !== lookup) return;
     tabLookups.delete(tabId);
+    const normalized = urlWithoutHash(tab?.url);
+    if (normalized !== undefined) tabUrls.set(tabId, normalized);
     if (canUseSiteStorage(api.extension?.inIncognitoContext, tab.incognito)) return tab;
   }, (): undefined => {
     if (tabLookups.get(tabId) === lookup) tabLookups.delete(tabId);
@@ -165,7 +206,19 @@ function requestPage(details: RequestOrigin): URL | undefined {
   return httpUrl(details.documentUrl ?? details.initiator ?? details.originUrl);
 }
 
+api.webRequest.onBeforeRequest?.addListener((details) => {
+  if (details.type === "main_frame" && details.tabId >= 0) {
+    topRequests.set(details.tabId, details.requestId);
+  }
+  traces.start(details as typeof details & RequestOrigin, details.requestBody);
+  return undefined;
+}, webFilter, ["requestBody"]);
+api.webRequest.onBeforeRedirect?.addListener(({ requestId, redirectUrl }) => {
+  traces.redirect(requestId, redirectUrl);
+}, webFilter);
+
 api.webRequest.onSendHeaders.addListener((details) => {
+  traces.sent(details.requestId, details.url, details.requestHeaders ?? []);
   const origin = details as typeof details & RequestOrigin;
   if (details.tabId < 0 || origin.incognito || !details.requestHeaders?.length || !requestPage(origin)) return;
   void observedTab(details.tabId).then((tab) => {
@@ -178,12 +231,48 @@ function notifyStream(tabId: number, frameId: number): void {
   if (frameId !== 0) postToFrame(tabId, 0, { kind: "stream-changed" });
 }
 
-async function fetchManifest(url: string, signal: AbortSignal): Promise<string | undefined> {
-  if (!isPublicHttpUrl(url)) return;
-  const response = await fetch(url, {
-    credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]),
-  });
+export async function fetchManifest(
+  url: string,
+  signal: AbortSignal,
+  pageOrigin?: string,
+): Promise<{ text: string; finalUrl: string } | undefined> {
+  const origin = httpUrl(pageOrigin);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+  let target = httpUrl(url);
+  let referrer = origin;
+  let response: Response;
+  for (let hops = 0; ; hops++) {
+    if (!target || !isPublicHttpUrl(target.href)) return;
+    if (referrer?.protocol === "https:" && target.protocol === "http:") referrer = undefined;
+    response = await fetch(target.href, {
+      credentials: "omit",
+      redirect: "manual",
+      referrerPolicy: referrer ? "origin" : "no-referrer",
+      ...(referrer ? { referrer: `${referrer.origin}/` } : {}),
+      cache: "no-store",
+      signal: deadline,
+    });
+    // Fetch hides Location on opaque redirects. Stop if there is no target to validate.
+    if (response.type === "opaqueredirect") return;
+    if (![301, 302, 303, 307, 308].includes(response.status)) break;
+    const location = response.headers.get("Location");
+    await response.body?.cancel();
+    if (!location || hops >= 5) return;
+    let next: URL | undefined;
+    try {
+      next = httpUrl(new URL(location, target).href);
+    } catch {
+      return;
+    }
+    if (target.protocol === "https:" && next?.protocol === "http:") referrer = undefined;
+    target = next;
+  }
+  url = target.href;
+  const finalUrl = response.url || url;
+  if (!isPublicHttpUrl(finalUrl)) {
+    await response.body?.cancel();
+    return;
+  }
   if (!response.ok || !response.body) return;
   if (response.status === 206 || response.headers.has("Content-Range")) {
     await response.body.cancel();
@@ -196,7 +285,7 @@ async function fetchManifest(url: string, signal: AbortSignal): Promise<string |
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return { text: text + decoder.decode(), finalUrl };
       bytes += value.byteLength;
       if (bytes > 512 * 1024) {
         await reader.cancel();
@@ -216,9 +305,10 @@ function readHls(stream: Stream): void {
   if (!isPublicHttpUrl(url) || hlsRequests.has(key) || hlsRequests.size >= 3) return;
   const controller = new AbortController();
   hlsRequests.set(key, controller);
-  void fetchManifest(url, controller.signal).then((text) => {
-    if (!text || hlsRequests.get(key) !== controller) return;
-    const variants = parseHlsMaster(text, url).slice(0, 20);
+  void fetchManifest(url, controller.signal, stream.origin).then((manifest) => {
+    if (!manifest || hlsRequests.get(key) !== controller) return;
+    const { text, finalUrl } = manifest;
+    const variants = parseHlsMaster(text, finalUrl).slice(0, 20);
     const separateAudio = text.split(/\r?\n/).some((line) =>
       /^\s*#EXT-X-MEDIA:/.test(line) && /\bTYPE=AUDIO\b/.test(line) && /\bURI\s*=/.test(line));
     if (variants.length && network.setHlsVariants(stream, variants, separateAudio)) notifyStream(tabId, frameId);
@@ -229,6 +319,9 @@ function readHls(stream: Stream): void {
 
 api.webRequest.onHeadersReceived.addListener((details): undefined => {
   const headers = details.responseHeaders ?? [];
+  if (details.tabId >= 0 && isInlineOpen(details)) {
+    void settingsReady.then(() => interceptInline(details as typeof details & RequestOrigin)).catch(report);
+  }
   const mime = mediaMime(headers);
   const origin = details as typeof details & RequestOrigin;
   const page = requestPage(origin);
@@ -239,10 +332,16 @@ api.webRequest.onHeadersReceived.addListener((details): undefined => {
     if (details.statusCode === 206 || hasContentRange) return;
   } else {
     const totalLength = parseContentRangeTotal(headers) ?? (details.statusCode === 200 && !hasContentRange ? mediaLength(headers) : undefined);
-    const minCheckLength = totalLength ?? mediaLength(headers);
-    if (details.statusCode === 206 || hasContentRange) {
-      if (minCheckLength === undefined || minCheckLength < 300_000) return;
+    const isRangeResponse = details.statusCode === 206 || hasContentRange;
+    if (isRangeResponse) {
+      if (totalLength !== undefined && totalLength < 300_000) return;
+      const isDirectAudioVideo = /^(video|audio)\/[\w.+-]+$/.test(mime) && mime !== "video/mp2t";
+      if (totalLength === undefined && !isDirectAudioVideo) {
+        const chunkLength = mediaLength(headers);
+        if (chunkLength === undefined || chunkLength < 300_000) return;
+      }
     }
+    const minCheckLength = totalLength ?? (isRangeResponse ? undefined : mediaLength(headers));
     if (!isMediaStream(details.url, mime, minCheckLength)) return;
   }
   void observedTab(details.tabId).then((tab) => {
@@ -252,62 +351,85 @@ api.webRequest.onHeadersReceived.addListener((details): undefined => {
   return undefined;
 }, webFilter, ["responseHeaders"]);
 
-function isSameSiteHostname(siteHost: string, targetHost: string): boolean {
-  const a = siteHost.toLowerCase().replace(/\.$/, "");
-  const b = targetHost.toLowerCase().replace(/\.$/, "");
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const partsA = a.split(".");
-  const partsB = b.split(".");
-  if (partsA.length < 2 || partsB.length < 2) return false;
-  return partsA.slice(-2).join(".") === partsB.slice(-2).join(".");
+type StoreTab = chrome.tabs.Tab & { cookieStoreId?: string };
+
+async function replayContext(
+  initial: URL, final: URL, trace: ReturnType<DownloadTraces["take"]>, site: URL | undefined,
+  tab: StoreTab | undefined, privateContext = false, storeId?: string, isSubresource = false,
+): Promise<BrowserHandoff> {
+  const privateWindow = !!(privateContext || tab?.incognito || api.extension?.inIncognitoContext
+    || storeId?.startsWith("firefox-private"));
+  if (privateWindow && !tab?.incognito && !storeId?.startsWith("firefox-private")) storeId = undefined;
+  if (!privateWindow || tab?.incognito) storeId ??= tab?.cookieStoreId;
+  if (!storeId && tab?.id !== undefined && (!privateWindow || tab.incognito) && api.cookies?.getAllCookieStores) {
+    const stores = await api.cookies.getAllCookieStores().catch(() => []);
+    storeId = stores.find(({ tabIds }) => tabIds.includes(tab.id!))?.id;
+  }
+  const topSite = cleanUrl(tab?.url) ?? site;
+  return browserHandoff(initial, final, trace, site, { storeId, privateWindow, topSite, firefox, isSubresource },
+    (query) => (tab || storeId) && api.cookies?.getAll ? api.cookies.getAll(query) : Promise.resolve([]));
 }
 
-async function collectCookiesForUrl(
-  target: URL,
-  storeId?: string,
-  incognito?: boolean,
-  siteHostname?: string,
-  isSubresource = false,
-): Promise<string | undefined> {
-  if (!api.cookies?.getAll) return undefined;
-  if (incognito || api.extension?.inIncognitoContext || storeId?.startsWith("firefox-private")) return undefined;
-  try {
-    const cookies = await api.cookies.getAll({
-      url: target.href,
-      ...(storeId ? { storeId } : {}),
-    });
-    if (!Array.isArray(cookies) || !cookies.length) return undefined;
-    const crossSite = siteHostname ? !isSameSiteHostname(siteHostname, target.hostname) : false;
-    const pairs: string[] = [];
-    let totalBytes = 0;
-    const encoder = new TextEncoder();
-    for (const cookie of cookies) {
-      if (!cookie || typeof cookie.name !== "string" || typeof cookie.value !== "string") continue;
-      if (cookie.secure && target.protocol !== "https:") continue;
-      if (crossSite) {
-        if (cookie.sameSite === "strict") continue;
-        if (isSubresource && (cookie.sameSite === "lax" || cookie.sameSite === "unspecified")) continue;
-      }
-      if (!cookie.name || /[\u0000-\u001f\u007f;=\r\n]/.test(cookie.name) || /[\u0000-\u001f\u007f\r\n]/.test(cookie.value)) {
-        continue;
-      }
-      const pair = `${cookie.name}=${cookie.value}`;
-      const added = encoder.encode(pairs.length ? `; ${pair}` : pair).length;
-      if (totalBytes + added > 8192) break;
-      pairs.push(pair);
-      totalBytes += added;
+function safeReferrer(target: URL, page?: URL): URL | undefined {
+  if (!page || page.protocol === "https:" && target.protocol === "http:") return;
+  return page.origin === target.origin ? page : new URL(page.origin);
+}
+
+async function interceptInline(details: RequestOrigin & {
+  url: string; requestId: string; tabId: number; frameId: number; parentFrameId?: number; type: string;
+  method: string; responseHeaders?: { name: string; value?: string }[];
+}): Promise<void> {
+  if (!settings.interceptInlineOpen || details.method !== "GET") return;
+  const url = cleanUrl(details.url);
+  if (!url) return;
+  const trace = traces.byRequest(details.requestId);
+  if (trace?.post) return;
+  const initial = cleanUrl(trace?.hops[0]) ?? url;
+  const tab = await api.tabs.get(details.tabId).catch(() => undefined);
+  if (!tab || blockedSite(cleanUrl(tab.url), settings)) return;
+  const source = trace?.page ?? cleanUrl(requestPage(details)?.href);
+  const top = details.type === "main_frame";
+  const parent = top ? 0 : details.parentFrameId ?? 0;
+  const viewer = await api.tabs.sendMessage(details.tabId, { kind: "inline-viewer" }, { frameId: parent })
+    .catch(() => undefined) as { viewer?: boolean } | undefined;
+  if (viewer?.viewer || !top && viewer?.viewer !== false) return;
+  const latest = () => topRequests.get(details.tabId);
+  const currentRequest = () => latest() === undefined || latest() === details.requestId;
+  if (top && (!currentRequest() || (
+    cleanUrl(tab.pendingUrl ?? tab.url)?.href !== url.href
+    && !(firefox && latest() === details.requestId && trace?.hops.at(-1) === url.href)
+  ))) return;
+  const size = mediaLength(details.responseHeaders ?? []);
+  const mime = mediaMime(details.responseHeaders ?? []);
+  const why = interceptionReason({ url: initial.href, finalUrl: url.href, filename: "", fileSize: size ?? -1, mime, referrer: source?.href },
+    settings, { connected: native.state.connected || await native.ensureConnected(), altHeld: heldAlt.has(details.tabId), tabUrl: tab.url });
+  if (why) {
+    diagnostics.set(details.tabId, why);
+    return;
+  }
+  const context = httpHandoffContext(initial, tab, safeReferrer(initial, source), false);
+  const browser = await replayContext(initial, url, trace, source, tab, !!details.incognito, undefined, !top);
+  if (top && !currentRequest()) return;
+  const accepted = result(await handoffHttp(initial, context, safeFilename(url.pathname), size, browser));
+  if (!accepted.ok) {
+    diagnostics.set(details.tabId, "Desktop did not accept the inline file");
+    return;
+  }
+  diagnostics.delete(details.tabId);
+  if (top) {
+    const current = await api.tabs.get(details.tabId).catch(() => undefined);
+    if (currentRequest() && cleanUrl(current?.url)?.href === url.href
+      && (!current?.pendingUrl || cleanUrl(current.pendingUrl)?.href === url.href)) {
+      await api.tabs.goBack(details.tabId).catch(() => {});
     }
-    return pairs.length ? pairs.join("; ") : undefined;
-  } catch {
-    return undefined;
+  } else {
+    await api.tabs.sendMessage(details.tabId, { kind: "inline-close-frame", url: initial.href }, { frameId: parent }).catch(() => {});
   }
 }
 
 function httpHandoffContext(url: URL, tab: chrome.tabs.Tab | undefined, fallback?: URL, allowCookie = true) {
   const canUsePageHeaders = canUseSiteStorage(api.extension?.inIncognitoContext, tab?.incognito);
   const headers = canUsePageHeaders ? { ...network.headers(tab?.id, url.href, tab?.url) } : {};
-  if (!allowCookie) delete headers.Cookie;
   const userAgent = typeof navigator === "undefined" ? undefined : navigator.userAgent;
   if (!headers["User-Agent"] && userAgent?.trim() && !/[\u0000-\u001f\u007f]/.test(userAgent)) {
     headers["User-Agent"] = userAgent;
@@ -321,6 +443,7 @@ function httpHandoffContext(url: URL, tab: chrome.tabs.Tab | undefined, fallback
     clean.hash = "";
     referrer = clean.href;
   }
+  if (!allowCookie || httpUrl(referrer)?.origin !== url.origin) delete headers.Cookie;
   return { headers, referrer };
 }
 
@@ -335,12 +458,14 @@ function handoffHttp(
   context: ReturnType<typeof httpHandoffContext>,
   filename?: string,
   expectedSizeBytes?: number,
+  browser?: BrowserHandoff,
 ): Promise<NativeBridgeResponse> {
   return native.send({
     type: "add_http_download",
     request: {
       url: url.href,
       filename,
+      browser,
       ...context,
       ...(typeof expectedSizeBytes === "number" && Number.isFinite(expectedSizeBytes) && expectedSizeBytes > 0
         ? { expected_size_bytes: Math.floor(expectedSizeBytes) }
@@ -355,38 +480,43 @@ async function tryInterceptDownload(
   current: chrome.downloads.DownloadItem,
   isExpired?: () => boolean,
 ): Promise<boolean> {
-  if (!native.state.connected && !(await native.ensureConnected())) return false;
   await settingsReady;
-  if (isExpired?.()) return false;
   const [active] = await api.tabs.query({ active: true, lastFocusedWindow: true });
-  if (isExpired?.()) return false;
-  const target = httpUrl(current.finalUrl || current.url);
-  if (!target) return false;
-  const downloadContext = current as typeof current & { cookieStoreId?: string };
+  const download = current as typeof current & { cookieStoreId?: string };
   const tabContext = active as (typeof active & { cookieStoreId?: string }) | undefined;
-  const tab = canAttributeTab(downloadContext, tabContext) ? active : undefined;
-  if (!shouldIntercept(current, settings, {
-    connected: native.state.connected,
-    altHeld: tab?.id !== undefined && heldAlt.has(tab.id),
-    tabUrl: tab?.url,
-  })) return false;
-  const referrer = httpUrl(current.referrer);
-  const page = httpUrl(tab?.url);
-  const downgrade = Boolean((referrer?.protocol === "https:" || page?.protocol === "https:") && target.protocol === "http:");
-  const sameRedirectOrigin = Boolean(referrer && sameDownloadOrigin(current));
-  const allowCookie = sameRedirectOrigin && !downgrade && !current.incognito && !api.extension?.inIncognitoContext;
-  const fallback = tab || (!active && !current.incognito)
-    ? referrer ?? (page?.origin === target.origin ? page : undefined)
-    : undefined;
-  const context = httpHandoffContext(target, tab, fallback, allowCookie);
-  if (allowCookie && !context.headers.Cookie) {
-    const cookie = await collectCookiesForUrl(target, downloadContext.cookieStoreId, current.incognito, (referrer ?? page)?.hostname, false);
-    if (cookie) context.headers.Cookie = cookie;
+  const tab = canAttributeTab(download, tabContext) ? active : undefined;
+  const initial = cleanUrl(current.url);
+  const final = cleanUrl(current.finalUrl || current.url);
+  const trace = traces.take(download, tab?.id);
+  const sourceTab = trace && trace.tabId !== tab?.id
+    ? await api.tabs.get(trace.tabId).catch(() => undefined) : tab;
+  const setReason = (reason?: string) => {
+    if (sourceTab?.id === undefined) return;
+    if (reason) diagnostics.set(sourceTab.id, reason);
+    else diagnostics.delete(sourceTab.id);
+  };
+  const connected = native.state.connected || await native.ensureConnected();
+  const why = interceptionReason(current, settings, {
+    connected,
+    altHeld: sourceTab?.id !== undefined && heldAlt.has(sourceTab.id),
+    tabUrl: sourceTab?.url,
+  });
+  if (why || !initial || !final) {
+    setReason(why ?? "Unsupported URL");
+    return false;
   }
+  if (trace?.post && trace.body === undefined) {
+    setReason("Form upload or unavailable POST body");
+    return false;
+  }
+  const referrer = cleanUrl(current.referrer) ?? trace?.page;
+  const browser = await replayContext(initial, final, trace, referrer, sourceTab, !!current.incognito, download.cookieStoreId);
   if (isExpired?.()) return false;
-  const expectedSize = typeof current.fileSize === "number" && current.fileSize > 0 ? current.fileSize : undefined;
-  const response = await handoffHttp(target, context, safeFilename(current.filename), expectedSize);
-  return !isExpired?.() && (response.type === "transfer_created" || (response.type === "ack" && response.ok));
+  const context = httpHandoffContext(initial, sourceTab, safeReferrer(initial, referrer), false);
+  const response = await handoffHttp(initial, context, safeFilename(current.filename), current.fileSize, browser);
+  const accepted = !isExpired?.() && result(response).ok;
+  setReason(accepted ? undefined : "Desktop did not accept the download");
+  return accepted;
 }
 
 if (api.downloads.onDeterminingFilename) {
@@ -440,7 +570,6 @@ api.downloads.onCreated.addListener((item) => {
   handledDownloads.add(item.id);
   void (async () => {
     try {
-      if (!native.state.connected && !(await native.ensureConnected())) return;
       await settingsReady;
       const [current] = await api.downloads.search({ id: item.id });
       if (!current || current.state !== "in_progress" || current.paused) return;
@@ -471,9 +600,21 @@ function result(
   return { ok: true };
 }
 
-async function grabLinks(links: unknown[]): Promise<ActionResult> {
-  const urls = downloadLinks(links);
+async function grabLinks(links: unknown[], page?: URL, tab?: chrome.tabs.Tab): Promise<ActionResult> {
+  const urls = downloadLinks(links).filter(isPublicHttpUrl);
   if (!urls.length) return { ok: false, message: "No downloadable links found." };
+  if (page) {
+    for (let offset = 0; offset < urls.length; offset += 12) {
+      const requests = await Promise.all(urls.slice(offset, offset + 12).map(async (raw): Promise<BrowserLink> => {
+        const url = new URL(raw);
+        const { cookies, private_window } = await replayContext(url, url, undefined, page, tab);
+        return { url: raw, referrer: safeReferrer(url, page)?.href, browser: { cookies, private_window } };
+      }));
+      const response = result(await native.send({ type: "grab_browser_links", links: requests }));
+      if (!response.ok) return response;
+    }
+    return { ok: true };
+  }
   // At most 100 URLs of up to 8192 bytes each fit comfortably in a native frame.
   for (let offset = 0; offset < urls.length; offset += 100) {
     const response = result(await native.send({
@@ -567,7 +708,9 @@ function buildMediaHeaders(frame: Frame, target: URL): Record<string, string> {
     }
   }
   const userAgent = typeof navigator === "undefined" ? undefined : navigator.userAgent;
-  if (!headers["User-Agent"] && userAgent?.trim() && !/[\u0000-\u001f\u007f]/.test(userAgent)) {
+  if (isYouTubeHostname(target.hostname)) {
+    delete headers["User-Agent"];
+  } else if (!headers["User-Agent"] && userAgent?.trim() && !/[\u0000-\u001f\u007f]/.test(userAgent)) {
     headers["User-Agent"] = userAgent;
   }
   if (!headers["Accept-Language"]) {
@@ -594,10 +737,11 @@ async function handoffDirectVideo(frame: Frame, target: URL, sizeBytes?: number)
   const headers = buildMediaHeaders(frame, target);
   const downgrade = frame.page.protocol === "https:" && target.protocol === "http:";
   const captured = frame.private ? {} : network.headers(frame.tabId, target.href, frame.tabUrl);
-  if (!frame.private && !downgrade && captured.Cookie) {
+  if (!frame.private && !downgrade && frame.page.origin === target.origin && captured.Cookie) {
     headers.Cookie = captured.Cookie;
   } else if (!frame.private && !downgrade && !frame.cookieStoreId?.startsWith("firefox-private")) {
-    const cookie = await collectCookiesForUrl(target, frame.cookieStoreId, frame.private, frame.page.hostname, true);
+    const cookie = await scopedCookie((query) => api.cookies?.getAll ? api.cookies.getAll(query) : Promise.resolve([]), target,
+      { storeId: frame.cookieStoreId, site: frame.page, isSubresource: true, strict: frame.page.origin === target.origin, firefox });
     if (cookie) headers.Cookie = cookie;
   }
   const referrer = headers.Referer;
@@ -875,6 +1019,23 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
       && typeof request.transfer_id === "string") {
       response = native.send({ type: request.type, transfer_id: request.transfer_id }).then((res) => result(res, ["ack"]));
     }
+  } else if (fromPopup && ["toggle-site", "find-images", "diagnostic"].includes(message.kind)) {
+    response = (async () => {
+      const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+      const page = httpUrl(tab?.url);
+      if (tab?.id === undefined || !page) return { ok: false, message: "No web page is open." };
+      if (message.kind === "diagnostic") return { ok: true, message: diagnostics.get(tab.id) };
+      if (message.kind === "find-images") {
+        const images = await api.tabs.sendMessage(tab.id, { kind: "collect-images" }, { frameId: 0 });
+        return grabLinks(Array.isArray(images) ? images : [], page, tab);
+      }
+      if (!canUseSiteStorage(api.extension?.inIncognitoContext, tab.incognito)) {
+        return { ok: false, message: "Settings cannot be changed from a private window." };
+      }
+      await updateSettings((current) => toggleExcludedSite(current, page));
+      const excluded = settings.excludedSites.includes(page.hostname.replace(/\.$/, ""));
+      return { ok: true, excluded, message: excluded ? "Site excluded." : "Site exclusion removed." };
+    })();
   } else if (fromPopup && message.kind === "save-settings") {
     response = (async () => {
       const [activeTab] = sender.tab ? [sender.tab] : await api.tabs.query({ active: true, currentWindow: true });
@@ -919,7 +1080,9 @@ async function refreshDownload(id: string, transferId: string, senderIncognito: 
 api.runtime.onInstalled.addListener(() => {
   void api.contextMenus.removeAll().then(() => {
     api.contextMenus.create({ id: "download", title: "Download with SlipStream", contexts: ["link", "video", "audio"] });
-    api.contextMenus.create({ id: "links", title: "Download all links on page", contexts: ["page", "link"] });
+    api.contextMenus.create({ id: "links", title: "Download all links", contexts: ["page", "link", "frame"] });
+    api.contextMenus.create({ id: "selected-links", title: "Download selected links", contexts: ["selection"] });
+    api.contextMenus.create({ id: "page-images", title: "Find images on this page", contexts: ["page", "image", "frame"] });
     api.contextMenus.create({ id: "refresh", title: "Refresh expired link", contexts: ["link", "video", "audio"] });
   }).catch(report);
 });
@@ -937,12 +1100,13 @@ api.contextMenus.onClicked.addListener((info, tab) => {
         await native.send({ type: "open_desktop_window", open_picker_url: magnet });
       }
     } else if (info.menuItemId === "download" && url) {
-      await handoffHttp(url, httpHandoffContext(url, tabInScope, tabReferrer(url, tabInScope)));
-    } else if (info.menuItemId === "links" && tab?.id !== undefined) {
-      const page = httpUrl(tab.url);
+      const browser = await replayContext(url, url, undefined, page, tab);
+      await handoffHttp(url, httpHandoffContext(url, tabInScope, safeReferrer(url, page), false), undefined, undefined, browser);
+    } else if (["links", "selected-links", "page-images"].includes(String(info.menuItemId)) && tab?.id !== undefined) {
       if (page) {
-        const links = await api.tabs.sendMessage(tab.id, { kind: "collect-links" }, { frameId: 0 });
-        if (Array.isArray(links)) await grabLinks(links);
+        const kind = info.menuItemId === "selected-links" ? "collect-selected" : info.menuItemId === "page-images" ? "collect-images" : "collect-links";
+        const links = await api.tabs.sendMessage(tab.id, { kind }, { frameId: info.frameId ?? 0 });
+        if (Array.isArray(links)) await grabLinks(links, page, tab);
       }
     } else if (info.menuItemId === "refresh" && url) {
       const id = crypto.randomUUID();

@@ -9,10 +9,20 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(skip)]
+    pub browser: slipstream_protocol::BrowserHandoff,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_form_required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_window: bool,
     pub id: String,
     pub filename: String,
     pub use_server_filename: bool,
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_page_url: Option<String>,
+    #[serde(default)]
+    pub resolved_page: bool,
     // The transfer row stores JSON. Old SQLite rows default to the primary URL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_urls: Vec<String>,
@@ -315,6 +325,15 @@ fn save_queue(connection: &Connection, config: &QueueConfig) -> Result<()> {
 }
 
 fn save_record(conn: &Connection, record: &Record) -> Result<()> {
+    let mut redacted;
+    let record = if record.private_window {
+        redacted = record.clone();
+        redacted.headers.clear();
+        redacted.referrer = None;
+        &redacted
+    } else {
+        record
+    };
     conn.execute(
         "INSERT INTO transfers(id, queue_id, record) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET queue_id = excluded.queue_id, record = excluded.record",

@@ -1,6 +1,7 @@
+use crate::{BrowserHandoff, BrowserLink};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub const NATIVE_HOST_NAME: &str = "com.ciphervaults.slipstream";
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1_048_576; // 1 MiB strict framing cap
@@ -49,6 +50,12 @@ pub struct SegmentSnapshot {
     pub state: SegmentState,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ObservedConnection {
+    Direct(std::net::IpAddr),
+    Proxy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferSnapshot {
     pub id: String,
@@ -94,6 +101,8 @@ pub struct TransferSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ObservedConnection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
@@ -117,6 +126,10 @@ pub struct TelemetryBatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddHttpDownloadRequest {
     pub url: String,
+    #[serde(default, skip_serializing_if = "BrowserHandoff::is_empty")]
+    pub browser: BrowserHandoff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_page_url: Option<String>,
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub max_connections: Option<u8>,
@@ -134,6 +147,34 @@ pub struct AddHttpDownloadRequest {
     pub mirror_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_discover_checksum: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteProxyMode {
+    #[default]
+    Inherit,
+    Direct,
+    Custom {
+        url: String,
+        #[serde(default)]
+        username: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub max_connections: Option<u8>,
+    #[serde(default)]
+    pub always_browserlike: bool,
+    #[serde(default)]
+    pub proxy_mode: SiteProxyMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +230,12 @@ pub struct RefreshDownloadUrlRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioPreset {
+    Original,
+    Mp3Vbr,
     Mp3_320,
+    Mp3_256,
+    Mp3_192,
+    Mp3_128,
     M4aAac,
     Opus,
     Flac,
@@ -249,6 +295,13 @@ pub struct SubtitleTrack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAudioTrack {
+    pub language: String,
+    pub format_id: String,
+    pub kind: Option<AudioTrackKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistEntry {
     /// 1-based index within the playlist.
     pub index: u32,
@@ -265,6 +318,9 @@ pub struct PlaylistEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaProbeResult {
+    /// Local pipeline hint from the extractor. Stream selection stays inside the daemon.
+    #[serde(skip)]
+    pub has_direct_http_formats: bool,
     pub title: String,
     pub source_url: String,
     pub extractor: String,
@@ -278,6 +334,10 @@ pub struct MediaProbeResult {
     pub playlist_items: Vec<PlaylistEntry>,
     pub formats: Vec<MediaFormatOption>,
     pub subtitles: Vec<SubtitleTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<MediaAudioTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +379,21 @@ pub struct AddMediaDownloadRequest {
     pub split_chapters: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sponsorblock_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_start_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_end_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_language: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed_thumbnail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed_chapters: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gallery: bool,
+    /// The desktop dialog supplied explicit chapter and cover choices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub override_embed_preferences: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,12 +448,16 @@ pub struct TorrentPreviewResult {
     pub preview_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddTorrentRequest {
     pub source: String, // magnet:?... or path to .torrent file
     pub save_dir: Option<String>,
     pub selected_file_indices: Option<Vec<usize>>,
     pub sequential: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_and_last_pieces_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite_existing: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_paused: bool,
 }
@@ -652,15 +731,34 @@ impl Default for CookiePassThroughSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaPowerSettings {
+    pub auto_update_helpers: bool,
+    pub js_runtime_path: Option<String>,
+    pub gallery_dl_path: Option<String>,
     pub sponsorblock_remove: Vec<String>,
     pub embed_chapters: bool,
     pub split_chapters: bool,
     pub embed_thumbnail: bool,
     pub embed_metadata: bool,
     pub filename_template: String,
+}
+
+impl Default for MediaPowerSettings {
+    fn default() -> Self {
+        Self {
+            auto_update_helpers: true,
+            js_runtime_path: None,
+            gallery_dl_path: None,
+            sponsorblock_remove: Vec::new(),
+            embed_chapters: false,
+            split_chapters: false,
+            embed_thumbnail: false,
+            embed_metadata: false,
+            filename_template: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,18 +771,28 @@ pub struct SiteGrabRequest {
     pub exclude_pattern: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteGrabItem {
     pub url: String,
     pub filename: String,
     pub kind: String,
     pub source_page: String,
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub relative_path: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteGrabResult {
     pub scanned_pages: usize,
     pub items: Vec<SiteGrabItem>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +803,75 @@ pub struct MetalinkFileEntry {
     pub mirrors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebridProvider {
+    #[default]
+    RealDebrid,
+    AllDebrid,
+    Premiumize,
+    TorBox,
+    MegaDebrid,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebridAccountConfig {
+    pub provider: DebridProvider,
+    pub enabled: bool,
+    pub api_token_key: Option<String>,
+    pub username_key: Option<String>,
+    pub password_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Aria2Config {
+    pub enabled: bool,
+    pub port: u16,
+    pub secret_key: Option<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for Aria2Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 6800,
+            secret_key: None,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteControlConfig {
+    pub enabled: bool,
+    pub bind_address: std::net::IpAddr,
+    pub port: u16,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for RemoteControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 6801,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CnlConfig {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -703,6 +880,8 @@ pub struct AppSettings {
     pub default_connections: u8,
     pub global_speed_limit_bps: Option<u64>,
     pub max_concurrent_downloads: u8,
+    #[serde(default = "default_show_dialog")]
+    pub mark_downloads: bool,
     pub auto_defender_scan: bool,
     pub close_to_tray_hibernate: bool,
     pub monitor_clipboard: bool,
@@ -758,12 +937,30 @@ pub struct AppSettings {
     pub proxy: ProxySettings,
     #[serde(default)]
     pub site_logins: Vec<SiteLoginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_rules: Vec<SiteRule>,
     #[serde(default)]
     pub cookie_passthrough: CookiePassThroughSettings,
+    #[serde(default)]
+    pub click_n_load_enabled: bool,
+    #[serde(default)]
+    pub cnl: CnlConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debrid_accounts: Vec<DebridAccountConfig>,
+    #[serde(default)]
+    pub aria2: Aria2Config,
+    #[serde(default)]
+    pub remote_control: RemoteControlConfig,
     #[serde(default)]
     pub media_power: MediaPowerSettings,
     #[serde(default = "default_show_dialog")]
     pub auto_discover_checksums: bool,
+}
+
+impl AppSettings {
+    pub fn click_n_load_active(&self) -> bool {
+        self.cnl.enabled || self.click_n_load_enabled
+    }
 }
 
 impl Default for AppSettings {
@@ -775,6 +972,7 @@ impl Default for AppSettings {
             default_connections: 16,
             global_speed_limit_bps: None,
             max_concurrent_downloads: 4,
+            mark_downloads: true,
             auto_defender_scan: true,
             close_to_tray_hibernate: true,
             monitor_clipboard: false,
@@ -805,7 +1003,13 @@ impl Default for AppSettings {
             rss_feeds: Vec::new(),
             proxy: ProxySettings::default(),
             site_logins: Vec::new(),
+            site_rules: Vec::new(),
             cookie_passthrough: CookiePassThroughSettings::default(),
+            click_n_load_enabled: false,
+            cnl: CnlConfig::default(),
+            debrid_accounts: Vec::new(),
+            aria2: Aria2Config::default(),
+            remote_control: RemoteControlConfig::default(),
             media_power: MediaPowerSettings::default(),
             auto_discover_checksums: true,
         }
@@ -1070,6 +1274,17 @@ pub struct RssFeedRule {
     #[serde(default)]
     pub exclude_pattern: String,
     #[serde(default)]
+    pub must_contain: String,
+    #[serde(default)]
+    pub must_not_contain: String,
+    #[serde(default)]
+    pub use_regex: bool,
+    #[serde(default)]
+    pub episode_filter: String,
+    #[serde(default)]
+    /// Canonical season/episode keys already queued by this rule.
+    pub downloaded_episodes: BTreeSet<String>,
+    #[serde(default)]
     pub save_dir: Option<String>,
     #[serde(default = "default_rss_poll_interval_minutes")]
     pub poll_interval_minutes: u16,
@@ -1081,6 +1296,29 @@ pub struct RssFeedRule {
     pub last_checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+impl Default for RssFeedRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            feed_url: String::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            must_contain: String::new(),
+            must_not_contain: String::new(),
+            use_regex: false,
+            episode_filter: String::new(),
+            downloaded_episodes: BTreeSet::new(),
+            save_dir: None,
+            poll_interval_minutes: default_rss_poll_interval_minutes(),
+            enabled: true,
+            auto_start: true,
+            last_checked_at: None,
+            last_error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1144,6 +1382,12 @@ pub enum NativeBridgeRequest {
     },
     Ping,
     GetStatus,
+    Control {
+        request: crate::ControlRequest,
+    },
+    ControlAdmin {
+        request: crate::ControlAdminRequest,
+    },
     AddHttpDownload {
         request: AddHttpDownloadRequest,
     },
@@ -1174,6 +1418,9 @@ pub enum NativeBridgeRequest {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         headers: HashMap<String, String>,
     },
+    GrabBrowserLinks {
+        links: Vec<BrowserLink>,
+    },
     GrabBatchUrls {
         urls: Vec<String>,
         referrer: Option<String>,
@@ -1194,6 +1441,12 @@ pub enum NativeBridgeResponse {
     },
     TransferCreated {
         transfer_id: String,
+    },
+    Control {
+        reply: crate::ControlReply,
+    },
+    ControlAdmin {
+        reply: crate::ControlAdminReply,
     },
     MediaProbed {
         probe: MediaProbeResult,
@@ -1573,6 +1826,11 @@ mod media_wire_tests {
             feed_url: "https://example.org/rss.xml".into(),
             include_pattern: "*desktop*amd64*".into(),
             exclude_pattern: "*beta*".into(),
+            must_contain: "1080p|2160p".into(),
+            must_not_contain: "cam".into(),
+            use_regex: true,
+            episode_filter: "1x2; 2x1-".into(),
+            downloaded_episodes: ["1x2".into()].into_iter().collect(),
             save_dir: Some(r"C:\Downloads\ISOs".into()),
             poll_interval_minutes: 15,
             enabled: true,

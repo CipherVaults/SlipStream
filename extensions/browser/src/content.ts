@@ -1,12 +1,13 @@
+import { isJsPdfViewer, pageImages, selectedLinks } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
-import { blockedSite, defaults, downloadLinks, httpUrl, magnetUri, readSettings } from "./shared/downloads";
+import { blockedSite, defaults, downloadLinks, httpUrl, magnetUri, readSettings, srcsetUrls } from "./shared/downloads";
 import { createMediaPill, pillAnchor, PILL_HEIGHT, PILL_WIDTH } from "./shared/pill";
 import { isPillHost } from "./shared/pillGuard";
 import {
   APPEARANCE_KEY, canUseSiteStorage, PLAYER_PORT, readAppearance, SETTINGS_KEY,
   type ActionResult, type BrowserMessage, type PillFormat, type PillFormatsMessage, type PillSpot,
 } from "./shared/state";
-import { isKnownVideoPage, isPlaylistPage, resolveVideoPostUrl, StreamNavigationState } from "./shared/streams";
+import { isKnownVideoPage, isPlaylistPage, resolveVideoPostUrl, StreamNavigationState, withoutFragment } from "./shared/streams";
 
 type Player = HTMLVideoElement | HTMLIFrameElement;
 type Pill = ReturnType<typeof createMediaPill>;
@@ -53,10 +54,33 @@ function send<T>(message: BrowserMessage): Promise<T> {
   return api.runtime.sendMessage(message);
 }
 
+function resolveAttrUrl(raw: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed, document.baseURI).href;
+  } catch {
+    return "";
+  }
+}
+
+function collectSrcsetUrls(raw: string | null): string[] {
+  return srcsetUrls(raw ?? "")
+    .map((candidate) => resolveAttrUrl(candidate))
+    .filter(Boolean);
+}
+
 function collectLinks(): string[] {
   return downloadLinks([
     ...Array.from(document.querySelectorAll<HTMLAnchorElement>("a[href]"), (anchor) => anchor.href),
-    ...Array.from(document.querySelectorAll<HTMLMediaElement | HTMLSourceElement>("video[src], audio[src], source[src]"), (el) => el.src),
+    ...Array.from(
+      document.querySelectorAll<HTMLMediaElement | HTMLSourceElement | HTMLImageElement>("video[src], audio[src], source[src], img[src]"),
+      (el) => el.src,
+    ),
+    ...Array.from(document.querySelectorAll("[data-src]"), (el) => resolveAttrUrl(el.getAttribute("data-src"))),
+    ...Array.from(document.querySelectorAll("[data-href]"), (el) => resolveAttrUrl(el.getAttribute("data-href"))),
+    ...Array.from(document.querySelectorAll("img[srcset], source[srcset], img[data-srcset], source[data-srcset]"), (el) =>
+      [...collectSrcsetUrls(el.getAttribute("srcset")), ...collectSrcsetUrls(el.getAttribute("data-srcset"))]).flat(),
   ]);
 }
 
@@ -130,7 +154,7 @@ function updateStream(): void {
   const epoch = navigation.epoch;
   const requestId = ++lastStreamRequest;
   void send<{ url?: string; formats?: PillFormat[]; childActive?: boolean; tabOrigin?: string }>({ kind: "stream" }).then((reply) => {
-    if (href !== location.href || epoch !== navigation.epoch || requestId !== lastStreamRequest) return;
+    if (withoutFragment(href) !== withoutFragment(location.href) || epoch !== navigation.epoch || requestId !== lastStreamRequest) return;
     navigation.update(epoch, href, location.href, reply?.url);
     hlsFormats = reply?.formats ?? [];
     tabOrigin = httpUrl(reply?.tabOrigin);
@@ -150,7 +174,15 @@ function syncNavigation(): void {
 api.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== api.runtime.id || sender.tab) return;
   if (message.kind === "stream-changed" || message.kind === "child-player-changed") updateStream();
-  if (message.kind === "collect-links" && topFrame) reply(collectLinks());
+  if (message.kind === "collect-links") reply(collectLinks());
+  if (message.kind === "collect-selected") reply(selectedLinks(document));
+  if (message.kind === "collect-images") reply(pageImages(document));
+  if (message.kind === "inline-viewer") reply({ viewer: isJsPdfViewer(document) });
+  if (message.kind === "inline-close-frame" && !isJsPdfViewer(document)) {
+    for (const frame of document.querySelectorAll<HTMLIFrameElement>("iframe[src], frame[src]")) {
+      if (frame.src === message.url) frame.src = "about:blank";
+    }
+  }
   if (message.kind === "pill-formats") {
     const update = message as PillFormatsMessage;
     for (const entry of pills.values()) {
@@ -294,8 +326,14 @@ function* coveredPlayers(): Generator<[HTMLIFrameElement, DOMRect]> {
     const overlay = top && (isPillHost(top) ? hits.find((hit) => !isPillHost(hit)) : top);
     if (!overlay || overlay === frame || !hits.includes(frame) || overlay.contains(frame)) continue;
     const style = getComputedStyle(overlay);
-    if (!overlay.matches("video, img, canvas, iframe") && (style.opacity === "0"
-      || (style.backgroundImage === "none" && /^(transparent|rgba\([^)]*,\s*0\))$/.test(style.backgroundColor)))) {
+    const isTransparentBg = style.backgroundImage === "none"
+      && /^(transparent|rgba\([^)]*,\s*0(?:\.0+)?\))$/.test(style.backgroundColor);
+    const overlayRect = overlay.getBoundingClientRect();
+    const isClickShield = !overlay.textContent?.trim()
+      && overlayRect.width >= bounds.width * 0.8
+      && overlayRect.height >= bounds.height * 0.8;
+    if (!overlay.matches("video, img, canvas, iframe")
+      && (style.pointerEvents === "none" || style.opacity === "0" || isTransparentBg || isClickShield)) {
       yield [frame, bounds];
     }
   }
@@ -449,8 +487,11 @@ function layout(): void {
   for (const video of videos) {
     if (!video.isConnected || (fullscreen && !composedContains(fullscreen, video))) continue;
     const bounds = visibleBox(video);
-    if (!bounds || !(httpUrl(sourceIdentity(video)) || video.readyState >= 1
-      || (Number.isFinite(video.duration) && video.duration > 3) || navigation.streamUrl || knownPage)) continue;
+    const blobWithStream = Boolean(navigation.streamUrl)
+      && (video.currentSrc.startsWith("blob:") || video.src.startsWith("blob:"));
+    if (!bounds || !(httpUrl(sourceIdentity(video)) || video.readyState >= 1 || video.videoWidth > 0
+      || blobWithStream || (Number.isFinite(video.duration) && video.duration > 3)
+      || navigation.streamUrl || knownPage)) continue;
     directPlayer = true;
     if (showPlayer(video, bounds, fullscreen)) active.add(video);
   }

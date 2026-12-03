@@ -1,0 +1,90 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "./tokens.slint";
+import { PowerSettingRow } from "./app_types.slint";
+import { GhostButton } from "./widgets.slint";
+
+export component ZipPreviewOverlay inherits Rectangle {
+    in property <string> source;
+    in property <string> status;
+    in property <bool> failed;
+    in property <[PowerSettingRow]> entries;
+    callback close-clicked();
+
+    background: Theme.modal-backdrop;
+    TouchArea {}
+    Rectangle {
+        width: Math.min(parent.width - 32px, 660px);
+        height: Math.min(parent.height - 32px, 490px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.bg-elevated;
+        border-radius: 14px;
+        border-color: Theme.border-strong;
+        border-width: 1px;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Remote ZIP preview";
+                    color: Theme.text-1;
+                    font-family: Theme.font-display;
+                    font-size: Theme.heading-size;
+                    font-weight: Theme.bold;
+                    vertical-alignment: center;
+                }
+                GhostButton { label: "Close"; clicked => { root.close-clicked(); } }
+            }
+            Text {
+                text: root.source;
+                color: Theme.text-2;
+                font-family: Theme.font-mono;
+                font-size: Theme.caption-size;
+                min-width: 0px;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.status;
+                color: root.failed ? Theme.danger : Theme.text-2;
+                min-width: 0px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+            ListView {
+                vertical-stretch: 1;
+                for entry[i] in root.entries : Rectangle {
+                    height: 34px;
+                    background: Math.mod(i, 2) == 0 ? Theme.bg-canvas : Theme.bg-elevated;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Text {
+                            text: entry.title;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                            color: Theme.text-1;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.caption-size;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: entry.detail;
+                            min-width: 80px;
+                            overflow: elide;
+                            color: Theme.text-2;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.caption-size;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

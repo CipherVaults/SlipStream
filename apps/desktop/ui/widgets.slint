@@ -49,6 +49,8 @@ export component PrimaryButton inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
+            overflow: elide;
             text: root.label;
             font-family: Theme.font-sans;
             font-size: 12.5px;
@@ -109,6 +111,8 @@ export component GhostButton inherits Rectangle {
         }
 
         if root.label != "" : Text {
+            min-width: 0px;
+            overflow: elide;
             text: root.label;
             font-family: Theme.font-sans;
             font-size: 12px;
@@ -191,7 +195,7 @@ export component PillSwitch inherits HorizontalLayout {
             width: 16px;
             height: 16px;
             border-radius: 8px;
-            background: #FFFFFF;
+            background: root.checked ? (root.porcelain ? Theme.add-accent-ink : Theme.accent-ink) : #FFFFFF;
             x: root.checked ? 16px : 2px;
             y: 2px;
             drop-shadow-blur: 3px;
@@ -211,6 +215,8 @@ export component PillSwitch inherits HorizontalLayout {
     }
 
     if root.label != "" : Text {
+        min-width: 0px;
+        overflow: elide;
         text: root.label;
         font-family: Theme.font-sans;
         font-size: 12.5px;
@@ -321,6 +327,8 @@ export component PillBadge inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
+            overflow: elide;
             text: root.text;
             font-family: Theme.font-sans;
             font-size: 10.5px;
@@ -441,6 +449,7 @@ export component StyledLineEdit inherits Rectangle {
         : (root.porcelain ? Theme.add-border : Theme.border);
 
     if root.text == "" && root.placeholder != "" : Text {
+        overflow: elide;
         x: 9px;
         width: parent.width - 18px;
         height: parent.height;
@@ -500,6 +509,7 @@ export component StyledSelect inherits Rectangle {
         spacing: 6px;
 
         Text {
+            min-width: 0px;
             horizontal-stretch: 1;
             text: root.current-value;
             font-family: Theme.font-sans;
@@ -625,6 +635,7 @@ export component TransferTableRow inherits Rectangle {
             HorizontalLayout {
                 spacing: 2px;
                 Text {
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.heading ? column.label : column.value;
                     font-size: 11px;

@@ -3,19 +3,21 @@
 use slint::{
     platform::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
-        Platform, WindowAdapter,
+        Platform, WindowAdapter, WindowEvent,
     },
     ComponentHandle, ModelRc, PhysicalSize, PlatformError, VecModel,
 };
 use slipstream_desktop_lib::{
     shell::{
-        populate_complete_window, populate_confirm_preview, populate_progress_window,
-        populate_speed_graph, DesktopModels, ProgressModels, TransferSelection,
+        configure_ui_fonts, populate_complete_window, populate_confirm_preview,
+        populate_progress_window, populate_speed_graph, DesktopModels, ProgressModels,
+        TransferSelection,
     },
     view_model::{demo_categories, demo_telemetry_batch, format_bytes},
-    BrowserCardModel, DownloadCompleteWindow, DownloadConfirmWindow, DownloadProgressWindow,
-    DropBasketWindow, FormatOptionModel, MainWindow, QueueItem, RssFeedRuleItem, SiteGrabItemRow,
-    SiteLoginItem, Theme, TorrentPreviewFileModel, WatchFolderItem,
+    BrowserCardModel, CompletionBannerWindow, DownloadCompleteWindow, DownloadConfirmWindow,
+    DownloadProgressWindow, DropBasketWindow, FormatOptionModel, MainWindow, PowerSettingRow,
+    QueueItem, RssFeedRuleItem, SiteGrabItemRow, SiteLoginItem, Theme, TorrentPreviewFileModel,
+    WatchFolderItem,
 };
 use slipstream_protocol::{
     default_download_categories, default_download_queues, AppSettings, DuplicateMatch,
@@ -42,6 +44,16 @@ fn render_to_png(
     height: u32,
     out_path: &Path,
 ) -> Result<(), String> {
+    let scale_factor = std::env::var("SLIPSTREAM_PREVIEW_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|scale| (1.0..=2.0).contains(scale))
+        .unwrap_or(1.0);
+    let width = (width as f32 * scale_factor).round() as u32;
+    let height = (height as f32 * scale_factor).round() as u32;
+    adapter
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
     adapter.set_size(PhysicalSize::new(width, height));
     adapter.request_redraw();
     slint::platform::update_timers_and_animations();
@@ -96,11 +108,13 @@ fn render_to_png(
 
 fn setup_demo_main(main: &MainWindow, is_light: bool) {
     let theme = main.global::<Theme<'_>>();
+    configure_ui_fonts(&theme);
+    let is_light = preview_light(is_light);
     theme.set_is_light(is_light);
     theme.set_is_mono(false);
     main.set_theme_light(is_light);
     main.set_theme_mono(false);
-    main.set_version_label("3.0.0".into());
+    main.set_version_label(slipstream_desktop_lib::desktop_version().into());
     main.set_vpn_kill_switch_active(false);
 
     let mut batch = demo_telemetry_batch();
@@ -259,7 +273,7 @@ fn render_settings_bittorrent_preview(
         adapter,
         1340,
         820,
-        &out_dir.join("v3_settings_bittorrent.png"),
+        &out_dir.join("v4_settings_bittorrent.png"),
     )
 }
 
@@ -292,7 +306,7 @@ fn render_settings_network_preview(
     main.set_set_media_embed_chapters(true);
     main.set_set_media_sponsorblock_text("sponsor, intro".into());
     main.set_set_media_filename_template("%(title)s - %(id)s".into());
-    render_to_png(adapter, 1340, 820, &out_dir.join("v3_settings_network.png"))
+    render_to_png(adapter, 1340, 820, &out_dir.join("v4_settings_network.png"))
 }
 
 fn render_site_grabber_preview(
@@ -318,14 +332,23 @@ fn render_site_grabber_preview(
         filename: filename.into(),
         kind: kind.into(),
         source_page: page.into(),
+        package: Default::default(),
+        relative_path: Default::default(),
         checked,
     })
     .collect();
     main.set_grabber_items(Rc::new(VecModel::from(rows)).into());
     main.set_grabber_selected_count(2);
-    render_to_png(adapter, 1024, 768, &out_dir.join("v3_site_grabber.png"))
+    render_to_png(adapter, 1024, 768, &out_dir.join("v4_site_grabber.png"))
 }
 
+fn preview_light(default: bool) -> bool {
+    match std::env::var("SLIPSTREAM_PREVIEW_THEME").as_deref() {
+        Ok("light") => true,
+        Ok("dark") => false,
+        _ => default,
+    }
+}
 fn main() -> Result<(), String> {
     let out_dir = std::env::args()
         .nth(1)
@@ -346,22 +369,22 @@ fn main() -> Result<(), String> {
             .ok_or_else(|| "Missing software window adapter".to_owned())
     };
 
-    // 1. Main Dark (1340x820)
-    {
+    let themes: &[bool] = match std::env::var("SLIPSTREAM_PREVIEW_THEME").as_deref() {
+        Ok("light") => &[true],
+        Ok("dark") => &[false],
+        _ => &[false, true],
+    };
+    for &light in themes {
         let main = MainWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        setup_demo_main(&main, false);
-        let _ = main.show();
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_main_dark.png"))?;
-    }
-
-    // 2. Main Light (1340x820)
-    {
-        let main = MainWindow::new().map_err(|e| e.to_string())?;
-        let adapter = take_adapter()?;
-        setup_demo_main(&main, true);
-        let _ = main.show();
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_main_light.png"))?;
+        setup_demo_main(&main, light);
+        main.show().map_err(|e| e.to_string())?;
+        let name = if light {
+            "v4_main_light.png"
+        } else {
+            "v4_main_dark.png"
+        };
+        render_to_png(&adapter, 1340, 820, &out_dir.join(name))?;
     }
 
     // 3. Add Download Porcelain Modal (1340x820)
@@ -373,31 +396,31 @@ fn main() -> Result<(), String> {
         main.set_add_source_text("https://www.youtube.com/watch?v=alpine-hdr-demo".into());
         main.set_add_has_probe(true);
         main.set_add_probe_title("Alpine Stream Engine 4K HDR Showcase".into());
-        main.set_add_probe_meta("youtube â€¢ 14:22".into());
+        main.set_add_probe_meta("youtube · 14:22".into());
         main.set_add_save_dir("C:\\Users\\moham\\Downloads".into());
         main.set_add_footer_hint("16 HTTP threads".into());
         main.set_add_format_options(ModelRc::from(Rc::new(VecModel::from(vec![
             FormatOptionModel {
                 format_id: "315".into(),
                 title: "2160p 4K (VP9 + Opus)".into(),
-                detail: "MKV â€¢ 1.41 GB â€¢ 14200 kbps".into(),
+                detail: "MKV · 1.41 GB · 14200 kbps".into(),
                 selected: true,
             },
             FormatOptionModel {
                 format_id: "299".into(),
                 title: "1080p60 Full HD (H.264 + AAC)".into(),
-                detail: "MP4 â€¢ 640 MB â€¢ 6400 kbps".into(),
+                detail: "MP4 · 640 MB · 6400 kbps".into(),
                 selected: false,
             },
             FormatOptionModel {
                 format_id: "247".into(),
                 title: "720p HD".into(),
-                detail: "MP4 â€¢ 290 MB â€¢ 2800 kbps".into(),
+                detail: "MP4 · 290 MB · 2800 kbps".into(),
                 selected: false,
             },
         ]))));
         let _ = main.show();
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_add_dialog.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_dialog.png"))?;
     }
 
     {
@@ -406,7 +429,7 @@ fn main() -> Result<(), String> {
         setup_demo_main(&main, false);
         main.set_inspector_tab(2);
         main.show().map_err(|e| e.to_string())?;
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_main_peers.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_main_peers.png"))?;
 
         let files: Vec<_> = demo_torrent_files()
             .into_iter()
@@ -425,11 +448,11 @@ fn main() -> Result<(), String> {
         main.set_add_save_dir("C:\\Downloads".into());
         main.set_add_torrent_preview_name("ubuntu-24.04.2-desktop-amd64".into());
         main.set_add_torrent_preview_meta(
-            "BTv2 â€¢ 2 files â€¢ 5.75 GB / 5.75 GB selected â€¢ 91.7 GB free".into(),
+            "BTv2 · 2 files · 5.75 GB / 5.75 GB selected · 91.7 GB free".into(),
         );
         main.set_add_torrent_preview_trackers(1);
         main.set_torrent_preview_files(Rc::new(VecModel::from(files)).into());
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_add_torrent.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_torrent.png"))?;
     }
 
     // 4. Settings Modal (1340x820)
@@ -473,7 +496,7 @@ fn main() -> Result<(), String> {
             },
         ]))));
         let _ = main.show();
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v2_settings_dialog.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_settings_dialog.png"))?;
 
         // 4b. Settings -> Automation Tab (1340x820)
         main.set_set_settings_tab(1);
@@ -526,7 +549,7 @@ fn main() -> Result<(), String> {
             &adapter,
             1340,
             820,
-            &out_dir.join("v3_settings_automation.png"),
+            &out_dir.join("v4_settings_automation.png"),
         )?;
         render_settings_bittorrent_preview(&main, &adapter, &out_dir)?;
         render_settings_network_preview(&main, &adapter, &out_dir)?;
@@ -544,18 +567,20 @@ fn main() -> Result<(), String> {
     {
         let win = DownloadConfirmWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        win.global::<Theme<'_>>().set_is_light(false);
+        let theme = win.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
         let preview = PendingDownloadPreview {
             pending_id: "dup-1".into(),
-            url: "https://github.com/CipherVaults/SlipStream/releases/download/v3.0.0/SlipStream_3.0.0_x64-setup.exe".into(),
+            url: "https://github.com/CipherVaults/SlipStream/releases/download/v4.0.0/SlipStream_4.0.0_x64-setup.exe".into(),
             source_domain: "github.com".into(),
-            filename: "SlipStream_3.0.0_x64-setup.exe".into(),
+            filename: "SlipStream_4.0.0_x64-setup.exe".into(),
             suggested_category_id: "programs".into(),
             suggested_save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
             expected_size_bytes: Some(24_117_248),
             duplicate: Some(DuplicateMatch {
                 transfer_id: "prev-1".into(),
-                filename: "SlipStream_3.0.0_x64-setup.exe".into(),
+                filename: "SlipStream_4.0.0_x64-setup.exe".into(),
                 status: TransferStatus::Completed,
                 save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
                 total_bytes: Some(24_117_248),
@@ -571,19 +596,21 @@ fn main() -> Result<(), String> {
             1,
         );
         let _ = win.show();
-        render_to_png(&adapter, 460, 275, &out_dir.join("v2_float_duplicate.png"))?;
+        render_to_png(&adapter, 460, 275, &out_dir.join("v4_float_duplicate.png"))?;
     }
 
     // 6. Floating Download File Info (510x408)
     {
         let win = DownloadConfirmWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        win.global::<Theme<'_>>().set_is_light(false);
+        let theme = win.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
         let preview = PendingDownloadPreview {
             pending_id: "conf-1".into(),
-            url: "https://github.com/CipherVaults/SlipStream/releases/download/v3.0.0/SlipStream_3.0.0_x64-setup.exe".into(),
+            url: "https://github.com/CipherVaults/SlipStream/releases/download/v4.0.0/SlipStream_4.0.0_x64-setup.exe".into(),
             source_domain: "github.com".into(),
-            filename: "SlipStream_3.0.0_x64-setup (1).exe".into(),
+            filename: "SlipStream_4.0.0_x64-setup (1).exe".into(),
             suggested_category_id: "programs".into(),
             suggested_save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
             expected_size_bytes: Some(24_117_248),
@@ -598,34 +625,55 @@ fn main() -> Result<(), String> {
             1,
         );
         let _ = win.show();
-        render_to_png(&adapter, 510, 408, &out_dir.join("v2_float_confirm.png"))?;
+        render_to_png(&adapter, 510, 408, &out_dir.join("v4_float_confirm.png"))?;
     }
 
     // 7. Floating Download Progress Window (540x512)
     {
         let win = DownloadProgressWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        win.global::<Theme<'_>>().set_is_light(false);
+        let theme = win.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
         let demo = demo_telemetry_batch();
         let models = ProgressModels::default();
         models.attach(&win);
         populate_progress_window(&models, &win, &demo.transfers[1], true);
         let _ = win.show();
-        render_to_png(&adapter, 540, 512, &out_dir.join("v2_float_progress.png"))?;
+        render_to_png(&adapter, 540, 512, &out_dir.join("v4_float_progress.png"))?;
+        let mut stream = demo
+            .transfers
+            .iter()
+            .find(|transfer| transfer.kind == slipstream_protocol::TransferKind::Http)
+            .expect("the demo has an HTTP transfer")
+            .clone();
+        stream.filename = "Live recording.ts".into();
+        stream.connect_rtt_ms = Some(24);
+        stream.connection = Some(slipstream_protocol::ObservedConnection::Direct(
+            "128.103.1.1".parse().unwrap(),
+        ));
+        stream.total_bytes = None;
+        stream.eta_seconds = None;
+        stream.resumable = false;
+        stream.status = TransferStatus::Active;
+        populate_progress_window(&models, &win, &stream, true);
+        render_to_png(&adapter, 540, 512, &out_dir.join("v4_stop_and_keep.png"))?;
         populate_progress_window(&models, &win, &demo.transfers[0], true);
         models.update_peers(&win, &demo_peers());
-        render_to_png(&adapter, 540, 532, &out_dir.join("v2_float_torrent.png"))?;
+        render_to_png(&adapter, 540, 532, &out_dir.join("v4_float_torrent.png"))?;
     }
 
     // 8. Floating Download Complete Window (460x256)
     {
         let win = DownloadCompleteWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        win.global::<Theme<'_>>().set_is_light(false);
+        let theme = win.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
         let demo = demo_telemetry_batch();
         populate_complete_window(&win, &demo.transfers[3]);
         let _ = win.show();
-        render_to_png(&adapter, 460, 256, &out_dir.join("v2_float_complete.png"))?;
+        render_to_png(&adapter, 460, 256, &out_dir.join("v4_float_complete.png"))?;
     }
 
     {
@@ -635,16 +683,16 @@ fn main() -> Result<(), String> {
         main.set_sort_column("name".into());
         main.set_sort_ascending(true);
         setup_demo_main(&main, false);
-        main.set_version_label("3.0.0".into());
+        main.set_version_label(slipstream_desktop_lib::desktop_version().into());
         main.show().map_err(|e| e.to_string())?;
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v3_table_dark.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_transfer_table.png"))?;
     }
 
     {
         let main = MainWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
         setup_demo_main(&main, false);
-        main.set_version_label("3.0.0".into());
+        main.set_version_label(slipstream_desktop_lib::desktop_version().into());
         main.set_studio_mode(1);
         main.set_graph_window_seconds(300);
         let samples = (0..=1200)
@@ -663,14 +711,14 @@ fn main() -> Result<(), String> {
             .collect();
         populate_speed_graph(&main, &samples);
         main.show().map_err(|e| e.to_string())?;
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v3_speed_graph.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_speed_graph.png"))?;
     }
 
     {
         let main = MainWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
         setup_demo_main(&main, false);
-        main.set_version_label("3.0.0".into());
+        main.set_version_label(slipstream_desktop_lib::desktop_version().into());
         main.set_add_open(true);
         main.set_add_tab(4);
         main.set_add_batch_text(
@@ -685,20 +733,120 @@ fn main() -> Result<(), String> {
         main.set_add_batch_save_dir(settings.default_download_dir.as_str().into());
         main.set_add_batch_start_paused(true);
         main.show().map_err(|e| e.to_string())?;
-        render_to_png(&adapter, 1340, 820, &out_dir.join("v3_batch_dialog.png"))?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_batch_dialog.png"))?;
     }
 
     {
         let basket = DropBasketWindow::new().map_err(|e| e.to_string())?;
         let adapter = take_adapter()?;
-        basket.global::<Theme<'_>>().set_is_light(false);
+        let theme = basket.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
         basket.set_down_speed("31.1 MB/s".into());
         basket.set_up_speed("1.8 MB/s".into());
         basket.set_active_count(3);
         basket.show().map_err(|e| e.to_string())?;
-        render_to_png(&adapter, 224, 72, &out_dir.join("v3_drop_basket.png"))?;
+        render_to_png(&adapter, 224, 72, &out_dir.join("v4_drop_basket.png"))?;
     }
 
+    {
+        let main = MainWindow::new().map_err(|e| e.to_string())?;
+        let adapter = take_adapter()?;
+        setup_demo_main(&main, false);
+        main.show().map_err(|e| e.to_string())?;
+        let rows = |entries: &[(&str, &str, &str)]| {
+            ModelRc::from(Rc::new(VecModel::from(
+                entries
+                    .iter()
+                    .map(|(id, title, detail)| PowerSettingRow {
+                        id: (*id).into(),
+                        title: (*title).into(),
+                        detail: (*detail).into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        };
+        main.set_set_power_rules(rows(&[(
+            "example.org",
+            "example.org",
+            "4 connections · Browser-like",
+        )]));
+        main.set_set_power_learned(rows(&[(
+            "cdn.example.org",
+            "cdn.example.org",
+            "2 connections",
+        )]));
+        main.set_set_power_helpers(rows(&[
+            ("yt-dlp", "yt-dlp", "Managed"),
+            ("ffmpeg", "FFmpeg", "Managed"),
+            ("node", "Node.js LTS", "Not installed"),
+        ]));
+        main.set_set_remote_enabled(true);
+        main.set_set_pair_code("381546".into());
+        main.set_settings_open(true);
+        main.set_set_settings_tab(4);
+        render_to_png(
+            &adapter,
+            1340,
+            820,
+            &out_dir.join("v4_settings_advanced.png"),
+        )?;
+        main.set_settings_open(false);
+        main.set_zip_preview_source("https://downloads.example.org/releases/archive.zip".into());
+        main.set_zip_preview_status("2 entries".into());
+        main.set_zip_preview_entries(rows(&[
+            (
+                "",
+                "assets/generated/content-with-a-deliberately-long-name.bin",
+                "24.8 MB",
+            ),
+            ("", "README.txt", "4.0 KiB"),
+        ]));
+        main.set_zip_preview_open(true);
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_remote_zip.png"))?;
+        main.set_zip_preview_open(false);
+        main.set_verify_filename("alpine-tools.zip".into());
+        main.set_refresh_filename("recording.ts".into());
+        main.set_refresh_url("https://media.example.org/recording.ts".into());
+        main.set_remove_confirm_filename("Alpine_Aerial_Master_4K_HDR.mkv".into());
+        main.set_palette_actions(ModelRc::from(Rc::new(VecModel::from(vec![
+            slipstream_desktop_lib::PaletteActionModel {
+                id: "add".into(),
+                label: "Add download".into(),
+                hint: "Ctrl+N".into(),
+            },
+            slipstream_desktop_lib::PaletteActionModel {
+                id: "settings".into(),
+                label: "Open settings".into(),
+                hint: "".into(),
+            },
+        ]))));
+        type OverlayToggle = (&'static str, fn(&MainWindow, bool));
+        let overlays: [OverlayToggle; 5] = [
+            ("create_torrent", MainWindow::set_create_torrent_open),
+            ("command_palette", MainWindow::set_palette_open),
+            ("refresh_link", MainWindow::set_refresh_open),
+            ("verify_checksum", MainWindow::set_verify_open),
+            ("remove_confirmation", MainWindow::set_remove_confirm_open),
+        ];
+        for (name, show) in overlays {
+            show(&main, true);
+            render_to_png(&adapter, 1340, 820, &out_dir.join(format!("v4_{name}.png")))?;
+            show(&main, false);
+        }
+    }
+
+    {
+        let banner = CompletionBannerWindow::new().map_err(|e| e.to_string())?;
+        let adapter = take_adapter()?;
+        let theme = banner.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
+        banner.set_headline("Download complete".into());
+        banner.set_filename("Alpine_Aerial_Master_4K_HDR.mkv".into());
+        banner.show().map_err(|e| e.to_string())?;
+        render_to_png(&adapter, 320, 72, &out_dir.join("v4_completion_banner.png"))?;
+    }
     println!("Rendered preview PNGs into {}", out_dir.display());
     Ok(())
 }

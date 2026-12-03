@@ -73,11 +73,21 @@ export type BrowserMessage =
   | { kind: "pill-open"; url: string; isPlaylist: boolean; requestId?: number; embedded?: boolean }
   | { kind: "frame-reset" }
   | { kind: "wake" }
+  | { kind: "toggle-site" | "find-images" | "diagnostic" }
   | { kind: "magnet-click"; url: string }
   | { kind: "media"; action: MediaAction; url: string; links?: string[]; embedded?: boolean }
   | { kind: "desktop"; request: PopupAction }
   | { kind: "save-settings"; settings: InterceptionSettings }
   | { kind: "refresh"; id: string; transferId: string };
+
+export function toolbarBadge(state: BridgeState, interceptionEnabled: boolean): { text: string; color: string } {
+  if (!state.connected) return { text: "!", color: "#c9363e" };
+  const count = state.batch?.active_count ?? 0;
+  if (!interceptionEnabled || count === 0 && state.batch?.transfers.some(({ status }) => status === "paused")) {
+    return { text: "II", color: "#646973" };
+  }
+  return { text: count > 99 ? "99+" : count ? String(count) : "", color: "#2563eb" };
+}
 
 export function isRefreshableHttpTransfer(transfer: Pick<TransferSnapshot, "kind" | "status">): boolean {
   return transfer.kind === "http" && transfer.status !== "completed" && transfer.status !== "canceled";
@@ -85,6 +95,7 @@ export function isRefreshableHttpTransfer(transfer: Pick<TransferSnapshot, "kind
 
 export interface ActionResult {
   ok: boolean;
+  excluded?: boolean;
   message?: string;
 }
 

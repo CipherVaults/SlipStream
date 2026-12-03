@@ -1,8 +1,12 @@
 pub mod args;
+pub mod autoupdate;
 pub mod error;
+pub mod gallery;
+pub mod jsruntime;
 pub mod motw;
 pub mod pipeline;
 pub mod probe;
+pub mod stream_downloader;
 pub mod toolchain;
 
 #[cfg(test)]

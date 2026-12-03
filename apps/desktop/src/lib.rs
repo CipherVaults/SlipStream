@@ -3,6 +3,8 @@ pub mod automation;
 #[cfg(windows)]
 pub mod checksum_discovery;
 #[cfg(windows)]
+pub mod cnl;
+#[cfg(windows)]
 mod daemon;
 #[cfg(windows)]
 pub mod extractor;

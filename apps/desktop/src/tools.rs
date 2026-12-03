@@ -214,8 +214,8 @@ impl ToolchainResolution {
 }
 
 pub(crate) fn default_managed_bin_dir() -> Option<PathBuf> {
-    slipstream_native_host::token::local_app_directory()
-        .ok()
+    slipstream_native_host::token::portable_data_directory()
+        .or_else(|| slipstream_native_host::token::local_app_directory().ok())
         .map(|dir| dir.join("bin"))
 }
 
@@ -234,7 +234,7 @@ fn bundled_tool_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-fn hardened_toolchain_config(
+pub(crate) fn hardened_toolchain_config(
     settings: &AppSettings,
     resource_dir: Option<&Path>,
 ) -> io::Result<ToolchainConfig> {

@@ -1,3 +1,4 @@
+mod power_settings;
 use crate::{
     expand_wildcard_urls, install_browser_hosts_into, next_numbered_filename, resolve_category_dir,
     tools::{
@@ -5,10 +6,10 @@ use crate::{
     },
     updater::{self, friendly_updater_error},
     view_model::{
-        self, classify_icon_kind, compute_nav_counts, demo_telemetry_batch, format_bytes,
-        format_duration, format_eta, format_minute_of_day, format_speed, format_transfer_percent,
-        is_torrent_input, looks_like_direct_file_url, looks_like_http_url, matches_filter,
-        pair_video_with_best_audio, parse_minute_of_day, parse_speed_limit_bps,
+        self, classify_icon_kind, compute_nav_counts, demo_telemetry_batch, display_path,
+        format_bytes, format_duration, format_eta, format_minute_of_day, format_speed,
+        format_transfer_percent, is_torrent_input, looks_like_direct_file_url, looks_like_http_url,
+        matches_filter, pair_video_with_best_audio, parse_minute_of_day, parse_speed_limit_bps,
         parse_speed_limit_slider_mbps, post_action_from_index, post_action_label,
         should_clear_seeded_headers, url_origin, video_format_options, NavFilter,
     },
@@ -45,7 +46,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
-    io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
@@ -59,7 +59,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 const MAX_SPEED_SAMPLES: usize = 7_200;
 const SPARKLINE_SAMPLES: usize = 28;
-const MAX_TEXT_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
+
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const CUSTOM_VPN_ADAPTER: &str = "Custom adapter";
 const NETWORK_COOKIE_BROWSERS: [&str; 4] = ["chrome", "edge", "brave", "firefox"];
@@ -100,12 +100,15 @@ enum CreateTorrentPicker {
 enum TorrentPowerAction {
     Recheck,
     MoveStorage,
-    AddTracker(String),
+    AddTrackers(Vec<String>),
     Reannounce,
     UploadLimit(Option<u64>),
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Some(dir) = slipstream_native_host::token::portable_data_directory() {
+        return dir;
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -188,6 +191,38 @@ impl UiBridge for NativeUi {
             with_controller(|ctrl| ctrl.open_add_dialog_with_seed(event));
         });
         Ok(())
+    }
+
+    fn emit_grabber_changed(&self) {
+        let _ = slint::invoke_from_event_loop(|| {
+            with_controller(|ctrl| {
+                if ctrl.main.get_grabber_open() {
+                    ctrl.refresh_grabber_rows();
+                } else {
+                    ctrl.show_main_window();
+                    ctrl.open_site_grabber();
+                }
+            });
+        });
+    }
+
+    fn prompt_cnl(
+        &self,
+        origin: Option<String>,
+        count: usize,
+    ) -> Pin<Box<dyn Future<Output = crate::cnl::Decision> + Send + '_>> {
+        Box::pin(async move {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let _ = slint::invoke_from_event_loop(move || {
+                if reply.is_closed() {
+                    return;
+                }
+                let mut owner = 0;
+                with_controller(|ctrl| owner = hwnd_of(ctrl.main.window()));
+                let _ = reply.send(crate::cnl::prompt_window(owner, origin.as_deref(), count));
+            });
+            response.await.unwrap_or(crate::cnl::Decision::NotNow)
+        })
     }
 
     fn emit_settings_changed(&self) {
@@ -488,12 +523,15 @@ struct ControllerState {
     queues: Vec<DownloadQueueSpec>,
     draft_queues: Vec<DownloadQueueSpec>,
     draft_watch_folders: Vec<WatchFolderRule>,
+    zip_preview_revision: u64,
     settings_session_id: u64,
     create_torrent_session_id: u64,
     settings_initial_alt_speed: bool,
     rss_feeds_model: Rc<VecModel<RssFeedRuleItem>>,
     site_logins_model: Rc<VecModel<SiteLoginItem>>,
     grabber_items_model: Rc<VecModel<SiteGrabItemRow>>,
+    grabber_scanned: Vec<slipstream_protocol::SiteGrabItem>,
+    grabber_visible: HashMap<String, slipstream_protocol::SiteGrabItem>,
     grabber_session_id: u64,
     grabber_scan: Option<tokio::task::JoinHandle<()>>,
     pending_bulk_remove: Vec<String>,
@@ -609,9 +647,64 @@ fn resolve_theme_flags(settings: &AppSettings) -> (bool, bool) {
     (light, mono)
 }
 
+pub fn configure_ui_fonts(theme: &Theme<'_>) {
+    use std::{ptr, sync::OnceLock};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, LOGFONTW, TEXTMETRICW,
+    };
+    fn installed(family: &str) -> bool {
+        unsafe extern "system" fn found(
+            _: *const LOGFONTW,
+            _: *const TEXTMETRICW,
+            _: u32,
+            data: isize,
+        ) -> i32 {
+            // The caller passes a live bool for this synchronous enumeration.
+            unsafe {
+                *(data as *mut bool) = true;
+            }
+            0
+        }
+        let mut available = false;
+        // An all-zero LOGFONTW with DEFAULT_CHARSET asks GDI to match the face.
+        let mut query: LOGFONTW = unsafe { std::mem::zeroed() };
+        query.lfCharSet = 1;
+        for (slot, unit) in query.lfFaceName.iter_mut().zip(family.encode_utf16()) {
+            *slot = unit;
+        }
+        unsafe {
+            let dc = GetDC(ptr::null_mut());
+            if !dc.is_null() {
+                EnumFontFamiliesExW(
+                    dc,
+                    &query,
+                    Some(found),
+                    (&mut available as *mut bool) as isize,
+                    0,
+                );
+                ReleaseDC(ptr::null_mut(), dc);
+            }
+        }
+        available
+    }
+    static FONTS: OnceLock<(&str, &str, &str)> = OnceLock::new();
+    let &(sans, display, mono) = FONTS.get_or_init(|| {
+        let preferred = |family, fallback| if installed(family) { family } else { fallback };
+        (
+            preferred("Segoe UI Variable Text", "Segoe UI"),
+            preferred("Segoe UI Variable Display", "Segoe UI"),
+            preferred("Cascadia Mono", "Consolas"),
+        )
+    });
+    theme.set_font_sans(sans.into());
+    theme.set_font_display(display.into());
+    theme.set_font_mono(mono.into());
+}
+
 macro_rules! set_win_theme {
     ($win:expr, $light:expr, $mono:expr) => {{
         let global = $win.global::<Theme<'_>>();
+        configure_ui_fonts(&global);
         global.set_is_light($light);
         global.set_is_mono($mono);
     }};
@@ -889,7 +982,18 @@ fn transfer_to_row(
     } else if t.status == TransferStatus::Queued {
         parts.push("Queued".into());
     } else if t.status == TransferStatus::Probing {
-        parts.push("Probing...".into());
+        parts.push(
+            if is_torrent {
+                if t.total_bytes.is_some() {
+                    "Initializing..."
+                } else {
+                    "Finding peers..."
+                }
+            } else {
+                "Probing..."
+            }
+            .into(),
+        );
     } else if t.status == TransferStatus::Remuxing {
         parts.push("Remuxing...".into());
     }
@@ -948,7 +1052,8 @@ fn transfer_to_row(
             Some(false) => 2,
             None => 0,
         },
-        error_text: t.error_message.clone().unwrap_or_default().into(),
+        error_text: view_model::display_message(t.error_message.as_deref().unwrap_or_default())
+            .into(),
         segments: sync_row_segments(segments, t),
         segment_tone,
         icon_kind: classify_icon_kind(&t.filename, t.kind),
@@ -1000,7 +1105,18 @@ impl DesktopModels {
 
         let (status_label, status_tone) = match t.status {
             TransferStatus::Active => ("Active", 1),
-            TransferStatus::Probing => ("Probing", 1),
+            TransferStatus::Probing => (
+                if t.kind == TransferKind::Torrent {
+                    if t.total_bytes.is_some() {
+                        "Initializing"
+                    } else {
+                        "Finding peers"
+                    }
+                } else {
+                    "Probing"
+                },
+                1,
+            ),
             TransferStatus::Remuxing => ("Remuxing", 1),
             TransferStatus::Seeding => ("Seeding", 2),
             TransferStatus::Completed => ("Completed", 2),
@@ -1065,8 +1181,9 @@ impl DesktopModels {
             id: t.id.clone().into(),
             filename: t.filename.clone().into(),
             source_url: t.source_url.clone().into(),
+            connection_detail: connection_detail(t).into(),
             source_domain: t.source_domain.clone().into(),
-            save_dir: t.save_dir.clone().into(),
+            save_dir: display_path(&t.save_dir).into(),
             protocol_label: t.protocol_label.clone().into(),
             status_label: status_label.into(),
             status_tone,
@@ -1514,9 +1631,46 @@ pub fn populate_confirm_preview(
     win.set_category_names(ModelRc::from(Rc::new(VecModel::from(cat_names))));
     win.set_category_index(cat_idx as i32);
     win.set_category_label(cat_label.into());
-    win.set_save_dir(save_dir.into());
-    win.set_resolved_dir_hint(save_dir.into());
+    let display_save_dir = display_path(save_dir);
+    win.set_save_dir(display_save_dir.clone().into());
+    win.set_resolved_dir_hint(display_save_dir.into());
     win.set_filename(filename.into());
+}
+
+fn connection_detail(transfer: &TransferSnapshot) -> String {
+    use slipstream_protocol::ObservedConnection;
+    use slipstream_services::geo::{ConnectionHints, GeoDatabase};
+    static OFFLINE_GEO: std::sync::LazyLock<GeoDatabase> = std::sync::LazyLock::new(|| {
+        let data_dir = default_data_dir();
+        let resource_dir = default_resource_dir();
+        std::iter::once(data_dir)
+            .chain(resource_dir)
+            .find_map(|dir| {
+                ["geoip.bin", "geoip.csv.gz", "geoip.csv"]
+                    .into_iter()
+                    .find_map(|name| GeoDatabase::load(dir.join(name)).ok())
+            })
+            .unwrap_or_default()
+    });
+    let rtt = transfer
+        .connect_rtt_ms
+        .map(|ms| Duration::from_millis(u64::from(ms)));
+    let (address, through_proxy) = match transfer.connection {
+        Some(ObservedConnection::Direct(address)) => (Some(address), false),
+        Some(ObservedConnection::Proxy) => (None, true),
+        None => (None, false),
+    };
+    if address.is_none() && !through_proxy && rtt.is_none() {
+        return String::new();
+    }
+    OFFLINE_GEO
+        .describe(ConnectionHints {
+            address,
+            through_proxy,
+            rtt,
+            ..Default::default()
+        })
+        .to_string()
 }
 
 pub fn populate_progress_window(
@@ -1526,11 +1680,25 @@ pub fn populate_progress_window(
     update_speed_fields: bool,
 ) {
     let (pct, _) = format_transfer_percent(t);
-    win.set_title_bar_text(format!("{pct:.0}% {}", t.filename).into());
+    win.set_title_bar_text(if t.total_bytes.is_some() {
+        format!("{pct:.0}% {}", t.filename).into()
+    } else {
+        t.filename.as_str().into()
+    });
     win.set_url(t.source_url.clone().into());
     let status_text = match t.status {
         TransferStatus::Active => "Receiving data...",
-        TransferStatus::Probing => "Probing stream...",
+        TransferStatus::Probing => {
+            if t.kind == TransferKind::Torrent {
+                if t.total_bytes.is_some() {
+                    "Initializing torrent..."
+                } else {
+                    "Finding peers & metadata..."
+                }
+            } else {
+                "Probing stream..."
+            }
+        }
         TransferStatus::Remuxing => "Muxing media tracks...",
         TransferStatus::Paused => "Paused",
         TransferStatus::Queued => "Queued",
@@ -1557,21 +1725,31 @@ pub fn populate_progress_window(
     };
     win.set_downloaded_text(downloaded_str.into());
     win.set_speed_text(format_speed(t.download_speed_bps).into());
-    win.set_eta_text(format_eta(t.eta_seconds).into());
+    win.set_eta_text(
+        t.eta_seconds
+            .map_or_else(|| "—".into(), |seconds| format_eta(Some(seconds)))
+            .into(),
+    );
     win.set_resume_text(if t.resumable { "Yes" } else { "No" }.into());
-    let server_line = match t.connect_rtt_ms {
-        Some(ms) => format!(
-            "{} • {} • about {} ms",
-            t.source_domain, t.protocol_label, ms
-        ),
-        None => format!("{} • {}", t.source_domain, t.protocol_label),
-    };
+    let domain = t.source_domain.trim();
+    let location = connection_detail(t);
+    let server_line = [domain, t.protocol_label.trim(), location.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
     win.set_server_text(server_line.into());
     win.set_error_text(t.error_message.clone().unwrap_or_default().into());
     win.set_is_paused(t.status == TransferStatus::Paused);
     win.set_is_completed(t.status == TransferStatus::Completed);
     win.set_can_pause_resume(
         t.status != TransferStatus::Completed && t.status != TransferStatus::Canceled,
+    );
+    win.set_can_keep_stream(
+        t.kind == TransferKind::Http
+            && t.status == TransferStatus::Active
+            && t.total_bytes.is_none()
+            && t.downloaded_bytes > 0,
     );
     win.set_can_stop(can_stop(t));
     win.set_is_torrent(t.kind == TransferKind::Torrent);
@@ -1637,7 +1815,7 @@ pub fn populate_complete_window(win: &DownloadCompleteWindow, t: &TransferSnapsh
     win.set_filename(t.filename.clone().into());
     win.set_url(t.source_url.clone().into());
     win.set_size_text(format_bytes(t.total_bytes.unwrap_or(t.downloaded_bytes)).into());
-    win.set_save_path(full_path.to_string_lossy().to_string().into());
+    win.set_save_path(display_path(&full_path.to_string_lossy()).into());
     win.set_sha_verified(match t.sha256_verified {
         Some(true) => 1,
         Some(false) => 2,
@@ -1718,79 +1896,6 @@ fn wire_file_drop(window: &slint::Window) {
             EventResult::Propagate
         }
     });
-}
-
-fn read_batch_file(path: &Path) -> Result<String, String> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-
-    let result = (|| {
-        let absolute = std::path::absolute(path)?;
-        let clean = crate::paths::local_drive_path(&absolute)?;
-        let parent = clean.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Select a local text file.")
-        })?;
-        crate::paths::validate_existing_ancestors(parent)?;
-        let link_meta = std::fs::symlink_metadata(&clean)?;
-        if !link_meta.is_file() || link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Select a regular local text file.",
-            ));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&clean)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Select a regular local text file.",
-            ));
-        }
-        if metadata.len() > MAX_TEXT_IMPORT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The import limit is 2 MiB.",
-            ));
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        (&mut file)
-            .take(MAX_TEXT_IMPORT_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_TEXT_IMPORT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The import limit is 2 MiB.",
-            ));
-        }
-        let text = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-            let little_endian = bytes[0] == 0xFF;
-            let (chunks, remainder) = bytes[2..].as_chunks::<2>();
-            if !remainder.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Incomplete UTF-16 text.",
-                ));
-            }
-            let decode = if little_endian {
-                u16::from_le_bytes
-            } else {
-                u16::from_be_bytes
-            };
-            let units: Vec<_> = chunks.iter().copied().map(decode).collect();
-            String::from_utf16(&units).map_err(io::Error::other)?
-        } else {
-            String::from_utf8(bytes).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Use UTF-8 or UTF-16 text.")
-            })?
-        };
-        Ok(text.trim_start_matches('\u{feff}').to_owned())
-    })();
-    result.map_err(|error: io::Error| format!("Could not import URLs: {error}"))
 }
 
 fn batch_url_count(text: &str) -> usize {
@@ -1919,8 +2024,13 @@ impl ControllerState {
             .iter()
             .map(|w| WatchFolderItem {
                 id: w.id.as_str().into(),
-                folder: w.folder.as_str().into(),
-                target_save_dir: w.target_save_dir.as_deref().unwrap_or_default().into(),
+                folder: display_path(&w.folder).into(),
+                target_save_dir: w
+                    .target_save_dir
+                    .as_deref()
+                    .map(display_path)
+                    .unwrap_or_default()
+                    .into(),
                 enabled: w.enabled,
                 delete_after_add: w.delete_torrent_after_add,
             })
@@ -2665,8 +2775,11 @@ impl ControllerState {
         }
         self.grabber_session_id = self.grabber_session_id.wrapping_add(1);
         self.main.set_grabber_target_url("".into());
-        self.main.set_grabber_depth_index(0);
-        self.main.set_grabber_same_origin_only(true);
+        self.main.set_grabber_depth_index(3);
+        self.main.set_grabber_hide_pages(true);
+        self.main.set_grabber_hide_images(false);
+        self.grabber_scanned.clear();
+        self.main.set_grabber_same_origin_only(false);
         self.main.set_grabber_extensions("".into());
         self.main.set_grabber_include_pattern("".into());
         self.main.set_grabber_exclude_pattern("".into());
@@ -2677,12 +2790,13 @@ impl ControllerState {
         self.grabber_items_model.set_vec(Vec::new());
         self.main
             .set_grabber_items(self.grabber_items_model.clone().into());
-        self.update_grabber_selection_count();
         self.main.set_grabber_open(true);
+        self.refresh_grabber_rows();
     }
 
     fn close_site_grabber(&mut self) {
         self.main.set_grabber_open(false);
+        self.grabber_visible.clear();
         if let Some(scan) = self.grabber_scan.take() {
             scan.abort();
         }
@@ -2700,9 +2814,15 @@ impl ControllerState {
         {
             return;
         }
+        let source = self.main.get_grabber_target_url().trim().to_owned();
+        let links = crate::grabber::pasted_links(&source);
+        if !links.is_empty() {
+            app.receive_grabber_links(links);
+            return;
+        }
         let request = SiteGrabRequest {
-            url: self.main.get_grabber_target_url().trim().to_owned(),
-            max_depth: self.main.get_grabber_depth_index().clamp(0, 2) as u8,
+            url: source,
+            max_depth: self.main.get_grabber_depth_index().clamp(0, 10) as u8,
             same_origin_only: self.main.get_grabber_same_origin_only(),
             extensions: view_model::split_list(&self.main.get_grabber_extensions()),
             include_pattern: self.main.get_grabber_include_pattern().trim().to_owned(),
@@ -2714,8 +2834,8 @@ impl ControllerState {
         self.main.set_grabber_scanning(true);
         self.main.set_grabber_error_text("".into());
         self.main.set_grabber_scanned_count_text("".into());
-        self.grabber_items_model.set_vec(Vec::new());
-        self.update_grabber_selection_count();
+        self.grabber_scanned.clear();
+        self.refresh_grabber_rows();
         let session = self.grabber_session_id;
         self.grabber_scan = Some(self.runtime.spawn(async move {
             let result = app.grab_site_urls(request).await;
@@ -2730,7 +2850,7 @@ impl ControllerState {
                         Ok(result) => {
                             ctrl.main.set_grabber_scanned_count_text(
                                 format!(
-                                    "{} {} scanned · {} files found",
+                                    "{} {} scanned · {} links found{}",
                                     result.scanned_pages,
                                     if result.scanned_pages == 1 {
                                         "page"
@@ -2738,23 +2858,99 @@ impl ControllerState {
                                         "pages"
                                     },
                                     result.items.len(),
+                                    if result.truncated {
+                                        " (listing truncated)"
+                                    } else {
+                                        ""
+                                    },
                                 )
                                 .into(),
                             );
-                            ctrl.grabber_items_model.set_vec(
-                                result
-                                    .items
-                                    .into_iter()
-                                    .map(view_model::site_grab_row)
-                                    .collect::<Vec<_>>(),
-                            );
-                            ctrl.update_grabber_selection_count();
+                            ctrl.grabber_scanned = result.items;
+                            ctrl.refresh_grabber_rows();
                         }
                         Err(error) => ctrl.main.set_grabber_error_text(error.into()),
                     }
                 });
             });
         }));
+    }
+
+    fn import_grabber_links(&mut self) {
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        let Some(path) = win32::pick_text_import_file(hwnd_of(self.main.window())) else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            let imported = tokio::task::spawn_blocking(move || {
+                crate::grabber::read_batch_file(Path::new(&path))
+                    .map(|text| crate::grabber::import_links(&text, false))
+            })
+            .await;
+            match imported {
+                Ok(Ok(links)) if !links.is_empty() => app.receive_grabber_links(links),
+                result => {
+                    let error = result
+                        .ok()
+                        .and_then(Result::err)
+                        .unwrap_or_else(|| "No supported links found.".into());
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_controller(|ctrl| {
+                            ctrl.main.set_grabber_error_text(error.into());
+                        })
+                    });
+                }
+            }
+        });
+    }
+
+    fn refresh_grabber_rows(&mut self) {
+        let Some(app) = &self.app else {
+            return;
+        };
+        if !self.main.get_grabber_open() || self.main.get_grabber_enqueuing() {
+            return;
+        }
+        let rows = app
+            .grabber_rows()
+            .into_iter()
+            .chain(self.grabber_scanned.iter().cloned())
+            .collect::<Vec<_>>();
+        let mut existing = app
+            .engine
+            .existing_download_urls(rows.iter().map(|item| item.url.as_str()));
+        if let Some(batch) = &self.last_batch {
+            existing.extend(batch.transfers.iter().map(|item| item.source_url.clone()));
+        }
+        let prior = self
+            .grabber_items_model
+            .iter()
+            .map(|row| (row.url.to_string(), row.checked))
+            .collect::<HashMap<_, _>>();
+        let mut rows = crate::grabber::filtered(
+            rows,
+            &existing,
+            self.main.get_grabber_hide_pages(),
+            self.main.get_grabber_hide_images(),
+        );
+        rows.sort_by(|a, b| a.package.cmp(&b.package));
+        self.grabber_visible = rows
+            .iter()
+            .map(|item| (item.url.clone(), item.clone()))
+            .collect();
+        self.grabber_items_model.set_vec(
+            rows.into_iter()
+                .map(|item| {
+                    let mut row = view_model::site_grab_row(item);
+                    row.checked =
+                        row.checked && prior.get(row.url.as_str()).copied().unwrap_or(true);
+                    row
+                })
+                .collect::<Vec<_>>(),
+        );
+        self.update_grabber_selection_count();
     }
 
     fn update_grabber_selection_count(&self) {
@@ -2779,7 +2975,8 @@ impl ControllerState {
             .iter()
             .enumerate()
             .filter(|(_, row)| row.checked)
-            .map(|(index, row)| (index, row.url.to_string(), row.filename.to_string()))
+            .filter_map(|(_, row)| self.grabber_visible.get(row.url.as_str()).cloned())
+            .filter(|item| item.kind != "Already in list")
             .collect();
         if selected.is_empty() {
             return;
@@ -2790,14 +2987,10 @@ impl ControllerState {
         self.runtime.spawn(async move {
             let mut queued = Vec::new();
             let mut failure = None;
-            for (index, url, filename) in selected {
-                let request = AddHttpDownloadRequest {
-                    url,
-                    filename: Some(filename),
-                    ..Default::default()
-                };
-                match app.add_http_download(request).await {
-                    Ok(_) => queued.push(index),
+            for item in selected {
+                let url = item.url.clone();
+                match app.queue_grabber_item(item).await {
+                    Ok(_) => queued.push(url),
                     Err(error) => {
                         failure = Some(error);
                         break;
@@ -2815,10 +3008,9 @@ impl ControllerState {
                             format!("Queued {} files before an error: {error}", queued.len())
                                 .into(),
                         );
-                        for index in queued.into_iter().rev() {
-                            ctrl.grabber_items_model.remove(index);
-                        }
-                        ctrl.update_grabber_selection_count();
+                        ctrl.grabber_scanned
+                            .retain(|item| !queued.contains(&item.url));
+                        ctrl.refresh_grabber_rows();
                     } else {
                         ctrl.show_toast(
                             format!("Queued {} files from Site Grabber.", queued.len()),
@@ -2905,7 +3097,7 @@ impl ControllerState {
             else {
                 return;
             };
-            let result = read_batch_file(&path);
+            let result = crate::grabber::read_batch_file(&path);
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|ctrl| {
                     if import_into_open_dialog
@@ -3022,6 +3214,16 @@ impl ControllerState {
         self.main.set_add_filename_override("".into());
         self.main.set_add_expected_sha256("".into());
         self.main.set_add_mirror_urls_text("".into());
+        let media_defaults = self
+            .app
+            .as_ref()
+            .map(|app| app.settings().media_power)
+            .unwrap_or_default();
+        self.main
+            .set_add_embed_chapters(media_defaults.embed_chapters);
+        self.main
+            .set_add_embed_cover(media_defaults.embed_thumbnail);
+        self.main.set_add_torrent_prioritize_edges(true);
         self.main.set_add_media_clip_start("".into());
         self.main.set_add_media_clip_end("".into());
         self.main.set_add_media_split_chapters(false);
@@ -3029,7 +3231,8 @@ impl ControllerState {
 
         if let Some(app) = &self.app {
             let s = app.settings();
-            self.main.set_add_save_dir(s.default_download_dir.into());
+            self.main
+                .set_add_save_dir(display_path(&s.default_download_dir).into());
             let idx = match s.default_connections {
                 24..=32 => 0,
                 12..=23 => 1,
@@ -3077,6 +3280,11 @@ impl ControllerState {
         self.main.set_add_error_text("".into());
         self.main.set_add_has_probe(false);
         self.main.set_add_is_playlist(false);
+        self.main
+            .set_add_audio_languages(ModelRc::from(Rc::new(VecModel::from(vec![
+                SharedString::from("Default audio"),
+            ]))));
+        self.main.set_add_audio_language_index(0);
         self.main.set_add_format_options(ModelRc::default());
         self.main.set_add_subtitles(ModelRc::default());
         self.main.set_add_playlist_items(ModelRc::default());
@@ -3100,6 +3308,8 @@ impl ControllerState {
     }
 
     fn update_add_source_classification(&mut self, source: &str) {
+        self.main
+            .set_add_can_preview_zip(view_model::is_remote_zip(source));
         let torrent = is_torrent_input(source);
         if torrent {
             self.main.set_add_tab(3);
@@ -3149,6 +3359,11 @@ impl ControllerState {
             .unwrap_or_else(|| "general".into());
         let save_dir = preview.suggested_save_dir.clone();
         let filename = preview.filename.clone();
+        win.set_can_preview_zip(view_model::is_remote_zip(&preview.url));
+        let zip_url = preview.url.clone();
+        win.on_preview_zip_clicked(move || {
+            with_controller(|ctrl| ctrl.preview_remote_zip(zip_url.clone()));
+        });
         populate_confirm_preview(&win, &preview, &settings, &save_dir, &filename, cat_idx);
 
         let pid = pending_id.to_owned();
@@ -3245,6 +3460,7 @@ impl ControllerState {
                         let _ = slint::invoke_from_event_loop(move || {
                             with_controller(|ctrl| {
                                 if let Some(entry) = ctrl.confirm_windows.get(&pid_back) {
+                                    let chosen = display_path(&chosen);
                                     entry.window.set_save_dir(chosen.clone().into());
                                     entry.window.set_resolved_dir_hint(chosen.into());
                                 }
@@ -3337,7 +3553,7 @@ impl ControllerState {
         let settings = app.settings();
         if let Some(cat) = settings.categories.get(idx) {
             let resolved = resolve_category_dir(&settings, &cat.id);
-            let dir_str = resolved.to_string_lossy().to_string();
+            let dir_str = display_path(&resolved.to_string_lossy());
             if let Some(entry) = self.confirm_windows.get_mut(pending_id) {
                 entry.selected_category_id = cat.id.clone();
                 entry.window.set_category_index(idx as i32);
@@ -3586,6 +3802,16 @@ impl ControllerState {
         let tid_stop = tid.clone();
         win.on_stop_transfer_clicked(move || {
             with_controller(|ctrl| ctrl.toggle_transfer_pause(&tid_stop, false));
+        });
+        let tid_keep = tid.clone();
+        win.on_keep_stream_clicked(move || {
+            with_controller(|ctrl| {
+                let Some(app) = ctrl.app.clone() else { return };
+                let id = tid_keep.clone();
+                ctrl.dispatch_transfer_action("keep the stream", true, async move {
+                    app.stop_and_keep_stream(&id).await
+                });
+            });
         });
         let tid_cancel = tid.clone();
         win.on_cancel_transfer_clicked(move || {
@@ -3870,11 +4096,11 @@ impl ControllerState {
                     };
                     ("move torrent storage", result)
                 }
-                TorrentPowerAction::AddTracker(tracker) => (
-                    "add the tracker",
-                    app.add_torrent_trackers(&id, vec![tracker.clone()])
+                TorrentPowerAction::AddTrackers(trackers) => (
+                    "add the trackers",
+                    app.add_torrent_trackers(&id, trackers.clone())
                         .await
-                        .map(|()| Some("Tracker added")),
+                        .map(|()| Some("Trackers added")),
                 ),
                 TorrentPowerAction::Reannounce => (
                     "reannounce the torrent",
@@ -3905,7 +4131,7 @@ impl ControllerState {
                         Ok(Some(notice)) => {
                             if selected {
                                 match action {
-                                    TorrentPowerAction::AddTracker(_) => {
+                                    TorrentPowerAction::AddTrackers(_) => {
                                         ctrl.main.set_add_tracker_input("".into())
                                     }
                                     TorrentPowerAction::UploadLimit(rate) => {
@@ -4390,6 +4616,65 @@ impl ControllerState {
         });
     }
 
+    fn preview_remote_zip(&mut self, source: String) {
+        let Some(app) = self.app.clone() else { return };
+        if !view_model::is_remote_zip(&source) {
+            return;
+        }
+        self.show_main_window();
+        self.zip_preview_revision = self.zip_preview_revision.wrapping_add(1);
+        let revision = self.zip_preview_revision;
+        self.main
+            .set_zip_preview_source(view_model::redact_url(&source).into());
+        self.main.set_zip_preview_entries(ModelRc::default());
+        self.main.set_zip_preview_failed(false);
+        self.main
+            .set_zip_preview_status("Reading the ZIP directory…".into());
+        self.main.set_zip_preview_open(true);
+        self.runtime.spawn(async move {
+            let result = app.engine.probe_remote_zip(&source).await.map(|preview| {
+                preview
+                    .entries()
+                    .map(|entry| crate::PowerSettingRow {
+                        title: entry.name.as_str().into(),
+                        detail: format_bytes(entry.uncompressed_size).into(),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| {
+                    if ctrl.zip_preview_revision != revision || !ctrl.main.get_zip_preview_open() {
+                        return;
+                    }
+                    match result {
+                        Ok(entries) => {
+                            let status = match entries.len() {
+                                0 => "This ZIP archive contains no previewable entries.".to_owned(),
+                                1 => "1 entry".to_owned(),
+                                count => format!("{count} entries"),
+                            };
+                            ctrl.main.set_zip_preview_status(status.into());
+                            ctrl.main.set_zip_preview_entries(ModelRc::from(Rc::new(
+                                VecModel::from(entries),
+                            )));
+                        }
+                        Err(error) => {
+                            ctrl.main.set_zip_preview_failed(true);
+                            ctrl.main.set_zip_preview_status(
+                                format!(
+                                    "Could not preview this ZIP. {}",
+                                    view_model::display_message(&error.to_string())
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                })
+            });
+        });
+    }
+
     fn apply_probe_result(&mut self, expected_gen: u64, res: Result<MediaProbeResult, String>) {
         if expected_gen != self.add_state.generation || !self.main.get_add_open() {
             return;
@@ -4397,6 +4682,17 @@ impl ControllerState {
         self.main.set_add_probing(false);
         match res {
             Ok(probe) => {
+                let audio_languages = view_model::audio_languages(&probe);
+                let labels = std::iter::once(SharedString::from("Default audio"))
+                    .chain(
+                        audio_languages
+                            .iter()
+                            .map(|language| SharedString::from(language.as_str())),
+                    )
+                    .collect::<Vec<_>>();
+                self.main
+                    .set_add_audio_languages(ModelRc::from(Rc::new(VecModel::from(labels))));
+                self.main.set_add_audio_language_index(0);
                 let video_opts = video_format_options(&probe);
                 let default_fmt = video_opts.first().map(|f| f.format_id.clone());
                 self.add_state.selected_format_id = default_fmt.clone();
@@ -4462,7 +4758,8 @@ impl ControllerState {
                 self.add_state.probe = Some(probe);
             }
             Err(err) => {
-                self.main.set_add_error_text(err.into());
+                self.main
+                    .set_add_error_text(view_model::display_message(&err).into());
             }
         }
     }
@@ -4599,8 +4896,13 @@ impl ControllerState {
                 source,
                 save_dir,
                 selected_file_indices,
+                first_and_last_pieces_first: Some(
+                    self.main.get_add_torrent_sequential()
+                        && self.main.get_add_torrent_prioritize_edges(),
+                ),
                 sequential: self.main.get_add_torrent_sequential(),
                 start_paused: self.main.get_add_torrent_start_paused(),
+                ..Default::default()
             };
             self.runtime.spawn(async move {
                 let res = app_c.add_torrent_with_preview(request, token).await;
@@ -4695,6 +4997,7 @@ impl ControllerState {
                     2 => AudioPreset::Opus,
                     3 => AudioPreset::Flac,
                     4 => AudioPreset::Wav,
+                    5 => AudioPreset::Original,
                     _ => AudioPreset::Mp3_320,
                 })
             } else {
@@ -4762,8 +5065,18 @@ impl ControllerState {
                 headers,
                 clip_start_seconds,
                 clip_end_seconds,
+                audio_language: self.add_state.probe.as_ref().and_then(|probe| {
+                    let index = usize::try_from(self.main.get_add_audio_language_index())
+                        .ok()?
+                        .checked_sub(1)?;
+                    view_model::audio_languages(probe).into_iter().nth(index)
+                }),
+                embed_chapters: self.main.get_add_embed_chapters(),
+                override_embed_preferences: true,
+                embed_thumbnail: self.main.get_add_embed_cover(),
                 split_chapters: self.main.get_add_media_split_chapters(),
                 sponsorblock_categories,
+                ..Default::default()
             };
             self.runtime.spawn(async move {
                 let res = app_c.add_media_download(req).await;
@@ -4819,6 +5132,9 @@ impl ControllerState {
     fn close_settings_dialog(&self) {
         self.main.set_settings_open(false);
         self.main.set_set_proxy_password("".into());
+        self.main.set_set_debrid_user("".into());
+        self.main.set_set_debrid_secret("".into());
+        self.main.set_set_pair_code("".into());
         self.main.set_set_site_login_password("".into());
     }
 
@@ -4932,6 +5248,7 @@ impl ControllerState {
             || !self.main.get_settings_open()
             || self.main.get_set_saving()
             || self.main.get_set_network_editing()
+            || self.main.get_set_power_busy()
         {
             return;
         }
@@ -5163,6 +5480,7 @@ impl ControllerState {
             auto_start: true,
             last_checked_at: None,
             last_error: None,
+            ..Default::default()
         };
         self.edit_rss_feeds(move |rules| rules.push(rule), true);
     }
@@ -5367,6 +5685,7 @@ impl ControllerState {
         if let Some(app) = &self.app {
             let s = app.settings();
             self.load_bittorrent_settings(&s);
+            self.load_power_settings(&s);
             self.load_network_settings(&s);
             self.main.set_set_theme_index(match s.theme {
                 ThemeMode::System => 0,
@@ -5378,7 +5697,7 @@ impl ControllerState {
                 AccentMode::Mono => 1,
             });
             self.main
-                .set_set_default_download_dir(s.default_download_dir.into());
+                .set_set_default_download_dir(display_path(&s.default_download_dir).into());
             self.main
                 .set_set_default_connections(s.default_connections.to_string().into());
             self.main
@@ -5397,6 +5716,8 @@ impl ControllerState {
             self.main.set_set_close_to_tray(s.close_to_tray_hibernate);
             self.main.set_set_auto_defender_scan(s.auto_defender_scan);
             self.main.set_set_monitor_clipboard(s.monitor_clipboard);
+            self.main
+                .set_set_click_n_load_enabled(s.click_n_load_active());
             self.main.set_set_launch_on_startup(s.launch_on_startup);
             self.main.set_set_launch_minimized(s.launch_minimized);
             self.main.set_set_notify_on_complete(s.notify_on_complete);
@@ -5486,6 +5807,7 @@ impl ControllerState {
             self.refresh_toolchain_and_browsers();
         }
         self.main.set_settings_open(true);
+        self.refresh_media_helpers();
         self.refresh_vpn_adapters();
     }
 
@@ -5578,6 +5900,11 @@ impl ControllerState {
             self.main.set_set_error_text(error.into());
             return;
         }
+        if let Err(error) = self.read_power_settings(&mut s) {
+            self.main.set_set_settings_tab(4);
+            self.main.set_set_error_text(error.into());
+            return;
+        }
         s.theme = match self.main.get_set_theme_index() {
             0 => ThemeMode::System,
             2 => ThemeMode::Light,
@@ -5616,6 +5943,8 @@ impl ControllerState {
         s.close_to_tray_hibernate = self.main.get_set_close_to_tray();
         s.auto_defender_scan = self.main.get_set_auto_defender_scan();
         s.monitor_clipboard = self.main.get_set_monitor_clipboard();
+        s.click_n_load_enabled = self.main.get_set_click_n_load_enabled();
+        s.cnl.enabled = s.click_n_load_enabled;
         s.launch_on_startup = self.main.get_set_launch_on_startup();
         s.launch_minimized = self.main.get_set_launch_minimized();
         s.notify_on_complete = self.main.get_set_notify_on_complete();
@@ -5742,6 +6071,9 @@ impl ControllerState {
                     s.sort_ascending = settings.sort_ascending;
                     s.categories.clone_from(&settings.categories);
                     s.rss_feeds = std::mem::take(&mut settings.rss_feeds);
+                    s.debrid_accounts = std::mem::take(&mut settings.debrid_accounts);
+                    s.site_rules = std::mem::take(&mut settings.site_rules);
+                    s.aria2.secret_key.clone_from(&settings.aria2.secret_key);
                     s.site_logins = std::mem::take(&mut settings.site_logins);
                     if !alt_speed_changed {
                         s.alt_speed_enabled = settings.alt_speed_enabled;
@@ -5909,6 +6241,7 @@ impl ControllerState {
 }
 
 fn wire_main_callbacks(main: &MainWindow) {
+    power_settings::wire(main);
     let m = main.as_weak();
     main.on_start_drag(move || {
         if let Some(win) = m.upgrade() {
@@ -6148,13 +6481,15 @@ fn wire_main_callbacks(main: &MainWindow) {
     main.on_open_grabber_clicked(|| with_controller(ControllerState::open_site_grabber));
     main.on_grabber_close_requested(|| with_controller(ControllerState::close_site_grabber));
     main.on_grabber_scan_clicked(|| with_controller(ControllerState::scan_site_grabber));
+    main.on_grabber_import_clicked(|| with_controller(ControllerState::import_grabber_links));
+    main.on_grabber_filters_changed(|| with_controller(ControllerState::refresh_grabber_rows));
     main.on_grabber_enqueue_selected_clicked(|| {
         with_controller(ControllerState::enqueue_grabber_selection)
     });
     main.on_grabber_select_all_clicked(|checked| {
         with_controller(|ctrl| {
             for (index, mut row) in ctrl.grabber_items_model.iter().enumerate() {
-                if row.checked != checked {
+                if row.kind != "Already in list" && row.checked != checked {
                     row.checked = checked;
                     ctrl.grabber_items_model.set_row_data(index, row);
                 }
@@ -6168,6 +6503,9 @@ fn wire_main_callbacks(main: &MainWindow) {
                 return;
             };
             if let Some(mut row) = ctrl.grabber_items_model.row_data(index) {
+                if row.kind == "Already in list" {
+                    return;
+                }
                 row.checked = !row.checked;
                 ctrl.grabber_items_model.set_row_data(index, row);
                 ctrl.update_grabber_selection_count();
@@ -6461,11 +6799,12 @@ fn wire_main_callbacks(main: &MainWindow) {
         });
     });
     main.on_add_torrent_tracker(|id, tracker| {
-        if let Some(tracker) = optional_text(&tracker) {
+        let trackers = view_model::split_list(&tracker);
+        if !trackers.is_empty() {
             with_controller(|ctrl| {
                 ctrl.run_torrent_power_action(
                     id.to_string(),
-                    TorrentPowerAction::AddTracker(tracker),
+                    TorrentPowerAction::AddTrackers(trackers),
                 )
             });
         }
@@ -6505,6 +6844,11 @@ fn wire_main_callbacks(main: &MainWindow) {
         });
     });
 
+    main.on_add_preview_zip(|| {
+        with_controller(|ctrl| {
+            ctrl.preview_remote_zip(ctrl.main.get_add_source_text().trim().to_owned());
+        })
+    });
     main.on_add_probe_clicked(|| {
         with_controller(|ctrl| {
             if ctrl.main.get_add_is_torrent_input() {
@@ -6609,6 +6953,7 @@ fn wire_main_callbacks(main: &MainWindow) {
                 let _ = slint::invoke_from_event_loop(move || {
                     with_controller(|ctrl| {
                         if ctrl.main.get_add_open() && ctrl.add_state.generation == generation {
+                            let path = display_path(&path);
                             if batch {
                                 ctrl.main.set_add_batch_save_dir(path.into());
                             } else {
@@ -6808,7 +7153,10 @@ fn wire_main_callbacks(main: &MainWindow) {
         std::thread::spawn(move || {
             if let Ok(Some(chosen)) = win32::pick_download_folder(owner, Some(cur)) {
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_controller(|ctrl| ctrl.main.set_set_default_download_dir(chosen.into()));
+                    with_controller(|ctrl| {
+                        ctrl.main
+                            .set_set_default_download_dir(display_path(&chosen).into());
+                    });
                 });
             }
         });
@@ -7320,12 +7668,15 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
             .map_or_else(default_download_queues, |app| app.settings().queues),
         draft_queues: Vec::new(),
         draft_watch_folders: Vec::new(),
+        zip_preview_revision: 0,
         settings_session_id: 0,
         create_torrent_session_id: 0,
         settings_initial_alt_speed: false,
         rss_feeds_model: Rc::default(),
         site_logins_model: Rc::default(),
         grabber_items_model: Rc::default(),
+        grabber_scanned: Vec::new(),
+        grabber_visible: HashMap::new(),
         grabber_session_id: 0,
         grabber_scan: None,
         pending_bulk_remove: Vec::new(),
@@ -7515,6 +7866,8 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
                 let Some(app) = ctrl.app.clone() else { return };
                 let settings = app.settings();
                 ctrl.sync_automation_status();
+
+                ctrl.sync_pairing_status(&app);
 
                 // Poll Windows Personalize theme when System theme mode is active (~1.8s cadence)
                 ctrl.theme_poll_counter = ctrl.theme_poll_counter.wrapping_add(1);

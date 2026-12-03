@@ -1,4 +1,6 @@
 import { ScrollView, ListView } from "std-widgets.slint";
+import { PowerSettingRow } from "./app_types.slint";
+import { ZipPreviewOverlay } from "./zip_preview.slint";
 import { Theme } from "./tokens.slint";
 import {
     PrimaryButton,
@@ -88,6 +90,7 @@ component SidebarNavRow inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
             horizontal-stretch: 1;
             text: root.label;
             overflow: elide;
@@ -105,6 +108,7 @@ component SidebarNavRow inherits Rectangle {
             background: root.active ? Theme.accent : Theme.bg-input;
 
             count-label := Text {
+                overflow: elide;
                 x: 6px;
                 width: parent.width - 12px;
                 height: parent.height;
@@ -200,6 +204,7 @@ component ActiveTransferCard inherits Rectangle {
                 }
 
                 Text {
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.item.filename;
                     font-size: 13px;
@@ -221,10 +226,12 @@ component ActiveTransferCard inherits Rectangle {
                 }
 
                 Text {
+                    min-width: 0px;
+                    overflow: elide;
                     text: root.item.progress-label;
                     font-family: Theme.font-mono;
-                    font-size: 11.5px;
-                    font-weight: 650;
+                    font-size: Theme.caption-size;
+                    font-weight: Theme.semibold;
                     color: root.item.is-paused ? Theme.text-3
                         : (root.item.is-torrent ? Theme.green : Theme.accent);
                     vertical-alignment: center;
@@ -239,13 +246,18 @@ component ActiveTransferCard inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.item.error-text != "" ? root.item.error-text : root.item.meta-line;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: root.item.error-text != "" ? Theme.danger : Theme.text-2;
                     overflow: elide;
                 }
                 Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    overflow: elide;
                     text: root.item.source-domain;
                     font-size: 11px;
                     color: Theme.text-3;
@@ -291,8 +303,8 @@ component InspectorMetric inherits VerticalLayout {
     in property <string> value;
     horizontal-stretch: 1;
     spacing: 3px;
-    Text { text: root.label; font-size: 9px; font-weight: 700; color: Theme.text-3; }
-    Text { text: root.value; font-size: 11px; font-weight: 550; color: Theme.text-1; overflow: elide; }
+    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: 9px; font-weight: Theme.bold; color: Theme.text-3; }
+    Text { vertical-alignment: center; min-width: 0px; text: root.value; font-size: 11px; font-weight: 550; color: Theme.text-1; overflow: elide; }
 }
 
 enum TransferAction { pause, stop, floating, open-file, open-folder, copy, refresh, verify, remove }
@@ -445,10 +457,12 @@ component SidebarSectionHeader inherits Rectangle {
         padding-left: 2px;
         padding-right: 5px;
         Text {
+            min-width: 0px;
+            overflow: elide;
             horizontal-stretch: 1;
             text: root.label;
             font-size: 10.5px;
-            font-weight: 700;
+            font-weight: Theme.bold;
             letter-spacing: 0.7px;
             color: root.filtered ? Theme.accent : Theme.text-3;
             vertical-alignment: center;
@@ -484,10 +498,10 @@ component SpeedGraphPanel inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 6px;
-        Text { text: "↓ Download"; color: #378AFF; font-size: 11px; }
-        Text { text: "↑ Upload"; color: #21B89C; font-size: 11px; }
+        Text { vertical-alignment: center; text: "↓ Download"; color: #378AFF; font-size: 11px; }
+        Text { vertical-alignment: center; text: "↑ Upload"; color: #21B89C; font-size: 11px; }
         Rectangle { horizontal-stretch: 1; }
-        Text { text: root.graph.scale-max; color: Theme.text-2; font-size: 11px; }
+        Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.graph.scale-max; color: Theme.text-2; font-size: 11px; }
     }
     DualSpeedGraph { graph: root.graph; height: 170px; }
     HorizontalLayout {
@@ -538,11 +552,11 @@ component LogsPanel inherits VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
                     spacing: 6px;
-                    Text { text: entry.level; color: entry.level == "ERROR" ? Theme.danger : entry.level == "WARN" ? Theme.amber : Theme.accent; font-size: 10px; font-weight: 650; }
-                    Text { text: entry.category; color: Theme.text-2; font-size: 10px; horizontal-stretch: 1; overflow: elide; }
-                    Text { text: entry.timestamp; color: Theme.text-3; font-size: 10px; }
+                    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: entry.level; color: entry.level == "ERROR" ? Theme.danger : entry.level == "WARN" ? Theme.amber : Theme.accent; font-size: 10px; font-weight: Theme.semibold; }
+                    Text { vertical-alignment: center; min-width: 0px; text: entry.category; color: Theme.text-2; font-size: 10px; horizontal-stretch: 1; overflow: elide; }
+                    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: entry.timestamp; color: Theme.text-3; font-size: 10px; }
                 }
-                Text { text: entry.message; wrap: char-wrap; color: Theme.text-1; font-size: 11px; }
+                Text { vertical-alignment: center; min-width: 0px; text: entry.message; wrap: char-wrap; color: Theme.text-1; font-size: 11px; }
             }
         }
     }
@@ -574,7 +588,13 @@ export component MainWindow inherits Window {
     in-out property <bool> is-maximized: false;
 
     // App header / counts / filter state
-    in property <string> version-label: "3.0.0";
+    in-out property <bool> zip-preview-open: false;
+    in property <string> zip-preview-source: "";
+    in property <string> zip-preview-status: "";
+    in property <bool> zip-preview-failed: false;
+    in property <[PowerSettingRow]> zip-preview-entries: [];
+
+    in property <string> version-label: "4.0.0";
     // "all" | "active" | "completed" | "queued" | "torrents" | "paused"
     in-out property <string> active-nav: "all";
     in-out property <string> search-query: "";
@@ -633,7 +653,7 @@ export component MainWindow inherits Window {
     in property <bool> show-drop-basket: false;
     property <bool> has-transfers: root.transfer-rows.length > 0;
     property <bool> modal-open: root.remove-confirm-open || root.add-open || root.settings-open
-        || root.palette-open || root.refresh-open || root.verify-open || root.create-torrent-open || root.grabber-open;
+        || root.zip-preview-open || root.palette-open || root.refresh-open || root.verify-open || root.create-torrent-open || root.grabber-open;
     in-out property <string> selected-id: "";
     in property <[PlaylistGroupModel]> playlist-groups: [];
     in property <[TransferRowModel]> active-rows: [];
@@ -707,6 +727,13 @@ export component MainWindow inherits Window {
     in property <[TorrentPreviewFileModel]> torrent-preview-files: [];
     in-out property <string> add-torrent-preview-filter: "";
     in-out property <bool> add-torrent-start-paused: false;
+    in property <[string]> add-audio-languages: ["Default audio"];
+    in-out property <int> add-audio-language-index: 0;
+    in-out property <bool> add-embed-chapters: false;
+    in-out property <bool> add-embed-cover: false;
+    in-out property <bool> add-torrent-prioritize-edges: true;
+    in property <bool> add-can-preview-zip: false;
+    callback add-preview-zip();
     in-out property <bool> add-torrent-sequential: true;
     in-out property <string> add-save-dir: "";
     in-out property <int> add-threads-index: 1;
@@ -736,6 +763,39 @@ export component MainWindow inherits Window {
     in-out property <bool> set-close-to-tray: true;
     in-out property <bool> set-auto-defender-scan: true;
     in-out property <bool> set-monitor-clipboard: false;
+    in-out property <bool> set-helper-auto: true;
+    in-out property <string> set-runtime-path: "";
+    in-out property <string> set-gallery-path: "";
+    in-out property <bool> set-aria-enabled: false;
+    in-out property <string> set-aria-port: "6800";
+    in-out property <bool> set-remote-enabled: false;
+    in-out property <string> set-remote-address: "127.0.0.1";
+    in-out property <string> set-remote-port: "6801";
+    in-out property <bool> set-mark-downloads: true;
+    in property <string> set-mark-policy: "";
+    in property <string> set-portable-status: "";
+    in property <string> set-pair-code: "";
+    in property <string> set-aria-secret: "";
+    in property <bool> set-power-busy: false;
+    in property <string> set-power-notice: "";
+    in property <bool> set-power-error: false;
+    in property <[PowerSettingRow]> set-power-rules: [];
+    in property <[PowerSettingRow]> set-power-learned: [];
+    in property <[PowerSettingRow]> set-power-helpers: [];
+    in property <[PowerSettingRow]> set-power-devices: [];
+    in property <[PowerSettingRow]> set-power-accounts: [];
+    in-out property <int> set-debrid-provider: 0;
+    in-out property <string> set-debrid-user: "";
+    in-out property <string> set-debrid-secret: "";
+    in-out property <string> set-rule-host: "";
+    in-out property <string> set-rule-cap: "";
+    in-out property <string> set-rule-agent: "";
+    in-out property <bool> set-rule-browser: false;
+    in-out property <string> set-rule-headers: "";
+    in-out property <string> set-rule-proxy-url: "";
+    in-out property <int> set-rule-proxy: 0;
+    callback settings-power-action(string, string);
+    in-out property <bool> set-click-n-load-enabled: false;
     in-out property <bool> set-launch-on-startup: false;
     in-out property <bool> set-launch-minimized: false;
     in-out property <bool> set-notify-on-complete: true;
@@ -852,8 +912,10 @@ export component MainWindow inherits Window {
 
     in-out property <bool> grabber-open: false;
     in-out property <string> grabber-target-url: "";
-    in-out property <int> grabber-depth-index: 0;
-    in-out property <bool> grabber-same-origin-only: true;
+    in-out property <int> grabber-depth-index: 3;
+    in-out property <bool> grabber-hide-pages: true;
+    in-out property <bool> grabber-hide-images: false;
+    in-out property <bool> grabber-same-origin-only: false;
     in-out property <string> grabber-extensions: "";
     in-out property <string> grabber-include-pattern: "";
     in-out property <string> grabber-exclude-pattern: "";
@@ -979,6 +1041,8 @@ export component MainWindow inherits Window {
     callback add-import-metalink-clicked();
     callback open-grabber-clicked();
     callback grabber-scan-clicked();
+    callback grabber-import-clicked();
+    callback grabber-filters-changed();
     callback grabber-select-all-clicked(bool);
     callback grabber-toggle-item-clicked(int);
     callback grabber-enqueue-selected-clicked();
@@ -1026,6 +1090,7 @@ export component MainWindow inherits Window {
     no-frame: true;
     background: Theme.bg-canvas;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     forward-focus: shortcuts;
     init => { shortcuts.focus(); }
@@ -1059,6 +1124,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.zip-preview-open) { root.zip-preview-open = false; return accept; }
                 if (root.create-torrent-open) { root.create-torrent-close-requested(); return accept; }
                 if (root.context-menu-open) { root.context-menu-open = false; return accept; }
                 if (root.palette-open) { root.palette-open = false; return accept; }
@@ -1135,7 +1201,7 @@ export component MainWindow inherits Window {
                                     text: "SlipStream";
                                     font-family: Theme.font-display;
                                     font-size: 14.5px;
-                                    font-weight: 700;
+                                    font-weight: Theme.bold;
                                     color: Theme.text-1;
                                     vertical-alignment: center;
                                 }
@@ -1159,7 +1225,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "TRANSFERS";
                                 font-size: 10.5px;
-                                font-weight: 700;
+                                font-weight: Theme.bold;
                                 letter-spacing: 0.7px;
                                 color: Theme.text-3;
                                 height: 22px;
@@ -1241,6 +1307,7 @@ export component MainWindow inherits Window {
                             if root.tags-expanded : VerticalLayout {
                                 spacing: 1px;
                                 if root.tags.length == 0 : Text {
+                                    vertical-alignment: center;
                                     text: "No tags";
                                     color: Theme.text-3;
                                     font-size: 11px;
@@ -1321,10 +1388,13 @@ export component MainWindow inherits Window {
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                            overflow: elide;
                                             text: root.speed-down-text;
                                             font-family: Theme.font-mono;
                                             font-size: 12.5px;
-                                            font-weight: 700;
+                                            font-weight: Theme.bold;
                                             color: Theme.text-1;
                                         }
                                     }
@@ -1337,9 +1407,12 @@ export component MainWindow inherits Window {
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                            overflow: elide;
                                             text: root.speed-up-text;
                                             font-family: Theme.font-mono;
-                                            font-size: 11.5px;
+                                            font-size: Theme.caption-size;
                                             font-weight: 600;
                                             color: Theme.text-2;
                                         }
@@ -1355,6 +1428,8 @@ export component MainWindow inherits Window {
                                 }
 
                                 Text {
+                                    vertical-alignment: center;
+                                    min-width: 0px;
                                     text: root.active-summary-text;
                                     font-size: 11px;
                                     color: Theme.text-3;
@@ -1366,12 +1441,16 @@ export component MainWindow inherits Window {
                                     spacing: 4px;
                                     HorizontalLayout {
                                         Text {
+                                            vertical-alignment: center;
                                             text: "Storage";
                                             font-size: 11px;
                                             color: Theme.text-3;
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                         Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                            overflow: elide;
                                             text: root.disk-free-text;
                                             font-family: Theme.font-mono;
                                             font-size: 10.5px;
@@ -1699,15 +1778,19 @@ export component MainWindow inherits Window {
                                 }
 
                                 Text {
+                                    vertical-alignment: center;
+                                    min-width: 0px;
+                                    overflow: elide;
                                     text: root.search-query != "" || root.active-category-filter != "" || root.active-tag-filter != "" || root.active-nav != "all" ? "No matching transfers" : "Ready to download";
                                     font-family: Theme.font-display;
                                     font-size: 15px;
-                                    font-weight: 650;
+                                    font-weight: Theme.semibold;
                                     color: Theme.text-1;
                                     horizontal-alignment: center;
                                 }
 
                                 Text {
+                                    vertical-alignment: center;
                                     text: "Paste a URL or drop a .torrent, .txt, or .ef2 file.";
                                     wrap: word-wrap;
                                     font-size: 12.5px;
@@ -1783,9 +1866,10 @@ export component MainWindow inherits Window {
                                         spacing: 8px;
 
                                         Text {
+                                            vertical-alignment: center;
                                             text: "PLAYLIST QUEUES";
                                             font-size: 10.5px;
-                                            font-weight: 700;
+                                            font-weight: Theme.bold;
                                             letter-spacing: 0.7px;
                                             color: Theme.text-3;
                                         }
@@ -1831,15 +1915,19 @@ export component MainWindow inherits Window {
                                                         horizontal-stretch: 1;
                                                         spacing: 3px;
                                                         Text {
+                                                            vertical-alignment: center;
+                                                            min-width: 0px;
                                                             text: grp.title;
                                                             font-size: 13px;
-                                                            font-weight: 650;
+                                                            font-weight: Theme.semibold;
                                                             color: Theme.text-1;
                                                             overflow: elide;
                                                         }
                                                         Text {
+                                                            vertical-alignment: center;
+                                                            min-width: 0px;
                                                             text: grp.summary-line;
-                                                            font-size: 11.5px;
+                                                            font-size: Theme.caption-size;
                                                             color: Theme.text-2;
                                                             overflow: elide;
                                                         }
@@ -1884,9 +1972,10 @@ export component MainWindow inherits Window {
                                         spacing: 8px;
 
                                         Text {
+                                            vertical-alignment: center;
                                             text: "ACTIVE & QUEUED";
                                             font-size: 10.5px;
-                                            font-weight: 700;
+                                            font-weight: Theme.bold;
                                             letter-spacing: 0.7px;
                                             color: Theme.text-3;
                                         }
@@ -1909,9 +1998,10 @@ export component MainWindow inherits Window {
                                         spacing: 6px;
 
                                         Text {
+                                            vertical-alignment: center;
                                             text: "COMPLETED";
                                             font-size: 10.5px;
-                                            font-weight: 700;
+                                            font-weight: Theme.bold;
                                             letter-spacing: 0.7px;
                                             color: Theme.text-3;
                                         }
@@ -1961,6 +2051,7 @@ export component MainWindow inherits Window {
                                                 }
 
                                                 Text {
+                                                    min-width: 0px;
                                                     horizontal-stretch: 1;
                                                     text: c.filename;
                                                     font-size: 12.5px;
@@ -1983,9 +2074,11 @@ export component MainWindow inherits Window {
                                                 }
 
                                                 Text {
+                                                    min-width: 0px;
+                                                    overflow: elide;
                                                     text: c.size-text;
                                                     font-family: Theme.font-mono;
-                                                    font-size: 11.5px;
+                                                    font-size: Theme.caption-size;
                                                     color: Theme.text-2;
                                                     vertical-alignment: center;
                                                 }
@@ -2119,8 +2212,17 @@ export component MainWindow inherits Window {
                                             alignment: start;
                                             PillBadge { text: root.inspector.status-label; tone: root.inspector.status-tone; }
                                         }
-                                        Text { text: root.inspector.filename; font-size: 15px; font-weight: 650; color: Theme.text-1; wrap: char-wrap; }
-                                        Text { text: root.inspector.source-domain + " • " + root.inspector.protocol-label; color: Theme.text-2; font-size: 11px; overflow: elide; }
+                                        Text { vertical-alignment: center; min-width: 0px; text: root.inspector.filename; font-size: 15px; font-weight: Theme.semibold; color: Theme.text-1; wrap: char-wrap; }
+                                        Text {
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                            text: root.inspector.source-domain != ""
+                                                ? root.inspector.source-domain + " • " + root.inspector.protocol-label
+                                                : root.inspector.protocol-label;
+                                            color: Theme.text-2;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
 
                                         Rectangle {
                                             background: Theme.bg-elevated;
@@ -2183,12 +2285,12 @@ export component MainWindow inherits Window {
                                                     StyledLineEdit {
                                                         horizontal-stretch: 1;
                                                         text <=> root.add-tracker-input;
-                                                        placeholder: "Tracker URL";
+                                                        placeholder: "Tracker URLs, separated by commas";
                                                         enabled: !root.torrent-action-pending;
                                                         accepted => { root.add-torrent-tracker(root.inspector.id, root.add-tracker-input); }
                                                     }
                                                     GhostButton {
-                                                        label: "Add Tracker";
+                                                        label: "Add Trackers";
                                                         enabled: !root.torrent-action-pending && root.add-tracker-input != "";
                                                         clicked => { root.add-torrent-tracker(root.inspector.id, root.add-tracker-input); }
                                                     }
@@ -2198,7 +2300,7 @@ export component MainWindow inherits Window {
                                                     Text {
                                                         text: "UP LIMIT (KiB/s)";
                                                         font-size: 10px;
-                                                        font-weight: 650;
+                                                        font-weight: Theme.semibold;
                                                         color: Theme.text-3;
                                                         vertical-alignment: center;
                                                     }
@@ -2227,14 +2329,14 @@ export component MainWindow inherits Window {
 
                                         VerticalLayout {
                                             spacing: 5px;
-                                            Text { text: "CATEGORY"; color: Theme.text-3; font-size: 10px; font-weight: 650; }
+                                            Text { vertical-alignment: center; text: "CATEGORY"; color: Theme.text-3; font-size: 10px; font-weight: Theme.semibold; }
                                             StyledSelect {
                                                 options: root.category-options;
                                                 enabled: !root.inspector-metadata-saving;
                                                 current-index <=> root.inspector-category-index;
                                                 current-value: root.category-options[root.inspector-category-index];
                                             }
-                                            Text { text: "TAGS"; color: Theme.text-3; font-size: 10px; font-weight: 650; }
+                                            Text { vertical-alignment: center; text: "TAGS"; color: Theme.text-3; font-size: 10px; font-weight: Theme.semibold; }
                                             HorizontalLayout {
                                                 spacing: 6px;
                                                 StyledLineEdit {
@@ -2252,6 +2354,10 @@ export component MainWindow inherits Window {
                                             }
                                         }
 
+                                        if root.inspector.connection-detail != "" : InspectorMetric {
+                                            label: "Server location";
+                                            value: root.inspector.connection-detail;
+                                        }
                                         if root.inspector.trackers-text != "" : InspectorMetric {
                                             label: "TRACKERS";
                                             value: root.inspector.trackers-text;
@@ -2274,8 +2380,10 @@ export component MainWindow inherits Window {
                                             VerticalLayout {
                                                 padding-top: 8px; padding-right: 10px; padding-bottom: 8px; padding-left: 10px;
                                                 Text {
+                                                    vertical-alignment: center;
+                                                    min-width: 0px;
                                                     text: root.inspector.error-message;
-                                                    font-size: 11.5px;
+                                                    font-size: Theme.caption-size;
                                                     color: Theme.amber;
                                                     wrap: word-wrap;
                                                 }
@@ -2288,8 +2396,10 @@ export component MainWindow inherits Window {
                                             VerticalLayout {
                                                 padding-top: 8px; padding-right: 10px; padding-bottom: 8px; padding-left: 10px;
                                                 Text {
+                                                    vertical-alignment: center;
+                                                    min-width: 0px;
                                                     text: root.inspector.completion-notice;
-                                                    font-size: 11.5px;
+                                                    font-size: Theme.caption-size;
                                                     color: Theme.green;
                                                     wrap: word-wrap;
                                                 }
@@ -2315,6 +2425,8 @@ export component MainWindow inherits Window {
                                         Rectangle { horizontal-stretch: 1; }
                                     }
                                     if root.inspector.torrent-files.length == 0 : Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.inspector.is-torrent ? "Torrent files will appear when metadata is available." : "File selection is available for torrent transfers.";
                                         color: Theme.text-2;
                                         wrap: word-wrap;
@@ -2329,9 +2441,11 @@ export component MainWindow inherits Window {
                                                 if file.folder-label != "" : HorizontalLayout {
                                                     padding-top: 4px;
                                                     Text {
+                                                        vertical-alignment: center;
+                                                        min-width: 0px;
                                                         text: file.folder-label + "/";
                                                         font-size: 10.5px;
-                                                        font-weight: 650;
+                                                        font-weight: Theme.semibold;
                                                         color: Theme.text-2;
                                                         overflow: elide;
                                                     }
@@ -2349,6 +2463,8 @@ export component MainWindow inherits Window {
                                                         toggled => { root.toggle-torrent-file(file.index); }
                                                     }
                                                     Text {
+                                                        overflow: elide;
+                                                        font-family: Theme.font-mono;
                                                         horizontal-stretch: 0;
                                                         min-width: 68px;
                                                         text: file.downloaded-text + " / " + file.size-text;
@@ -2367,6 +2483,8 @@ export component MainWindow inherits Window {
                                     vertical-stretch: 1;
                                     spacing: 8px;
                                     Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.inspector.peers-summary-text;
                                         color: Theme.text-2;
                                         font-size: 11px;
@@ -2377,7 +2495,7 @@ export component MainWindow inherits Window {
                                         peers: root.inspector.peers;
                                         show-peer-details: true;
                                     }
-                                    Text { text: "TRACKERS"; color: Theme.text-3; font-size: 10px; font-weight: 700; }
+                                    Text { vertical-alignment: center; text: "TRACKERS"; color: Theme.text-3; font-size: 10px; font-weight: Theme.bold; }
                                     ScrollView {
                                         vertical-stretch: 1;
                                         min-height: 48px;
@@ -2385,6 +2503,8 @@ export component MainWindow inherits Window {
                                         VerticalLayout {
                                             alignment: start;
                                             Text {
+                                                vertical-alignment: center;
+                                                min-width: 0px;
                                                 text: root.inspector.trackers-text == "" ? "No trackers reported." : root.inspector.trackers-text;
                                                 color: Theme.text-2;
                                                 font-size: 11px;
@@ -2401,15 +2521,19 @@ export component MainWindow inherits Window {
                                         alignment: start;
                                         spacing: 8px;
                                         if root.inspector.segments.length == 0 : Text {
+                                            vertical-alignment: center;
                                             text: "No segments reported for this transfer.";
                                             color: Theme.text-2;
                                         }
                                         if root.inspector.segments.length > 0 : VerticalLayout {
                                             spacing: 6px;
                                             Text {
+                                                vertical-alignment: center;
+                                                min-width: 0px;
+                                                overflow: elide;
                                                 text: "SEGMENTS (" + root.inspector.segments.length + ")";
                                                 font-size: 10.5px;
-                                                font-weight: 700;
+                                                font-weight: Theme.bold;
                                                 letter-spacing: 0.7px;
                                                 color: Theme.text-3;
                                             }
@@ -2432,9 +2556,9 @@ export component MainWindow inherits Window {
                                                             : (seg.state-code == 0 || seg.state-code == 3 ? Theme.accent
                                                             : (seg.state-code == 4 ? Theme.danger : Theme.text-3));
                                                     }
-                                                    Text { width: 22px; text: seg.index-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-2; vertical-alignment: center; }
-                                                    Text { horizontal-stretch: 1; text: seg.bytes-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; }
-                                                    Text { text: seg.state-label; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; }
+                                                    Text { overflow: elide; width: 22px; text: seg.index-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-2; vertical-alignment: center; }
+                                                    Text { min-width: 0px; overflow: elide; horizontal-stretch: 1; text: seg.bytes-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; }
+                                                    Text { min-width: 0px; overflow: elide; text: seg.state-label; font-size: 10.5px; color: Theme.text-3; vertical-alignment: center; }
                                                 }
                                             }
                                         }
@@ -2465,6 +2589,7 @@ export component MainWindow inherits Window {
                     padding: 12px;
                     spacing: 8px;
                     Text {
+                        vertical-alignment: center;
                         text: "Global Speed Limit (MB/s)";
                         font-size: 12px;
                         font-weight: 600;
@@ -2614,6 +2739,39 @@ export component MainWindow inherits Window {
                 close-to-tray <=> root.set-close-to-tray;
                 auto-defender-scan <=> root.set-auto-defender-scan;
                 monitor-clipboard <=> root.set-monitor-clipboard;
+                helper-auto <=> root.set-helper-auto;
+                runtime-path <=> root.set-runtime-path;
+                gallery-path <=> root.set-gallery-path;
+                aria-enabled <=> root.set-aria-enabled;
+                aria-port <=> root.set-aria-port;
+                remote-enabled <=> root.set-remote-enabled;
+                remote-address <=> root.set-remote-address;
+                remote-port <=> root.set-remote-port;
+                mark-downloads <=> root.set-mark-downloads;
+                mark-policy: root.set-mark-policy;
+                portable-status: root.set-portable-status;
+                pair-code: root.set-pair-code;
+                aria-secret: root.set-aria-secret;
+                power-busy: root.set-power-busy;
+                power-notice: root.set-power-notice;
+                power-error: root.set-power-error;
+                power-rules: root.set-power-rules;
+                power-learned: root.set-power-learned;
+                power-helpers: root.set-power-helpers;
+                power-devices: root.set-power-devices;
+                power-accounts: root.set-power-accounts;
+                debrid-provider <=> root.set-debrid-provider;
+                debrid-user <=> root.set-debrid-user;
+                debrid-secret <=> root.set-debrid-secret;
+                rule-host <=> root.set-rule-host;
+                rule-cap <=> root.set-rule-cap;
+                rule-agent <=> root.set-rule-agent;
+                rule-browser <=> root.set-rule-browser;
+                rule-headers <=> root.set-rule-headers;
+                rule-proxy-url <=> root.set-rule-proxy-url;
+                rule-proxy <=> root.set-rule-proxy;
+                power-action(action, id) => { root.settings-power-action(action, id); }
+                click-n-load-enabled <=> root.set-click-n-load-enabled;
                 launch-on-startup <=> root.set-launch-on-startup;
                 launch-minimized <=> root.set-launch-minimized;
                 notify-on-complete <=> root.set-notify-on-complete;
@@ -2734,6 +2892,8 @@ export component MainWindow inherits Window {
                 open: root.grabber-open;
                 target-url <=> root.grabber-target-url;
                 depth-index <=> root.grabber-depth-index;
+                hide-pages <=> root.grabber-hide-pages;
+                hide-images <=> root.grabber-hide-images;
                 same-origin-only <=> root.grabber-same-origin-only;
                 extensions <=> root.grabber-extensions;
                 include-pattern <=> root.grabber-include-pattern;
@@ -2745,6 +2905,8 @@ export component MainWindow inherits Window {
                 error-text: root.grabber-error-text;
                 enqueuing: root.grabber-enqueuing;
                 scan-clicked => { root.grabber-scan-clicked(); }
+                import-clicked => { root.grabber-import-clicked(); }
+                filters-changed => { root.grabber-filters-changed(); }
                 select-all-clicked(selected) => { root.grabber-select-all-clicked(selected); }
                 toggle-item-clicked(index) => { root.grabber-toggle-item-clicked(index); }
                 enqueue-selected-clicked => { root.grabber-enqueue-selected-clicked(); }
@@ -2812,6 +2974,13 @@ export component MainWindow inherits Window {
                 torrent-preview-select-all => { root.torrent-preview-select-all(); }
                 torrent-preview-select-none => { root.torrent-preview-select-none(); }
                 torrent-preview-filter-edited(value) => { root.torrent-preview-filter-edited(value); }
+                audio-languages: root.add-audio-languages;
+                audio-language-index <=> root.add-audio-language-index;
+                embed-chapters <=> root.add-embed-chapters;
+                embed-cover <=> root.add-embed-cover;
+                torrent-prioritize-edges <=> root.add-torrent-prioritize-edges;
+                can-preview-zip: root.add-can-preview-zip;
+                preview-zip => { root.add-preview-zip(); }
                 torrent-sequential <=> root.add-torrent-sequential;
                 save-dir <=> root.add-save-dir;
                 threads-index <=> root.add-threads-index;
@@ -2901,8 +3070,8 @@ export component MainWindow inherits Window {
                         remove-content := VerticalLayout {
                             padding: 16px;
                             spacing: 12px;
-                            Text { text: root.remove-confirm-id == "" ? "Remove selected transfers?" : "Remove transfer?"; font-size: 16px; font-weight: 650; color: Theme.text-1; }
-                            Text { text: root.remove-confirm-filename; color: Theme.text-2; wrap: char-wrap; }
+                            Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.remove-confirm-id == "" ? "Remove selected transfers?" : "Remove transfer?"; font-size: 16px; font-weight: Theme.semibold; color: Theme.text-1; }
+                            Text { vertical-alignment: center; min-width: 0px; text: root.remove-confirm-filename; color: Theme.text-2; wrap: char-wrap; }
                             HorizontalLayout {
                                 spacing: 6px;
                                 GhostButton { label: "Cancel"; clicked => { root.remove-confirm-open = false; } }
@@ -2931,6 +3100,8 @@ export component MainWindow inherits Window {
                     padding-left: 14px;
                     padding-right: 14px;
                     toast-label := Text {
+                        vertical-alignment: center;
+                        min-width: 0px;
                         text: root.toast-text;
                         color: root.toast-error ? Theme.danger : Theme.text-1;
                         wrap: word-wrap;
@@ -2939,6 +3110,14 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    if root.zip-preview-open : ZipPreviewOverlay {
+        source: root.zip-preview-source;
+        status: root.zip-preview-status;
+        failed: root.zip-preview-failed;
+        entries: root.zip-preview-entries;
+        close-clicked => { root.zip-preview-open = false; }
     }
 
     if !root.is-maximized : ResizeGrip {

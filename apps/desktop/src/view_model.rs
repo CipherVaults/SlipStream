@@ -57,12 +57,15 @@ pub(crate) fn site_login_row(entry: &slipstream_protocol::SiteLoginEntry) -> cra
 
 #[cfg(windows)]
 pub(crate) fn site_grab_row(item: slipstream_protocol::SiteGrabItem) -> crate::SiteGrabItemRow {
+    let checked = item.kind != "Already in list";
     crate::SiteGrabItemRow {
         url: item.url.into(),
         filename: item.filename.into(),
         kind: item.kind.into(),
         source_page: item.source_page.into(),
-        checked: true,
+        package: item.package.into(),
+        relative_path: item.relative_path.into(),
+        checked,
     }
 }
 
@@ -97,6 +100,16 @@ pub struct NavCounts {
     pub queued: i32,
     pub torrents: i32,
     pub paused: i32,
+}
+
+pub fn display_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        return rest.to_owned();
+    }
+    raw.to_owned()
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -574,6 +587,10 @@ fn transfer_percent(t: &TransferSnapshot) -> f32 {
     if t.status == TransferStatus::Completed {
         return 100.0;
     }
+    if t.kind == TransferKind::Media {
+        return (t.ui_segments.iter().sum::<f32>() * 100.0 / UI_SEGMENT_COUNT as f32)
+            .clamp(0.0, 99.0);
+    }
     let Some(total) = t.total_bytes.filter(|&total| total > 0) else {
         return 0.0;
     };
@@ -584,7 +601,8 @@ pub fn format_transfer_percent(t: &TransferSnapshot) -> (f32, String) {
     if t.status == TransferStatus::Completed {
         return (100.0, "Done".into());
     }
-    if t.total_bytes.is_none_or(|total| total == 0) {
+    let pct = transfer_percent(t);
+    if pct == 0.0 && t.total_bytes.is_none_or(|total| total == 0) {
         return if t.downloaded_bytes > 0 {
             (0.0, format_bytes(t.downloaded_bytes))
         } else if t.status == TransferStatus::Paused {
@@ -593,7 +611,6 @@ pub fn format_transfer_percent(t: &TransferSnapshot) -> (f32, String) {
             (0.0, "0%".into())
         };
     }
-    let pct = transfer_percent(t);
     (pct, format!("{pct:.0}%"))
 }
 
@@ -646,6 +663,42 @@ fn audio_kind_rank(kind: AudioTrackKind) -> u8 {
     }
 }
 
+pub(crate) fn audio_languages(probe: &MediaProbeResult) -> Vec<String> {
+    let mut seen = HashSet::new();
+    probe
+        .audio_tracks
+        .iter()
+        .map(|track| track.language.trim())
+        .filter(|language| !language.is_empty() && seen.insert(language.to_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw) else {
+        return raw.into();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
+pub(crate) fn display_message(raw: &str) -> String {
+    raw.replace("â€¢", "·")
+        .replace("Â·", "·")
+        .replace(r"\\?\UNC\", r"\\")
+        .replace(r"\\?\", "")
+}
+
+pub(crate) fn is_remote_zip(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.path().to_ascii_lowercase().ends_with(".zip")
+    })
+}
+
 pub fn video_format_options(probe: &MediaProbeResult) -> Vec<MediaFormatOption> {
     let mut seen = HashSet::new();
     let mut out: Vec<MediaFormatOption> = probe
@@ -656,9 +709,11 @@ pub fn video_format_options(probe: &MediaProbeResult) -> Vec<MediaFormatOption> 
         .cloned()
         .collect();
     out.sort_by(|a, b| {
-        b.height
-            .unwrap_or(0)
-            .cmp(&a.height.unwrap_or(0))
+        let compatible =
+            |format: &MediaFormatOption| format.label == "Most compatible (H.264 + AAC)";
+        compatible(b)
+            .cmp(&compatible(a))
+            .then_with(|| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)))
             .then_with(|| (b.fps.unwrap_or(0.0) as u32).cmp(&(a.fps.unwrap_or(0.0) as u32)))
             .then_with(|| {
                 b.filesize_bytes
@@ -770,7 +825,10 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             playlist_index: None,
             playlist_total: None,
             speed_limit_bps: None,
-            connect_rtt_ms: Some(38),
+            connect_rtt_ms: Some(24),
+            connection: Some(slipstream_protocol::ObservedConnection::Direct(
+                "128.103.1.1".parse().unwrap(),
+            )),
             description: None,
             category_id: Some("compressed".into()),
             tags: vec!["linux".into(), "iso".into()],
@@ -812,6 +870,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             playlist_total: None,
             speed_limit_bps: None,
             connect_rtt_ms: Some(52),
+            connection: None,
             description: None,
             category_id: Some("video".into()),
             tags: vec!["4k".into(), "hdr".into()],
@@ -853,6 +912,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             playlist_total: None,
             speed_limit_bps: None,
             connect_rtt_ms: Some(29),
+            connection: None,
             description: None,
             category_id: Some("compressed".into()),
             tags: vec!["sdk".into()],
@@ -894,6 +954,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             playlist_total: None,
             speed_limit_bps: None,
             connect_rtt_ms: None,
+            connection: None,
             description: None,
             category_id: Some("programs".into()),
             tags: vec!["rust".into()],
@@ -934,6 +995,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             playlist_total: None,
             speed_limit_bps: None,
             connect_rtt_ms: None,
+            connection: None,
             description: None,
             category_id: Some("programs".into()),
             tags: Vec::new(),
@@ -1302,5 +1364,22 @@ mod tests {
             assert_eq!(post_action_from_index(post_action_to_index(action)), action);
         }
         assert_eq!(post_action_label(PostQueueAction::Shutdown), "Shutdown");
+    }
+
+    #[test]
+    fn display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_path(r"\\?\C:\Users\moham\Downloads"),
+            r"C:\Users\moham\Downloads"
+        );
+        assert_eq!(display_path(r"\\?\E:\Games Setup"), r"E:\Games Setup");
+        assert_eq!(
+            display_path(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(display_path(r"\\?\unc\server\share"), r"\\server\share");
+        assert_eq!(display_path(r"D:\Media\Videos"), r"D:\Media\Videos");
+        assert_eq!(display_path("/home/user/downloads"), "/home/user/downloads");
+        assert_eq!(display_path(""), "");
     }
 }

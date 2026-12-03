@@ -11,6 +11,8 @@ pub enum TorrentError {
     Bencode(String),
     #[error("invalid torrent metadata: {0}")]
     Metadata(String),
+    #[error("Files from this torrent already exist in the save folder. Choose another folder or move the existing files, then retry.")]
+    ExistingFileConflict { paths: Vec<std::path::PathBuf> },
     #[error("torrent not found: {0}")]
     NotFound(String),
     #[error("invalid torrent state: {0}")]

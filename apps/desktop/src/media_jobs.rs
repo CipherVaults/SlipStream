@@ -1,10 +1,12 @@
 use crate::{
     paths::{canonical_directory, confined_target, ensure_safe_tree, invalid},
-    tools::{discover_media_toolchain_cached, ToolchainCache},
+    tools::{default_managed_bin_dir, discover_media_toolchain_cached, ToolchainCache},
 };
 use chrono::Utc;
 use slipstream_media::{
+    autoupdate::HelperStore, gallery::download_gallery, stream_downloader::MediaTransferControl,
     DownloadOptions, DownloadOutcome, DownloadProgress, MediaPipeline, MediaProgressEvent,
+    MediaToolchain,
 };
 use slipstream_protocol::{
     safe_join_under, sanitize_filename, sanitize_title_to_filename, validate_http_url,
@@ -15,7 +17,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{
     sync::{mpsc, watch, Mutex as AsyncMutex},
@@ -45,6 +47,7 @@ pub(crate) struct MediaJobRunOptions {
     pub resource_dir: Option<PathBuf>,
     pub toolchain_cache: Arc<ToolchainCache>,
     pub download: DownloadOptions,
+    pub speed_limit_bps: Option<u64>,
     pub scans: mpsc::Sender<ScanRequest>,
     pub media_finished: mpsc::UnboundedSender<MediaJobEvent>,
 }
@@ -56,6 +59,8 @@ pub(crate) struct MediaJob {
     coordinated_entry: bool,
     data: Mutex<MediaData>,
     run: AsyncMutex<Option<MediaRun>>,
+    stream_resume: Mutex<Option<StagingDir>>,
+    speed_limit: watch::Sender<Option<u64>>,
 }
 
 struct MediaData {
@@ -192,6 +197,7 @@ impl MediaJob {
             playlist_total: playlist.and_then(|meta| meta.total),
             speed_limit_bps: None,
             connect_rtt_ms: None,
+            connection: None,
             description: None,
             category_id: None,
             tags: Vec::new(),
@@ -208,6 +214,8 @@ impl MediaJob {
                 playlist: PlaylistProgress::default(),
             }),
             run: AsyncMutex::new(None),
+            stream_resume: Mutex::new(None),
+            speed_limit: watch::channel(None).0,
         })
     }
 
@@ -264,9 +272,11 @@ impl MediaJob {
             } = &mut *data;
             Self::ensure_can_start(snapshot.status)?;
             snapshot.status = TransferStatus::Probing;
-            snapshot.downloaded_bytes = 0;
-            snapshot.total_bytes = None;
-            snapshot.ui_segments.fill(0.0);
+            if !snapshot.resumable {
+                snapshot.downloaded_bytes = 0;
+                snapshot.total_bytes = None;
+                snapshot.ui_segments.fill(0.0);
+            }
             snapshot.error_message = None;
             snapshot.completion_notice = None;
             snapshot.updated_at = Utc::now();
@@ -278,11 +288,17 @@ impl MediaJob {
         if let Some(previous) = run.as_mut() {
             let _ = (&mut previous.task).await;
         }
+        self.set_speed_limit(options.speed_limit_bps);
         let (stop, stopped) = watch::channel(false);
         let job = self.clone();
         let task = tokio::spawn(async move { job.download(options, stopped).await });
         *run = Some(MediaRun { stop, task });
         Ok(())
+    }
+
+    pub(crate) fn set_speed_limit(&self, rate: Option<u64>) {
+        self.speed_limit.send_replace(rate);
+        self.data.lock().unwrap().snapshot.speed_limit_bps = rate;
     }
 
     pub(crate) async fn stop(&self, status: TransferStatus) -> Result<(), String> {
@@ -301,6 +317,9 @@ impl MediaJob {
             let outcome = (&mut current.task).await;
             *run = None;
             outcome.map_err(|error| error.to_string())?;
+        }
+        if status == TransferStatus::Canceled {
+            self.stream_resume.lock().unwrap().take();
         }
         let mut data = self.data.lock().unwrap();
         let snapshot = &mut data.snapshot;
@@ -327,6 +346,7 @@ impl MediaJob {
             resource_dir,
             toolchain_cache,
             download,
+            speed_limit_bps: _,
             scans,
             media_finished,
         } = options;
@@ -358,10 +378,13 @@ impl MediaJob {
                 },
             )) => {
                 let directory = self.directory.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || publish(&directory, stage, &paths))
-                        .await
-                        .unwrap_or_else(|error| (Vec::new(), Err(io::Error::other(error))));
+                let result = tokio::task::spawn_blocking(move || {
+                    publish(&directory, stage, &paths, |source, target| {
+                        fs::hard_link(source, target)
+                    })
+                })
+                .await
+                .unwrap_or_else(|error| (Vec::new(), Err(io::Error::other(error))));
                 (result, completion_notice)
             }
             Err(message) => ((Vec::new(), Err(io::Error::other(message))), None),
@@ -376,6 +399,7 @@ impl MediaJob {
         snapshot.updated_at = Utc::now();
         match outcome {
             Ok(bytes) => {
+                self.stream_resume.lock().unwrap().take();
                 snapshot.status = TransferStatus::Completed;
                 snapshot.completion_notice = completion_notice;
                 match paths.as_slice() {
@@ -410,8 +434,7 @@ impl MediaJob {
         mut options: DownloadOptions,
         progress: mpsc::Sender<MediaProgressEvent>,
     ) -> Result<(StagingDir, DownloadOutcome), String> {
-        let tools =
-            discover_media_toolchain_cached(toolchain_cache, settings, resource_dir).await?;
+        let store = media_helper_store()?;
         if let Some(cache_dir) = options.cache_dir.take() {
             options.cache_dir = Some(
                 tokio::task::spawn_blocking(move || ensure_safe_tree(&cache_dir))
@@ -426,6 +449,48 @@ impl MediaJob {
             .join(format!(".slipstream-media-{}", Uuid::new_v4()));
         fs::create_dir(&path).map_err(|error| error.to_string())?;
         let stage = StagingDir(path);
+        if self.request.gallery {
+            options.gallery_flat = true;
+            let paths = download_gallery(
+                &self.request.url,
+                &stage.0,
+                &options,
+                &settings,
+                store.as_ref(),
+                Some(&progress),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok((
+                stage,
+                DownloadOutcome {
+                    paths,
+                    completion_notice: None,
+                },
+            ));
+        }
+        let tools =
+            match discover_media_toolchain_cached(toolchain_cache, settings.clone(), resource_dir)
+                .await
+            {
+                Ok(tools) => tools.with_helper_settings(&settings, store),
+                Err(error) => {
+                    let Some(store) = store.filter(|_| {
+                        settings.ffmpeg_path.is_none() && settings.ytdlp_path.is_none()
+                    }) else {
+                        return Err(error);
+                    };
+                    MediaToolchain::discover_managed(settings, store)
+                        .await
+                        .map_err(|managed| format!("{error}. {managed}"))?
+                }
+            };
+        if !self.request.download_playlist && self.request.playlist_items.is_none() {
+            options.stream_resume_dir = Some(self.stream_resume_dir()?);
+        }
+        options.stream_control = Some(MediaTransferControl {
+            speed_limit: self.speed_limit.subscribe(),
+        });
         let mut request = self.request.clone();
         request.save_dir = Some(stage.0.to_string_lossy().into_owned());
         let pipeline = MediaPipeline::new(tools, &stage.0).create_save_dir(false);
@@ -434,6 +499,23 @@ impl MediaJob {
             .await
             .map_err(|error| error.to_string())?;
         Ok((stage, outcome))
+    }
+
+    fn stream_resume_dir(&self) -> Result<PathBuf, String> {
+        let mut checkpoint = self.stream_resume.lock().unwrap();
+        if let Some(path) = checkpoint.as_ref().map(|stage| &stage.0) {
+            let resolved = canonical_directory(path).map_err(|error| error.to_string())?;
+            if &resolved != path {
+                return Err("media checkpoint directory changed".into());
+            }
+            return Ok(resolved);
+        }
+        let path = self
+            .directory
+            .join(format!(".slipstream-ranges-{}", Uuid::new_v4()));
+        fs::create_dir(&path).map_err(|error| error.to_string())?;
+        *checkpoint = Some(StagingDir(path.clone()));
+        Ok(path)
     }
 
     fn progress(&self, event: MediaProgressEvent) {
@@ -453,13 +535,22 @@ impl MediaJob {
                         snapshot.filename = name.strip_suffix(".txt").unwrap_or(&name).to_owned();
                     }
                 }
-                playlist.count = playlist_count.filter(|&count| count > 0);
+                playlist.count = if is_playlist {
+                    playlist_count.filter(|&count| count > 0)
+                } else {
+                    Some(1)
+                };
                 if is_playlist && !self.coordinated_entry {
                     snapshot.playlist_total = playlist.count;
                 }
             }
             MediaProgressEvent::Downloading(progress) => {
-                update_download(snapshot, &progress, progress.percent(), false);
+                update_download(snapshot, &progress, progress.percent().map(|p| p * 0.5));
+            }
+            MediaProgressEvent::DirectDownloading(progress) => {
+                snapshot.resumable = !self.request.gallery;
+                snapshot.protocol_label = "HTTP".into();
+                update_download(snapshot, &progress, progress.percent().map(|p| p * 0.95));
             }
             MediaProgressEvent::PlaylistDownloading {
                 progress,
@@ -469,11 +560,15 @@ impl MediaJob {
             } => {
                 let (progress, percent) =
                     playlist.observe(playlist_index, playlist_count, format_id, progress);
-                if !self.coordinated_entry {
+                if !self.coordinated_entry
+                    && (self.request.download_playlist
+                        || self.request.playlist_items.is_some()
+                        || snapshot.playlist_total.is_some())
+                {
                     snapshot.playlist_index = playlist.index;
                     snapshot.playlist_total = playlist.count;
                 }
-                update_download(snapshot, &progress, percent, true);
+                update_download(snapshot, &progress, percent);
             }
             MediaProgressEvent::Remuxing(_) => {
                 snapshot.status = TransferStatus::Remuxing;
@@ -491,10 +586,13 @@ fn update_download(
     snapshot: &mut TransferSnapshot,
     progress: &DownloadProgress,
     percent: Option<f32>,
-    monotonic: bool,
 ) {
     snapshot.status = TransferStatus::Active;
-    snapshot.downloaded_bytes = progress.downloaded_bytes;
+    snapshot.downloaded_bytes = if snapshot.resumable {
+        snapshot.downloaded_bytes.max(progress.downloaded_bytes)
+    } else {
+        progress.downloaded_bytes
+    };
     snapshot.total_bytes = progress.total_bytes;
     snapshot.download_speed_bps = progress.speed_bps.unwrap_or(0);
     snapshot.eta_seconds = progress.eta_seconds;
@@ -503,13 +601,22 @@ fn update_download(
         let filled = percent / 100.0 * UI_SEGMENT_COUNT as f32;
         for (index, part) in snapshot.ui_segments.iter_mut().enumerate() {
             let fraction = (filled - index as f32).clamp(0.0, 1.0);
-            *part = if monotonic {
-                part.max(fraction)
-            } else {
-                fraction
-            };
+            *part = part.max(fraction);
         }
     }
+}
+
+pub(crate) fn media_helper_store() -> Result<Option<HelperStore>, String> {
+    static STORE: OnceLock<Result<Option<HelperStore>, String>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            default_managed_bin_dir()
+                .map(|path| {
+                    HelperStore::new(&path.join("versions")).map_err(|error| error.to_string())
+                })
+                .transpose()
+        })
+        .clone()
 }
 
 struct StagingDir(PathBuf);
@@ -547,13 +654,83 @@ impl Drop for StagingDir {
     }
 }
 
-fn publish(root: &Path, stage: StagingDir, paths: &[PathBuf]) -> (Vec<String>, io::Result<u64>) {
+fn split_filename_stem_ext(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+fn numbered_candidate_name(name: &str, counter: u32) -> String {
+    let (stem, ext) = split_filename_stem_ext(name);
+    let suffix = match ext {
+        Some(ext) => format!(" ({counter}).{ext}"),
+        None => format!(" ({counter})"),
+    };
+    const MAX_BYTES: usize = 200;
+    let max_stem_bytes = MAX_BYTES.saturating_sub(suffix.len());
+    let truncated_stem = if stem.len() <= max_stem_bytes {
+        stem
+    } else {
+        let mut end = max_stem_bytes;
+        while end > 0 && !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        stem[..end].trim_end_matches([' ', '.'])
+    };
+    let stem = if truncated_stem.is_empty() {
+        "download"
+    } else {
+        truncated_stem
+    };
+    format!("{stem}{suffix}")
+}
+
+fn resolve_publish_target(
+    root: &Path,
+    name: &str,
+    reserved: &mut std::collections::HashSet<String>,
+) -> io::Result<(PathBuf, String)> {
+    let key = name.to_ascii_lowercase();
+    if !reserved.contains(&key) && confined_target(root, name)?.is_none() {
+        let target = safe_join_under(root, name).map_err(|error| invalid(error.to_string()))?;
+        reserved.insert(key);
+        return Ok((target, name.to_owned()));
+    }
+    for counter in 1..=1000u32 {
+        let candidate = numbered_candidate_name(name, counter);
+        let validated = slipstream_protocol::validate_safe_filename_component(&candidate)
+            .map_err(|error| invalid(error.to_string()))?;
+        let candidate_key = validated.to_ascii_lowercase();
+        if reserved.contains(&candidate_key) {
+            continue;
+        }
+        if confined_target(root, validated)?.is_none() {
+            let target =
+                safe_join_under(root, validated).map_err(|error| invalid(error.to_string()))?;
+            reserved.insert(candidate_key);
+            return Ok((target, validated.to_owned()));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{name} already exists"),
+    ))
+}
+
+fn publish(
+    root: &Path,
+    stage: StagingDir,
+    paths: &[PathBuf],
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> (Vec<String>, io::Result<u64>) {
     let mut outputs = Vec::with_capacity(paths.len());
     let result = (|| {
         if canonical_directory(root)? != root {
             return Err(invalid("media directory changed during the download"));
         }
         let mut files = Vec::with_capacity(paths.len());
+        let mut reserved = std::collections::HashSet::with_capacity(paths.len());
         for path in paths {
             let name = path
                 .strip_prefix(&stage.0)
@@ -568,18 +745,21 @@ fn publish(root: &Path, stage: StagingDir, paths: &[PathBuf]) -> (Vec<String>, i
             if !metadata.is_file() {
                 return Err(invalid("media output is not a file"));
             }
-            let target = safe_join_under(root, name).map_err(|error| invalid(error.to_string()))?;
-            if confined_target(root, name)?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{name} already exists"),
-                ));
-            }
-            files.push((source, target, name.to_owned(), metadata.len()));
+            let (target, final_name) = resolve_publish_target(root, name, &mut reserved)?;
+            files.push((source, name.to_owned(), target, final_name, metadata.len()));
         }
         let mut size = 0u64;
-        for (source, target, name, bytes) in files {
-            fs::hard_link(source, target)?;
+        for (source, original_name, mut target, mut name, bytes) in files {
+            loop {
+                match link(&source, &target) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        (target, name) =
+                            resolve_publish_target(root, &original_name, &mut reserved)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             outputs.push(name);
             size = size.saturating_add(bytes);
         }
@@ -673,5 +853,110 @@ mod tests {
         );
         assert!(first.1 < video.1 && video.1 < audio_start.1 && audio_start.1 < audio_end.1);
         assert!(audio_end.1.round() < 100.0);
+    }
+
+    #[test]
+    fn single_video_video_and_audio_streams_advance_progress_monotonically() {
+        let request = AddMediaDownloadRequest {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            ..AddMediaDownloadRequest::default()
+        };
+        let job = MediaJob::new(request, PathBuf::new(), None).unwrap();
+        job.progress(MediaProgressEvent::Probing);
+        job.progress(MediaProgressEvent::Probed {
+            title: "Single Video".into(),
+            is_playlist: false,
+            playlist_count: None,
+        });
+        job.progress(MediaProgressEvent::Downloading(DownloadProgress::default()));
+
+        let fill_sum = |job: &MediaJob| -> f32 { job.snapshot().ui_segments.iter().sum() };
+        let samples = [
+            ("137", 500, 1000),
+            ("137", 1000, 1000),
+            ("140", 10, 100),
+            ("140", 100, 100),
+        ];
+        let mut prev_fill = 0.0_f32;
+        let mut prev_percentage = 0.0_f32;
+        let mut prev_bytes = 0_u64;
+        for (format_id, downloaded_bytes, total_bytes) in samples {
+            job.progress(MediaProgressEvent::PlaylistDownloading {
+                progress: DownloadProgress {
+                    downloaded_bytes,
+                    total_bytes: Some(total_bytes),
+                    ..Default::default()
+                },
+                playlist_index: 1,
+                playlist_count: Some(1),
+                format_id: Some(format_id.into()),
+            });
+            let snap = job.snapshot();
+            let (percentage, label) = crate::view_model::format_transfer_percent(&snap);
+            assert!(percentage > prev_percentage && percentage < 99.5);
+            assert_ne!(label, "100%");
+            let fill = fill_sum(&job);
+            assert!(
+                fill > prev_fill,
+                "progress must advance monotonically: prev={prev_fill}, current={fill}"
+            );
+            assert!(snap.downloaded_bytes > prev_bytes);
+            assert_eq!(snap.playlist_index, None);
+            assert_eq!(snap.playlist_total, None);
+            prev_fill = fill;
+            prev_percentage = percentage;
+            prev_bytes = snap.downloaded_bytes;
+        }
+        assert_eq!(job.snapshot().downloaded_bytes, 1100);
+        assert!(prev_fill < UI_SEGMENT_COUNT as f32);
+        job.progress(MediaProgressEvent::Remuxing(Default::default()));
+        let snap = job.snapshot();
+        assert_eq!(snap.status, TransferStatus::Remuxing);
+        assert_eq!(
+            crate::view_model::format_transfer_percent(&snap).0,
+            prev_percentage
+        );
+    }
+
+    #[test]
+    fn publish_auto_numbers_colliding_filenames() {
+        let raw_root = std::env::temp_dir().join(format!("slipstream-publish-{}", Uuid::new_v4()));
+        fs::create_dir(&raw_root).unwrap();
+        let root = canonical_directory(&raw_root).unwrap();
+
+        fs::write(root.join("clip.mp4"), b"original").unwrap();
+        fs::write(root.join("clip (1).mp4"), b"first copy").unwrap();
+
+        let stage_dir = root.join(format!(".slipstream-media-{}", Uuid::new_v4()));
+        fs::create_dir(&stage_dir).unwrap();
+        let staged_file = stage_dir.join("clip.mp4");
+        fs::write(&staged_file, b"new download").unwrap();
+
+        let (outputs, result) = publish(
+            &root,
+            StagingDir(stage_dir),
+            &[staged_file],
+            |source, target| {
+                if target.ends_with("clip (2).mp4") {
+                    fs::write(target, b"concurrent download")?;
+                }
+                fs::hard_link(source, target)
+            },
+        );
+        let bytes = result.unwrap();
+        assert_eq!(bytes, b"new download".len() as u64);
+        assert_eq!(outputs, vec!["clip (3).mp4".to_owned()]);
+        assert_eq!(fs::read(root.join("clip.mp4")).unwrap(), b"original");
+        assert_eq!(fs::read(root.join("clip (1).mp4")).unwrap(), b"first copy");
+        assert_eq!(
+            fs::read(root.join("clip (3).mp4")).unwrap(),
+            b"new download"
+        );
+        assert_eq!(
+            fs::read(root.join("clip (2).mp4")).unwrap(),
+            b"concurrent download"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

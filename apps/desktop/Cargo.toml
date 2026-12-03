@@ -26,10 +26,12 @@ slipstream-engine = { path = "../../crates/engine" }
 slipstream-media = { path = "../../crates/media" }
 slipstream-torrent = { path = "../../crates/torrent" }
 slipstream-native-host = { path = "../../crates/native-host" }
+slipstream-services = { path = "../../crates/services" }
 base64 = "0.22"
 chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+httparse = "1"
 i-slint-backend-winit = "=1.19.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 minisign = "0.10.0"
@@ -39,6 +41,7 @@ png = "0.18"
 quick-xml = "0.41"
 raw-window-handle = "0.6"
 reqwest.workspace = true
+regex = "1"
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -71,6 +74,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemServices",
+    "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

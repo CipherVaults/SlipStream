@@ -1,6 +1,6 @@
 import type { TransferSnapshot } from "@slipstream/ipc-types";
 import { extension as api } from "../shared/browser";
-import { readSettings } from "../shared/downloads";
+import { httpUrl, readSettings } from "../shared/downloads";
 import {
   applyAppearance, emptyState, formatSpeed, isRefreshableHttpTransfer, ratio, readState, SETTINGS_KEY, STATE_KEY,
   type ActionResult, type BridgeState, type BrowserMessage, type PopupAction,
@@ -166,6 +166,37 @@ if (refreshId) {
     const [activeTab] = await api.tabs.query({ active: true, currentWindow: true });
     return activeTab?.incognito !== true;
   };
+  const toggle = element<HTMLButtonElement>("toggle-site");
+  const images = element<HTMLButtonElement>("find-images");
+  const reason = element("kept-in-browser");
+  let host: string | undefined;
+  const reflectExcluded = (preferences: ReturnType<typeof readSettings>) => {
+    const excluded = !!host && preferences.excludedSites.some((entry) => entry.trim().toLowerCase().replace(/\.$/, "") === host);
+    toggle.setAttribute("aria-pressed", String(excluded));
+    toggle.textContent = excluded ? "Take downloads from this site again" : "Never take downloads from this site";
+  };
+  if (api.tabs?.query) void api.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
+    host = httpUrl(tab?.url)?.hostname.replace(/\.$/, "");
+    if (!host) return;
+    images.hidden = false;
+    if (!tab?.incognito && !api.extension?.inIncognitoContext) {
+      reflectExcluded(readSettings((await api.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY]));
+      toggle.hidden = false;
+    }
+    const result: ActionResult = await api.runtime.sendMessage({ kind: "diagnostic" });
+    if (result?.ok && result.message) {
+      reason.textContent = "Kept in browser · " + result.message;
+      reason.hidden = false;
+    }
+  }).catch(() => {});
+  toggle.addEventListener("click", () => void perform({ kind: "toggle-site" }, "toggle-site"));
+  images.addEventListener("click", () => void perform({ kind: "find-images" }, "find-images"));
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !(SETTINGS_KEY in changes)) return;
+    const preferences = readSettings(changes[SETTINGS_KEY].newValue);
+    reflectExcluded(preferences);
+    input("excluded").value = preferences.excludedSites.join(", ");
+  });
   const settingsForm = element<HTMLFormElement>("settings");
   const input = (id: string) => element<HTMLInputElement>(id);
   const parseList = (id: string) => [...new Set(input(id).value.split(/[,\s]+/).map((item) => item.toLowerCase()).filter(Boolean))];
@@ -176,6 +207,7 @@ if (refreshId) {
     const preferences = readSettings(values[SETTINGS_KEY]);
     input("enabled").checked = preferences.enabled;
     input("intercept-magnets").checked = preferences.interceptMagnets;
+    input("intercept-inline").checked = preferences.interceptInlineOpen === true;
     input("show-in-fullscreen").checked = preferences.showInFullscreen;
     input("extensions").value = preferences.extensions.join(", ");
     input("min-size").value = String(preferences.minBytes / mib);
@@ -194,6 +226,7 @@ if (refreshId) {
       settings: {
         enabled: input("enabled").checked,
         interceptMagnets: input("intercept-magnets").checked,
+        interceptInlineOpen: input("intercept-inline").checked,
         showInFullscreen: input("show-in-fullscreen").checked,
         extensions: parseList("extensions"),
         minBytes: Math.min(Number.MAX_SAFE_INTEGER, Math.round(input("min-size").valueAsNumber * mib)),

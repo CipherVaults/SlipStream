@@ -277,6 +277,7 @@ jobs:
           }
           Copy-Item -LiteralPath "README.md", "CHANGELOG.md" -Destination $portableStage
           $portableZip = Join-Path $out "SlipStream-$env:RELEASE_VERSION-windows-x64-portable.zip"
+          New-Item -ItemType File -Path (Join-Path $portableStage "portable.flag") | Out-Null
           Compress-Archive -Path "$portableStage/*" -DestinationPath $portableZip -CompressionLevel Optimal -Force
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip).Path)
           try {

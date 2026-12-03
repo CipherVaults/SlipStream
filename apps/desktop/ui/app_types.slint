@@ -140,6 +140,7 @@ export struct InspectorModel {
     id: string,
     filename: string,
     source-url: string,
+    connection-detail: string,
     source-domain: string,
     save-dir: string,
     protocol-label: string,
@@ -246,5 +247,13 @@ export struct SiteGrabItemRow {
     filename: string,
     kind: string,
     source-page: string,
+    package: string,
+    relative-path: string,
     checked: bool,
+}
+
+export struct PowerSettingRow {
+    id: string,
+    title: string,
+    detail: string,
 }

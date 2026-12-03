@@ -79,7 +79,11 @@ pub(crate) fn normalize(settings: &mut AppSettings, data_dir: &Path) -> io::Resu
     normalize_tool_path(&mut settings.ytdlp_path)?;
     normalize_tool_path(&mut settings.ffmpeg_path)?;
 
-    let canonical = if settings.default_download_dir.trim().is_empty() {
+    let canonical = if settings.default_download_dir.trim().is_empty()
+        && slipstream_native_host::token::portable_data_directory().as_deref() == Some(data_dir)
+    {
+        ensure_safe_directory(&data_dir.join("Downloads"))?
+    } else if settings.default_download_dir.trim().is_empty() {
         env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .map(|dir| dir.join("Downloads"))
@@ -100,6 +104,60 @@ pub(crate) fn normalize(settings: &mut AppSettings, data_dir: &Path) -> io::Resu
 }
 
 pub(crate) fn normalize_phase4_network_and_media(settings: &mut AppSettings) -> io::Result<()> {
+    let mut patterns = HashSet::new();
+    for rule in &mut settings.site_rules {
+        rule.pattern = rule
+            .pattern
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !patterns.insert(rule.pattern.clone()) {
+            return Err(invalid("Each site rule needs a distinct host pattern"));
+        }
+        if rule
+            .max_connections
+            .is_some_and(|cap| !(1..=32).contains(&cap))
+        {
+            return Err(invalid("Site connection limits must be between 1 and 32"));
+        }
+        if let slipstream_protocol::SiteProxyMode::Custom { url, .. } = &rule.proxy_mode {
+            validate_http_proxy_url(url).map_err(|error| invalid(error.to_string()))?;
+        }
+    }
+    slipstream_engine::SiteRuleMatcher::new(settings.site_rules.clone())
+        .map_err(|error| invalid(error.to_string()))?;
+    for account in &settings.debrid_accounts {
+        for key in [
+            account.api_token_key.as_deref(),
+            account.username_key.as_deref(),
+            account.password_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let valid = key.strip_prefix("debrid.").is_some_and(|key| {
+                !key.is_empty()
+                    && key.len() <= 128
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                    })
+            });
+            if !valid {
+                return Err(invalid("Debrid settings require a local vault reference"));
+            }
+        }
+    }
+    if settings.remote_control.enabled
+        && !slipstream_services::remote::is_lan_address(settings.remote_control.bind_address)
+    {
+        return Err(invalid(
+            "Remote control requires a specific LAN or loopback address",
+        ));
+    }
+    if settings.aria2.port == 0 || settings.remote_control.port == 0 {
+        return Err(invalid("Integration ports must be between 1 and 65535"));
+    }
+
     use slipstream_protocol::ProxyMode;
 
     let proxy = &mut settings.proxy;
@@ -434,6 +492,7 @@ fn normalize_phase3_bittorrent(settings: &mut AppSettings) -> io::Result<()> {
         rule.feed_url = parsed_feed.into();
         rule.include_pattern = rule.include_pattern.trim().to_owned();
         rule.exclude_pattern = rule.exclude_pattern.trim().to_owned();
+        crate::rss::RssRuleMatcher::new(rule).map_err(invalid)?;
         if rule.include_pattern.chars().any(char::is_control)
             || rule.exclude_pattern.chars().any(char::is_control)
         {
@@ -594,6 +653,54 @@ pub(crate) fn torrent_rate(limit: Option<u64>) -> Option<u64> {
         .map(|rate| rate.clamp(16_384, u64::from(u32::MAX)))
 }
 
+pub(crate) fn zone_policy() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Policies\Attachments");
+    let name = wide("SaveZoneInformation");
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // The buffer is a DWORD and RegGetValueW is restricted to that type.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    match (status, value) {
+        (0, 1) => Some(false),
+        (0, 2) => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn mark_downloads(settings: &AppSettings) -> bool {
+    zone_policy().unwrap_or(settings.mark_downloads)
+}
+
+pub(crate) fn integration_port(value: &str) -> Result<u16, String> {
+    value
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "Enter a port between 1 and 65535.".into())
+}
+
+pub(crate) fn remote_address(value: &str) -> Result<std::net::IpAddr, String> {
+    value
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .filter(|ip| slipstream_services::remote::is_lan_address(*ip))
+        .ok_or_else(|| "Enter a specific LAN or loopback IP address.".into())
+}
+
 #[cfg(test)]
 mod phase4_tests {
     use super::*;
@@ -742,6 +849,7 @@ mod phase3_tests {
             auto_start: true,
             last_checked_at: None,
             last_error: None,
+            ..Default::default()
         });
 
         normalize(&mut settings, dir_path).unwrap();

@@ -301,6 +301,7 @@ struct ExtractState {
     skipped_existing: usize,
     total_bytes: u64,
     bytes_consumed: u64,
+    skip_download_mark: bool,
 }
 
 impl ExtractState {
@@ -392,12 +393,16 @@ fn write_entry(
         return Err(invalid("archive entry disagrees with its declared size"));
     }
     stage.file.sync_all()?;
-    let _zone = stage_zone_identifier(&path, &stage.file).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not stage Mark-of-the-Web: {error}"),
-        )
-    })?;
+    let _zone = if state.skip_download_mark {
+        None
+    } else {
+        Some(stage_zone_identifier(&path, &stage.file).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Could not stage Mark-of-the-Web: {error}"),
+            )
+        })?)
+    };
     target.verify(&stage.file, &path)?;
     if let Some(file) = &existing {
         verify_regular(file)?;
@@ -576,12 +581,18 @@ pub fn extract_archive(
     archive_path: &Path,
     settings: &AutoExtractSettings,
 ) -> Result<ExtractionSummary, String> {
-    extract_archive_after_open(archive_path, settings, || {})
+    extract_archive_after_open(
+        archive_path,
+        settings,
+        crate::settings::zone_policy().unwrap_or(true),
+        || {},
+    )
 }
 
 pub(crate) fn extract_archive_after_open(
     archive_path: &Path,
     settings: &AutoExtractSettings,
+    mark_downloads: bool,
     after_open: impl FnOnce(),
 ) -> Result<ExtractionSummary, String> {
     let format = detect_archive_format(archive_path)
@@ -622,7 +633,10 @@ pub(crate) fn extract_archive_after_open(
         parent_handles.extend(handles);
     }
 
-    let mut state = ExtractState::default();
+    let mut state = ExtractState {
+        skip_download_mark: !mark_downloads,
+        ..Default::default()
+    };
     let overwrite = settings.overwrite_existing;
     match format {
         ArchiveFormat::Zip => extract_zip(&file, &target, overwrite, &mut state)?,

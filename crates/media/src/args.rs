@@ -19,6 +19,9 @@ const YTDLP_FLAGS: &[&str] = &[
     "--force-ipv4",
     "--no-exec",
     "--no-warnings",
+    "--js-runtimes",
+    "--no-js-runtimes",
+    "--skip-download",
     "--dump-single-json",
     "--no-playlist",
     "--yes-playlist",
@@ -34,6 +37,9 @@ const YTDLP_FLAGS: &[&str] = &[
     "--newline",
     "--progress",
     "--progress-template",
+    "--retries",
+    "--fragment-retries",
+    "--concurrent-fragments",
     "--write-subs",
     "--write-auto-subs",
     "--sub-langs",
@@ -72,10 +78,16 @@ const FFMPEG_FLAGS: &[&str] = &[
     "-map",
     "-c",
     "-c:v",
+    "-c:V",
     "-c:a",
     "-c:s",
     "-b:a",
     "-compression_level",
+    "-q:a",
+    "-ss",
+    "-t",
+    "-map_chapters",
+    "-map_metadata",
     "-id3v2_version",
     "-metadata",
     "-movflags",
@@ -118,13 +130,18 @@ pub fn validate_ytdlp_flag(flag: &str) -> Result<(), MediaError> {
 }
 
 pub fn validate_ffmpeg_flag(flag: &str) -> Result<(), MediaError> {
-    let indexed = ["-disposition:v:", "-metadata:s:s:", "-c:s:"]
-        .iter()
-        .any(|prefix| {
-            flag.strip_prefix(prefix).is_some_and(|index| {
-                index.parse::<u32>().is_ok() && index.bytes().all(|b| b.is_ascii_digit())
-            })
-        });
+    let indexed = [
+        "-disposition:v:",
+        "-metadata:s:s:",
+        "-metadata:s:t:",
+        "-c:s:",
+    ]
+    .iter()
+    .any(|prefix| {
+        flag.strip_prefix(prefix).is_some_and(|index| {
+            index.parse::<u32>().is_ok() && index.bytes().all(|b| b.is_ascii_digit())
+        })
+    });
     if FFMPEG_FLAGS.contains(&flag) || indexed {
         Ok(())
     } else {
@@ -290,6 +307,39 @@ pub fn ensure_default_user_agent(headers: &HashMap<String, String>) -> HashMap<S
     headers
 }
 
+pub(crate) fn is_youtube_url(url: &str) -> bool {
+    let Ok(parsed) = validate_http_url(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+        .iter()
+        .any(|domain| {
+            host == *domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+        })
+}
+
+/// Injects the default desktop User-Agent unless the caller already set one or
+/// the target is YouTube (where overriding `User-Agent` via `--add-header`
+/// breaks `yt-dlp`'s internal client spoofing and triggers 403/SABR stalls).
+pub fn ensure_default_user_agent_for_url(
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    if is_youtube_url(url) {
+        headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("user-agent"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    } else {
+        ensure_default_user_agent(headers)
+    }
+}
+
 pub(crate) fn is_http_403_error(error: &MediaError) -> bool {
     fn boundary(character: char) -> bool {
         !character.is_alphanumeric() && character != '_'
@@ -317,10 +367,10 @@ pub(crate) fn protect_ytdlp_error(
     let private_proxy = proxy
         .and_then(|raw| validate_http_url(raw).ok())
         .is_some_and(|url| !url.username().is_empty() || url.password().is_some());
-    if let (true, MediaError::ToolFailed { stderr, .. }) =
+    if let (true, MediaError::ToolFailed { tool, stderr, .. }) =
         (private_proxy || cookies_from_browser.is_some(), &mut error)
     {
-        *stderr = "yt-dlp failed while using private network credentials".into();
+        *stderr = format!("{tool} failed while using private network credentials");
     }
     error
 }
@@ -368,6 +418,48 @@ pub fn canonical_media_headers(
 }
 
 impl BuildYtDlpArgs {
+    pub fn js_runtime(mut self, runtime: &crate::jsruntime::JsRuntime) -> Result<Self, MediaError> {
+        self.flag("--no-js-runtimes");
+        self.option("--js-runtimes", runtime.argument()?);
+        Ok(self)
+    }
+
+    pub(crate) fn skip_download(mut self) -> Self {
+        self.flag("--skip-download");
+        self
+    }
+
+    pub(crate) fn audio_language(
+        mut self,
+        language: &str,
+        format: Option<&str>,
+        audio_only: bool,
+        max_height: Option<u32>,
+    ) -> Result<Self, MediaError> {
+        validate_subtitle_language(language)?;
+        let language = language.to_ascii_lowercase().replace('_', "-");
+        let filter = format!("[language^={language}]");
+        let height = max_height
+            .map(|n| format!("[height<={n}]"))
+            .unwrap_or_default();
+        let audio = format!("bestaudio{filter}");
+        let selector = match format {
+            Some(id) if !id.contains('/') => {
+                validate_format_id(id)?;
+                let video = id.split_once('+').map_or(id, |(video, _)| video);
+                if audio_only {
+                    format!("{id}{filter}/{audio}")
+                } else {
+                    format!("{video}{filter}/{video}[acodec=none]+{audio}/bestvideo{height}+{audio}/best{height}{filter}")
+                }
+            }
+            Some(id) => return Err(MediaError::argument("format ID with audio language", id)),
+            None if audio_only => format!("{audio}/best{filter}"),
+            None => format!("bestvideo{height}+{audio}/best{height}{filter}"),
+        };
+        self.option("-f", selector);
+        Ok(self)
+    }
     pub fn probe(playlist: bool) -> Self {
         let mut builder = Self::base();
         builder.flag("--dump-single-json");
@@ -404,6 +496,39 @@ impl BuildYtDlpArgs {
             builder.option("-o", DOWNLOAD_TEMPLATE);
         }
         builder
+    }
+
+    pub fn track_stream_progress(mut self) -> Self {
+        let stream_template = format!("{DOWNLOAD_PROGRESS_TEMPLATE}|1|1|%(info.format_id)s");
+        if let Some(index) = self
+            .args
+            .iter()
+            .position(|arg| arg == "--progress-template")
+        {
+            if let Some(slot) = self.args.get_mut(index + 1) {
+                if slot == DOWNLOAD_PROGRESS_TEMPLATE {
+                    *slot = stream_template.into();
+                }
+            }
+        } else {
+            self.option("--progress-template", stream_template);
+        }
+        self
+    }
+
+    pub fn retries(mut self, count: u32) -> Self {
+        self.option("--retries", count.to_string());
+        self
+    }
+
+    pub fn fragment_retries(mut self, count: u32) -> Self {
+        self.option("--fragment-retries", count.to_string());
+        self
+    }
+
+    pub fn concurrent_fragments(mut self, count: u32) -> Self {
+        self.option("--concurrent-fragments", count.to_string());
+        self
     }
 
     pub fn force_ipv4(mut self) -> Self {
@@ -615,6 +740,12 @@ impl BuildYtDlpArgs {
         Ok(self)
     }
 
+    pub(crate) fn fractional_sections(mut self, start: f64, end: f64) -> Result<Self, MediaError> {
+        validate_clip(start, end)?;
+        self.option("--download-sections", format!("*{start:.6}-{end:.6}"));
+        Ok(self)
+    }
+
     pub fn build(mut self, url: &str) -> Result<Vec<OsString>, MediaError> {
         let url = validate_http_url(url)?;
         self.flag("--");
@@ -651,6 +782,21 @@ impl BuildYtDlpArgs {
         self.args.push(flag.into());
         self.args.push(value.into());
     }
+}
+
+pub(crate) fn validate_clip(start: f64, end: f64) -> Result<(), MediaError> {
+    if start.is_finite()
+        && end.is_finite()
+        && start >= 0.0
+        && end - start >= 0.000_001
+        && end <= i64::MAX as f64 / 1_000_000.0
+    {
+        return Ok(());
+    }
+    Err(MediaError::argument(
+        "clip range",
+        "expected finite, nonnegative bounds with start before end",
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -714,6 +860,38 @@ impl BuildFfmpegArgs {
         // Force a standalone demuxer. Disguised playlists cannot select a
         // demuxer that opens additional URLs.
         self.input_with_demuxer(path, false)
+    }
+
+    pub(crate) fn chapter_input(&mut self, path: &Path) -> Result<(), MediaError> {
+        self.option("-f", "ffmetadata");
+        self.option("-i", sidecar_path(path)?);
+        Ok(())
+    }
+
+    pub(crate) fn cover_art(
+        &mut self,
+        path: &Path,
+        container: MediaContainer,
+    ) -> Result<(), MediaError> {
+        let mime = match extension(path).as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            _ => {
+                return Err(MediaError::argument(
+                    "cover art input",
+                    path.to_string_lossy(),
+                ))
+            }
+        };
+        if container == MediaContainer::Mkv {
+            // Only this validated local image may be passed to FFmpeg as an attachment.
+            let cover = sidecar_path(path)?;
+            self.args.extend([OsString::from("-attach"), cover.into()]);
+            self.option("-metadata:s:t:0", format!("mimetype={mime}"));
+            Ok(())
+        } else {
+            self.input(path)
+        }
     }
 
     pub(crate) fn input_with_demuxer(
@@ -1266,6 +1444,32 @@ mod tests {
     }
 
     #[test]
+    fn mkv_cover_art_only_attaches_local_images() {
+        for (path, mime) in [
+            ("cover.PNG", "image/png"),
+            ("front cover.jpeg", "image/jpeg"),
+        ] {
+            let mut builder = BuildFfmpegArgs::new();
+            builder
+                .cover_art(Path::new(path), MediaContainer::Mkv)
+                .unwrap();
+            let args = builder
+                .build(Path::new("out.mkv"), MediaContainer::Mkv)
+                .unwrap();
+            let tag = format!("mimetype={mime}");
+            assert!(args
+                .windows(4)
+                .any(|args| args == ["-attach", path, "-metadata:s:t:0", &tag]));
+        }
+        for path in ["../cover.jpg", "file:cover.png", "notes.txt"] {
+            let mut builder = BuildFfmpegArgs::new();
+            assert!(builder
+                .cover_art(Path::new(path), MediaContainer::Mkv)
+                .is_err());
+        }
+    }
+
+    #[test]
     fn ffmpeg_uses_fixed_demuxer_filter_and_muxer() {
         let filename = "Café & Crème [4K 60fps].mp4";
         let args = BuildFfmpegArgs::new()
@@ -1284,5 +1488,90 @@ mod tests {
         );
         #[cfg(windows)]
         assert!(validate_local_path(Path::new(r"\\?\C:\Downloads\ملف_تجريبي.mp4")).is_ok());
+    }
+
+    #[test]
+    fn download_emits_retry_concurrency_and_single_video_stream_progress_flags() {
+        for flag in ["--retries", "--fragment-retries", "--concurrent-fragments"] {
+            validate_ytdlp_flag(flag).unwrap();
+        }
+        for playlist in [false, true] {
+            let mut builder = BuildYtDlpArgs::download(playlist)
+                .retries(10)
+                .fragment_retries(10)
+                .concurrent_fragments(4);
+            if !playlist {
+                builder = builder.track_stream_progress();
+            }
+            let args = builder
+                .build("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+                .unwrap();
+            for (flag, value) in [
+                ("--retries", "10"),
+                ("--fragment-retries", "10"),
+                ("--concurrent-fragments", "4"),
+            ] {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value),
+                    "missing {flag} {value} for playlist={playlist}"
+                );
+            }
+            let template = args
+                .windows(2)
+                .find(|pair| pair[0] == "--progress-template")
+                .unwrap()[1]
+                .to_str()
+                .unwrap();
+            if playlist {
+                assert!(template.ends_with("|%(autonumber)s|%(info.n_entries)s|%(info.format_id)s"));
+            } else {
+                assert!(template.ends_with("|1|1|%(info.format_id)s"));
+            }
+        }
+    }
+
+    #[test]
+    fn default_user_agent_is_skipped_for_youtube_hosts_only() {
+        let empty = HashMap::new();
+        for yt_url in [
+            "https://youtube.com/watch?v=abc",
+            "https://www.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://youtu.be/abc",
+            "https://WWW.YOUTUBE.COM./watch?v=abc",
+        ] {
+            let headers = ensure_default_user_agent_for_url(yt_url, &empty);
+            assert!(
+                !headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("user-agent")),
+                "should not inject default UA for {yt_url}"
+            );
+        }
+
+        let custom = HashMap::from([
+            ("uSeR-aGeNt".into(), "CustomUA/1.0".into()),
+            ("Accept-Language".into(), "en".into()),
+        ]);
+        assert_eq!(
+            ensure_default_user_agent_for_url("https://www.youtube.com/watch?v=abc", &custom),
+            HashMap::from([("Accept-Language".into(), "en".into())])
+        );
+
+        for other_url in [
+            "https://example.com/video",
+            "https://notyoutube.com/watch?v=abc",
+            "https://youtube.com.evil.example/watch?v=abc",
+        ] {
+            let headers = ensure_default_user_agent_for_url(other_url, &empty);
+            assert!(
+                headers
+                    .get("User-Agent")
+                    .is_some_and(|ua| ua.contains("Chrome/131")),
+                "should inject default UA for {other_url}"
+            );
+        }
     }
 }

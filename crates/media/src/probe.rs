@@ -7,16 +7,17 @@ use std::{
 
 use serde_json::Value;
 use slipstream_protocol::{
-    sanitize_title_to_filename, validate_http_url, AudioPreset, AudioTrackKind, MediaContainer,
-    MediaFormatOption, MediaProbeResult, NativeBridgeResponse, PlaylistEntry, SubtitleTrack,
-    MAX_NATIVE_MESSAGE_BYTES,
+    sanitize_title_to_filename, validate_http_url, AppSettings, AudioPreset, AudioTrackKind,
+    MediaAudioTrack, MediaContainer, MediaFormatOption, MediaProbeResult, NativeBridgeResponse,
+    PlaylistEntry, SubtitleTrack, MAX_NATIVE_MESSAGE_BYTES,
 };
 
 use crate::{
     args::{
-        ensure_default_user_agent, is_http_403_error, validate_format_id,
+        ensure_default_user_agent_for_url, is_http_403_error, is_youtube_url, validate_format_id,
         validate_subtitle_language,
     },
+    autoupdate::{retry_stale, HelperKind, HelperStore},
     toolchain::{capture, command},
     BuildYtDlpArgs, MediaError, MediaToolchain, ResolvedBinary,
 };
@@ -46,7 +47,110 @@ pub async fn probe_url(
     url: &str,
     options: ProbeOptions,
 ) -> Result<MediaProbeResult, MediaError> {
-    probe_url_with_binary(tools.require_ytdlp()?, url, options).await
+    let (active, leases) = tools.for_job().await?;
+    let previous = active.require_ytdlp()?.clone();
+    let (runtime, _node) = if is_youtube_url(url) {
+        active.js_runtime(true).await
+    } else {
+        (None, None)
+    };
+    let runtime = runtime.as_ref();
+    let probe_options = &options;
+    retry_stale(
+        (previous.clone(), leases),
+        |(binary, leases)| async move {
+            let _leases = leases;
+            probe_with_runtime(&binary, url, probe_options, runtime).await
+        },
+        async {
+            Ok(tools
+                .update_ytdlp(&previous)
+                .await?
+                .map(|lease| (lease.resolved(), vec![lease])))
+        },
+    )
+    .await
+    .map_err(|error| {
+        crate::args::protect_ytdlp_error(
+            error,
+            options.proxy.as_deref(),
+            options.cookies_from_browser.as_deref(),
+        )
+    })
+}
+
+/// Probe with the application's managed extractor and runtime settings.
+pub async fn probe_url_with_helpers(
+    fallback: Option<&ResolvedBinary>,
+    url: &str,
+    options: ProbeOptions,
+    settings: &AppSettings,
+    store: Option<&HelperStore>,
+) -> Result<MediaProbeResult, MediaError> {
+    let auto_update = settings.media_power.auto_update_helpers;
+    let store_for_ytdlp = store.filter(|_| settings.ytdlp_path.is_none());
+    let lease = if let Some(store) = store_for_ytdlp {
+        let installed = store.acquire(HelperKind::YtDlp).await?;
+        if installed.is_none() && fallback.is_none() && auto_update {
+            store.ensure(HelperKind::YtDlp, true).await?
+        } else {
+            installed
+        }
+    } else {
+        None
+    };
+    let active = lease
+        .as_ref()
+        .map(|lease| lease.resolved())
+        .or_else(|| fallback.cloned())
+        .ok_or(MediaError::MissingTool { tool: "yt-dlp" })?;
+    let previous = active.version.clone();
+    let previous_path = active.path.clone();
+    let (runtime, _node) = if is_youtube_url(url) {
+        crate::toolchain::resolve_js_runtime(
+            settings
+                .media_power
+                .js_runtime_path
+                .as_deref()
+                .map(std::path::Path::new),
+            store,
+            auto_update,
+        )
+        .await
+    } else {
+        (None, None)
+    };
+    let runtime = runtime.as_ref();
+    let probe_options = &options;
+    retry_stale(
+        (active, lease),
+        |(binary, lease)| async move {
+            let _lease = lease;
+            probe_with_runtime(&binary, url, probe_options, runtime).await
+        },
+        async {
+            let Some(store) = store_for_ytdlp.filter(|_| auto_update) else {
+                return Ok(None);
+            };
+            Ok(store
+                .ensure_newer_than(HelperKind::YtDlp, true, Some(&previous))
+                .await?
+                .filter(|lease| {
+                    lease.path() != previous_path
+                        && lease.version().trim_start_matches('v')
+                            != previous.trim_start_matches('v')
+                })
+                .map(|lease| (lease.resolved(), Some(lease))))
+        },
+    )
+    .await
+    .map_err(|error| {
+        crate::args::protect_ytdlp_error(
+            error,
+            options.proxy.as_deref(),
+            options.cookies_from_browser.as_deref(),
+        )
+    })
 }
 
 /// Probes media using a discovered yt-dlp binary.
@@ -55,8 +159,52 @@ pub async fn probe_url_with_binary(
     url: &str,
     options: ProbeOptions,
 ) -> Result<MediaProbeResult, MediaError> {
-    let effective_headers = ensure_default_user_agent(&options.headers);
-    let mut builder = BuildYtDlpArgs::probe(options.playlist).headers(&effective_headers)?;
+    probe_url_with_runtime_path(binary, url, options, None).await
+}
+
+pub async fn probe_url_with_runtime_path(
+    binary: &ResolvedBinary,
+    url: &str,
+    options: ProbeOptions,
+    custom: Option<&std::path::Path>,
+) -> Result<MediaProbeResult, MediaError> {
+    let runtime = if is_youtube_url(url) {
+        crate::jsruntime::discover(custom, None).await
+    } else {
+        None
+    };
+    probe_with_runtime(binary, url, &options, runtime.as_ref())
+        .await
+        .map_err(|error| {
+            crate::args::protect_ytdlp_error(
+                error,
+                options.proxy.as_deref(),
+                options.cookies_from_browser.as_deref(),
+            )
+        })
+}
+
+pub(crate) fn probe_builder(
+    url: &str,
+    options: &ProbeOptions,
+    runtime: Option<&crate::jsruntime::JsRuntime>,
+) -> Result<BuildYtDlpArgs, MediaError> {
+    apply_probe_options(
+        BuildYtDlpArgs::probe(options.playlist),
+        url,
+        options,
+        runtime,
+    )
+}
+
+pub(crate) fn apply_probe_options(
+    builder: BuildYtDlpArgs,
+    url: &str,
+    options: &ProbeOptions,
+    runtime: Option<&crate::jsruntime::JsRuntime>,
+) -> Result<BuildYtDlpArgs, MediaError> {
+    let effective_headers = ensure_default_user_agent_for_url(url, &options.headers);
+    let mut builder = builder.headers(&effective_headers)?;
     if let Some(proxy) = &options.proxy {
         builder = builder.proxy(proxy)?;
     }
@@ -66,33 +214,71 @@ pub async fn probe_url_with_binary(
     if let Some(dir) = &options.cache_dir {
         builder = builder.cache_dir(dir)?;
     }
-    let run_probe = |args| {
-        let mut cmd = command(&binary.path, "yt-dlp");
-        cmd.args(args);
-        capture(
-            cmd,
-            &binary.path,
-            "yt-dlp",
-            Duration::from_secs(90),
-            32 * 1024 * 1024,
-        )
-    };
-    let output = match run_probe(builder.clone().build(url)?).await {
-        Err(err) if is_http_403_error(&err) => run_probe(builder.force_ipv4().build(url)?).await,
+    if let Some(runtime) = runtime {
+        builder = builder.js_runtime(runtime)?;
+    }
+    Ok(builder)
+}
+
+pub(crate) async fn run_probe(
+    binary: &ResolvedBinary,
+    builder: BuildYtDlpArgs,
+    url: &str,
+) -> Result<Vec<u8>, MediaError> {
+    let mut cmd = command(&binary.path, "yt-dlp");
+    cmd.args(builder.build(url)?);
+    capture(
+        cmd,
+        &binary.path,
+        "yt-dlp",
+        Duration::from_secs(90),
+        32 * 1024 * 1024,
+    )
+    .await
+}
+
+pub(crate) async fn probe_with_runtime(
+    binary: &ResolvedBinary,
+    url: &str,
+    options: &ProbeOptions,
+    runtime: Option<&crate::jsruntime::JsRuntime>,
+) -> Result<MediaProbeResult, MediaError> {
+    let builder = probe_builder(url, options, runtime)?;
+    let youtube_needs_runtime = is_youtube_url(url) && runtime.is_none();
+    let output = match run_probe(binary, builder.clone(), url).await {
+        Err(err) if is_http_403_error(&err) => run_probe(binary, builder.force_ipv4(), url).await,
         result => result,
     }
-    .map_err(|error| {
-        crate::args::protect_ytdlp_error(
-            error,
-            options.proxy.as_deref(),
-            options.cookies_from_browser.as_deref(),
-        )
-    })?;
+    .map_err(|error| runtime_diagnostic(error, youtube_needs_runtime))?;
     let json = std::str::from_utf8(&output).map_err(|_| MediaError::InvalidToolOutput {
         tool: "yt-dlp",
         kind: "UTF-8 JSON",
     })?;
-    parse_ytdlp_probe_json(json, url)
+    let mut probe = parse_ytdlp_probe_json(json, url)?;
+    if youtube_needs_runtime {
+        probe.runtime_diagnostic = Some(crate::jsruntime::YOUTUBE_RUNTIME_DIAGNOSTIC.into());
+    }
+    Ok(probe)
+}
+
+pub(crate) fn runtime_diagnostic(mut error: MediaError, missing: bool) -> MediaError {
+    if let (
+        true,
+        MediaError::ToolFailed {
+            tool: "yt-dlp",
+            stderr,
+            ..
+        },
+    ) = (missing, &mut error)
+    {
+        if crate::autoupdate::is_likely_stale_extractor_error(stderr)
+            || stderr.to_ascii_lowercase().contains("javascript runtime")
+        {
+            stderr.push('\n');
+            stderr.push_str(crate::jsruntime::YOUTUBE_RUNTIME_DIAGNOSTIC);
+        }
+    }
+    error
 }
 
 pub fn parse_ytdlp_probe_json(
@@ -149,7 +335,37 @@ pub fn parse_ytdlp_probe_json(
     if formats.is_empty() && !is_playlist {
         formats.extend(parse_format(&value));
     }
-    let mut formats = rank_formats(formats);
+    let has_direct_http_formats = !formats.is_empty()
+        && std::iter::once(&value)
+            .chain(value["formats"].as_array().into_iter().flatten())
+            .any(|format| crate::stream_downloader::direct_http_url(format).is_some());
+    let mut audio_tracks = Vec::new();
+    let mut seen_tracks = HashSet::new();
+    let mut ranked = rank_formats(formats);
+    for format in &ranked {
+        if let Some(language) = format.language.as_ref().filter(|_| format.option.has_audio) {
+            let kind = format.option.audio_track_kind;
+            if seen_tracks.insert((language.clone(), kind)) && audio_tracks.len() < MAX_FORMATS {
+                audio_tracks.push(MediaAudioTrack {
+                    language: language.clone(),
+                    format_id: format.option.format_id.clone(),
+                    kind,
+                });
+            }
+        }
+    }
+    let compatible = compatible_preset(&ranked);
+    let mut formats: Vec<_> = ranked.drain(..).map(|format| format.option).collect();
+    if let Some(option) = compatible {
+        if let Some(existing) = formats
+            .iter_mut()
+            .find(|existing| existing.format_id == option.format_id)
+        {
+            *existing = option;
+        } else {
+            formats.insert(1, option);
+        }
+    }
     if formats.len() > MAX_FORMATS
         && !formats[..MAX_FORMATS]
             .iter()
@@ -193,6 +409,7 @@ pub fn parse_ytdlp_probe_json(
 
     let mut response = NativeBridgeResponse::MediaProbed {
         probe: MediaProbeResult {
+            has_direct_http_formats,
             title: value["title"]
                 .as_str()
                 .map(str::trim)
@@ -219,6 +436,8 @@ pub fn parse_ytdlp_probe_json(
             playlist_items,
             formats,
             subtitles,
+            audio_tracks,
+            runtime_diagnostic: None,
         },
     };
     let mut size = serde_json::to_vec(&response)?.len();
@@ -364,15 +583,28 @@ struct ProbedFormat {
     is_hls: bool,
     is_drc: bool,
     exact_size: bool,
+    hdr: bool,
+    sdr: bool,
 }
 
 impl ProbedFormat {
-    fn video_key(&self) -> (Option<u32>, Option<u32>, Option<String>, bool) {
+    fn video_key(
+        &self,
+    ) -> (
+        Option<u32>,
+        Option<u32>,
+        Option<String>,
+        bool,
+        bool,
+        Option<String>,
+    ) {
         (
             self.option.height,
             fps_bucket(self.option.fps),
             self.option.video_codec.clone(),
             self.option.has_audio,
+            self.hdr,
+            self.language.clone(),
         )
     }
 
@@ -401,7 +633,7 @@ impl ProbedFormat {
     }
 }
 
-fn rank_formats(mut formats: Vec<ProbedFormat>) -> Vec<MediaFormatOption> {
+fn rank_formats(mut formats: Vec<ProbedFormat>) -> Vec<ProbedFormat> {
     let direct_video: HashSet<_> = formats
         .iter()
         .filter(|f| f.is_direct && f.option.has_video)
@@ -468,7 +700,67 @@ fn rank_formats(mut formats: Vec<ProbedFormat>) -> Vec<MediaFormatOption> {
             .then_with(|| video_b.has_audio.cmp(&video_a.has_audio))
             .then_with(|| video_b.filesize_bytes.cmp(&video_a.filesize_bytes))
     });
-    formats.into_iter().map(|f| f.option).collect()
+    let hdr_heights: HashSet<_> = formats
+        .iter()
+        .filter(|format| format.hdr)
+        .filter_map(|format| format.option.height)
+        .collect();
+    for format in &mut formats {
+        if format.hdr {
+            format.option.label.push_str(" · HDR");
+        } else if format.sdr
+            || format
+                .option
+                .height
+                .is_some_and(|height| hdr_heights.contains(&height))
+        {
+            format.option.label.push_str(" · SDR");
+        }
+        if let Some(bytes) = format.option.filesize_bytes.filter(|_| !format.exact_size) {
+            format
+                .option
+                .label
+                .push_str(&format!(" · ~{:.1} MiB", bytes as f64 / 1_048_576.0));
+        }
+    }
+    formats
+}
+
+fn compatible_preset(formats: &[ProbedFormat]) -> Option<MediaFormatOption> {
+    let best = formats.iter().find(|format| format.option.has_video)?;
+    let h264 = |format: &ProbedFormat| format.option.video_codec.as_deref() == Some("H.264");
+    let aac = |format: &ProbedFormat| format.option.audio_codec.as_deref() == Some("AAC");
+    let audio = formats
+        .iter()
+        .find(|format| format.option.is_audio_only && aac(format));
+    if h264(best)
+        && (aac(best)
+            || (!best.option.has_audio
+                && formats
+                    .iter()
+                    .find(|format| format.option.is_audio_only)
+                    .is_some_and(aac)))
+    {
+        return None;
+    }
+    let video = formats.iter().find(|format| {
+        h264(format) && (aac(format) || !format.option.has_audio && audio.is_some())
+    })?;
+    let mut option = video.option.clone();
+    option.label = "Most compatible (H.264 + AAC)".into();
+    option.container = "MP4".into();
+    if !option.has_audio {
+        let audio = &audio?.option;
+        option.format_id = format!("{}+{}", option.format_id, audio.format_id);
+        validate_format_id(&option.format_id).ok()?;
+        option.filesize_bytes = option
+            .filesize_bytes
+            .zip(audio.filesize_bytes)
+            .and_then(|(video, audio)| video.checked_add(audio));
+        option.audio_codec = Some("AAC".into());
+        option.has_audio = true;
+    }
+    Some(option)
 }
 
 fn parse_format(value: &Value) -> Option<ProbedFormat> {
@@ -526,10 +818,15 @@ fn parse_format(value: &Value) -> Option<ProbedFormat> {
         .map(container_name)
         .unwrap_or_default();
     let mut label = if has_video {
-        quality_label(height, fps).unwrap_or_else(|| "Video".to_owned())
+        height.map_or_else(|| "Video".to_owned(), |height| format!("{height}p"))
     } else {
         "Audio".to_owned()
     };
+    if let Some(fps) = fps.filter(|_| has_video && height.is_some()) {
+        if fps.round() >= 50.0 {
+            label.push_str(&fps.round().to_string());
+        }
+    }
     for tag in [&video_codec, &audio_codec].into_iter().flatten() {
         label.push_str(" · ");
         label.push_str(tag);
@@ -538,10 +835,13 @@ fn parse_format(value: &Value) -> Option<ProbedFormat> {
         label.push_str(" · ");
         label.push_str(&container);
     }
+    if let Some(fps) = fps.filter(|fps| has_video && (height.is_none() || fps.round() < 50.0)) {
+        label.push_str(&format!(" · {} fps", fps.round()));
+    }
     let language = value["language"]
         .as_str()
         .map(str::trim)
-        .filter(|lang| !has_video && validate_subtitle_language(lang).is_ok())
+        .filter(|lang| has_audio && validate_subtitle_language(lang).is_ok())
         .map(|lang| lang.to_ascii_lowercase().replace('_', "-"));
     if let Some(lang) = &language {
         label.push_str(" · ");
@@ -551,6 +851,20 @@ fn parse_format(value: &Value) -> Option<ProbedFormat> {
         .as_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let hdr = has_video
+        && (note.contains("hdr")
+            || value["dynamic_range"].as_str().is_some_and(|range| {
+                let range = range.to_ascii_lowercase();
+                range.starts_with("hdr")
+                    || matches!(range.as_str(), "hlg" | "pq" | "dv" | "dolby vision")
+            }));
+    let sdr = has_video
+        && (note
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("sdr"))
+            || value["dynamic_range"]
+                .as_str()
+                .is_some_and(|range| range.eq_ignore_ascii_case("sdr")));
     let is_drc = !has_video && format_id.split('-').any(|part| part == "drc");
     let preference = value["language_preference"].as_f64().unwrap_or_default();
     let is_dubbed =
@@ -590,6 +904,8 @@ fn parse_format(value: &Value) -> Option<ProbedFormat> {
         is_hls,
         is_drc,
         exact_size: exact.is_some(),
+        hdr,
+        sdr,
         option: MediaFormatOption {
             format_id: format_id.into(),
             label,
@@ -725,10 +1041,15 @@ pub struct AudioPresetRecommendation {
 pub fn audio_preset_recommendations(probe: &MediaProbeResult) -> Vec<AudioPresetRecommendation> {
     use AudioPreset::*;
     [
+        (Original, "Original", MediaContainer::M4a, ""),
+        (Mp3Vbr, "MP3 VBR", MediaContainer::Mp3, "MP3"),
         (Mp3_320, "MP3 320 kbps", MediaContainer::Mp3, "MP3"),
-        (M4aAac, "M4A (AAC)", MediaContainer::M4a, "AAC"),
+        (Mp3_256, "MP3 256 kbps", MediaContainer::Mp3, "MP3"),
+        (Mp3_192, "MP3 192 kbps", MediaContainer::Mp3, "MP3"),
+        (Mp3_128, "MP3 128 kbps", MediaContainer::Mp3, "MP3"),
         (Opus, "Opus", MediaContainer::Opus, "Opus"),
         (Flac, "FLAC", MediaContainer::Flac, "FLAC"),
+        (M4aAac, "M4A (AAC)", MediaContainer::M4a, "AAC"),
         (Wav, "WAV", MediaContainer::Wav, "PCM"),
     ]
     .into_iter()
@@ -747,7 +1068,18 @@ pub fn audio_preset_recommendations(probe: &MediaProbeResult) -> Vec<AudioPreset
         AudioPresetRecommendation {
             preset,
             label,
-            container,
+            container: if preset == Original {
+                source.map_or(container, |format| match format.audio_codec.as_deref() {
+                    Some("Opus") => MediaContainer::Opus,
+                    Some("MP3") => MediaContainer::Mp3,
+                    Some("FLAC") => MediaContainer::Flac,
+                    Some("AAC") => MediaContainer::M4a,
+                    Some("PCM") => MediaContainer::Wav,
+                    _ => MediaContainer::Mkv,
+                })
+            } else {
+                container
+            },
             source_format_id: source.map(|format| format.format_id.clone()),
         }
     })
@@ -758,6 +1090,22 @@ pub fn audio_preset_recommendations(probe: &MediaProbeResult) -> Vec<AudioPreset
 mod tests {
     use super::*;
     use crate::{test_support::RetryTool, ToolchainConfig};
+
+    #[test]
+    fn identifies_hdr_and_sdr_in_format_labels() {
+        let probe = parse_ytdlp_probe_json(r#"{"formats":[
+            {"format_id":"hdr","height":1080,"fps":30,"vcodec":"av01","ext":"mp4","dynamic_range":"HDR10"},
+            {"format_id":"sdr","height":1080,"fps":24,"vcodec":"avc1","ext":"mp4","dynamic_range":"SDR"}
+        ]}"#, URL).unwrap();
+        assert_eq!(
+            pick_format_option(&probe, "hdr").unwrap().label,
+            "1080p · AV1 · MP4 · 30 fps · HDR"
+        );
+        assert_eq!(
+            pick_format_option(&probe, "sdr").unwrap().label,
+            "1080p · H.264 · MP4 · 24 fps · SDR"
+        );
+    }
 
     const URL: &str = "https://example.com/watch?v=[123]&t=%32";
 
@@ -780,13 +1128,19 @@ mod tests {
             ("probe-retry", "default\nipv4\n"),
             ("probe-always-forbidden", "default\nipv4\n"),
             ("probe-custom", "default\n"),
+            ("probe-youtube", "default\n"),
         ] {
             if case == "probe-custom" {
                 options
                     .headers
                     .insert("uSeR-aGeNt".into(), "Fixture browser".into());
             }
-            let url = format!("https://example.com/{case}");
+            let host = if case == "probe-youtube" {
+                "www.youtube.com"
+            } else {
+                "example.com"
+            };
+            let url = format!("https://{host}/{case}");
             let result = probe_url_with_binary(&binary, &url, options.clone()).await;
             if case == "probe-always-forbidden" {
                 assert!(is_http_403_error(&result.unwrap_err()));
@@ -988,7 +1342,7 @@ mod tests {
         let probe = parse_ytdlp_probe_json(r#"{"formats":[
             {"format_id":"233","protocol":"m3u8","vcodec":"none","acodec":"unknown","ext":"mp4"},
             {"format_id":"234","protocol":"m3u8_native","vcodec":"none","acodec":null,"ext":"mp4"},
-            {"format_id":"140","protocol":"https","vcodec":"none","acodec":"aac","ext":"m4a","filesize":100,"abr":128},
+            {"format_id":"140","protocol":"https","url":"https://example.com/audio.m4a","vcodec":"none","acodec":"aac","ext":"m4a","filesize":100,"abr":128},
             {"format_id":"140-drc","protocol":"https","vcodec":"none","acodec":"aac","ext":"m4a","filesize":200,"abr":160},
             {"format_id":"140-hls","protocol":"m3u8","vcodec":"none","acodec":"aac","ext":"m4a","filesize":300,"abr":300},
             {"format_id":"249","protocol":"https","vcodec":"none","acodec":"opus","ext":"webm","filesize":400,"abr":50},
@@ -998,6 +1352,7 @@ mod tests {
         ]}"#, URL).unwrap();
         let ids: Vec<_> = probe.formats.iter().map(|f| f.format_id.as_str()).collect();
         assert_eq!(ids, ["251", "140", "flac-drc"]);
+        assert!(probe.has_direct_http_formats);
         assert_eq!(probe.formats[0].bitrate_kbps, Some(160.0));
 
         let hls = parse_ytdlp_probe_json(r#"{"formats":[
@@ -1008,6 +1363,7 @@ mod tests {
         ]}"#, URL).unwrap();
         let ids: Vec<_> = hls.formats.iter().map(|f| f.format_id.as_str()).collect();
         assert_eq!(ids, ["high", "medium", "audio"]);
+        assert!(!hls.has_direct_http_formats);
         assert!(hls.formats[2].is_audio_only);
     }
 
@@ -1071,7 +1427,19 @@ mod tests {
             probe.thumbnail_url.as_deref(),
             Some("https://example.com/img?a=1&b=2")
         );
-        assert_eq!(probe.formats.len(), 13);
+        assert_eq!(probe.formats.len(), 14);
+        let compatible = &probe.formats[1];
+        assert_eq!(compatible.label, "Most compatible (H.264 + AAC)");
+        assert_eq!(compatible.format_id, "299+140");
+        assert_eq!(compatible.container, "MP4");
+        assert_eq!(
+            probe
+                .formats
+                .iter()
+                .filter(|format| format.format_id == compatible.format_id)
+                .count(),
+            1
+        );
         assert_eq!(probe.formats[0].label, "2160p60 · AV1 · WebM");
         assert_eq!(probe.formats[0].filesize_bytes, Some(5000));
         let video = pick_format_option(&probe, "18").unwrap();
@@ -1111,15 +1479,20 @@ mod tests {
         assert_eq!(
             audio.iter().map(|option| option.preset).collect::<Vec<_>>(),
             [
+                AudioPreset::Original,
+                AudioPreset::Mp3Vbr,
                 AudioPreset::Mp3_320,
-                AudioPreset::M4aAac,
+                AudioPreset::Mp3_256,
+                AudioPreset::Mp3_192,
+                AudioPreset::Mp3_128,
                 AudioPreset::Opus,
                 AudioPreset::Flac,
+                AudioPreset::M4aAac,
                 AudioPreset::Wav
             ]
         );
-        assert_eq!(audio[1].source_format_id.as_deref(), Some("140"));
-        assert_eq!(audio[2].source_format_id.as_deref(), Some("251"));
+        assert_eq!(audio[8].source_format_id.as_deref(), Some("140"));
+        assert_eq!(audio[6].source_format_id.as_deref(), Some("251"));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
+    future::Future,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
 };
 
 use slipstream_protocol::{
@@ -17,9 +19,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod direct;
+
 use crate::{
     args::{
-        container_extension, ensure_default_user_agent, extension, is_http_403_error,
+        container_extension, ensure_default_user_agent_for_url, extension, is_http_403_error,
         local_demuxer, sidecar_path, validate_filename, validate_local_path,
         validate_subtitle_language, DOWNLOAD_PROGRESS_PREFIX,
     },
@@ -37,6 +41,7 @@ pub enum MediaProgressEvent {
         playlist_count: Option<u32>,
     },
     Downloading(DownloadProgress),
+    DirectDownloading(DownloadProgress),
     PlaylistDownloading {
         progress: DownloadProgress,
         /// Download ordinal across the whole yt-dlp invocation.
@@ -57,7 +62,9 @@ impl MediaProgressEvent {
     pub fn transfer_status(&self) -> TransferStatus {
         match self {
             Self::Probing | Self::Probed { .. } => TransferStatus::Probing,
-            Self::Downloading(_) | Self::PlaylistDownloading { .. } => TransferStatus::Active,
+            Self::Downloading(_)
+            | Self::DirectDownloading(_)
+            | Self::PlaylistDownloading { .. } => TransferStatus::Active,
             Self::Remuxing(_) => TransferStatus::Remuxing,
             Self::Completed { .. } => TransferStatus::Completed,
             Self::Failed { .. } => TransferStatus::Failed,
@@ -143,6 +150,8 @@ pub struct FfmpegProgress {
     pub total_bytes: Option<u64>,
     pub speed: Option<f32>,
     pub finished: bool,
+    /// Overall job percentage for direct downloads, including muxing.
+    pub combined_percent: Option<f32>,
 }
 
 impl FfmpegProgress {
@@ -225,6 +234,13 @@ pub struct DownloadOptions {
     pub embed_metadata: bool,
     pub clip_range: Option<(u64, u64)>,
     pub filename_template: String,
+    /// A private, job-owned directory retained across pause and resume.
+    pub stream_resume_dir: Option<PathBuf>,
+    pub stream_control: Option<crate::stream_downloader::MediaTransferControl>,
+    /// Publish gallery images directly in the job staging directory.
+    pub gallery_flat: bool,
+    /// Honor the desktop preference and Windows attachment policy.
+    pub skip_download_mark: bool,
 }
 
 /// Expand literal metadata placeholders into a safe filename stem.
@@ -307,19 +323,93 @@ impl MediaPipeline {
             .map(|outcome| outcome.paths)
     }
 
-    pub async fn download_with_summary(
+    pub fn download_with_summary<'a>(
+        &'a self,
+        request: &'a AddMediaDownloadRequest,
+        options: &'a DownloadOptions,
+        progress: Option<&'a Sender<MediaProgressEvent>>,
+    ) -> Pin<Box<dyn Future<Output = Result<DownloadOutcome, MediaError>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = if request.gallery {
+                self.download_gallery(request, options, progress).await
+            } else {
+                self.download_with_update(request, options, progress).await
+            };
+            let result = result.map_err(|error| {
+                crate::args::protect_ytdlp_error(
+                    error,
+                    options.proxy.as_deref(),
+                    options.cookies_from_browser.as_deref(),
+                )
+            });
+            emit_result(
+                progress,
+                result.as_ref().map(|outcome| outcome.paths.as_slice()),
+            )
+            .await;
+            result
+        })
+    }
+
+    async fn download_gallery(
         &self,
         request: &AddMediaDownloadRequest,
         options: &DownloadOptions,
         progress: Option<&Sender<MediaProgressEvent>>,
     ) -> Result<DownloadOutcome, MediaError> {
-        let result = self.download_inner(request, options, progress).await;
-        emit_result(
+        let save_dir = request
+            .save_dir
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(&self.default_save_dir);
+        let save_dir = canonical_save_dir(save_dir, self.create_save_dir).await?;
+        let (custom, store, auto_update) = self.tools.gallery_config();
+        let paths = crate::gallery::download(
+            &request.url,
+            &save_dir,
+            options,
+            custom,
+            store,
+            auto_update,
             progress,
-            result.as_ref().map(|outcome| outcome.paths.as_slice()),
         )
-        .await;
-        result
+        .await?;
+        Ok(DownloadOutcome {
+            paths,
+            completion_notice: None,
+        })
+    }
+
+    async fn download_with_update(
+        &self,
+        request: &AddMediaDownloadRequest,
+        options: &DownloadOptions,
+        progress: Option<&Sender<MediaProgressEvent>>,
+    ) -> Result<DownloadOutcome, MediaError> {
+        let (tools, leases) = self.tools.for_job().await?;
+        let previous = tools.require_ytdlp()?.clone();
+        crate::autoupdate::retry_stale(
+            (tools, leases, None),
+            |(tools, leases, updated)| async move {
+                let _leases = (leases, updated);
+                let mut pipeline = self.clone();
+                pipeline.tools = tools;
+                Box::pin(pipeline.download_inner(request, options, progress)).await
+            },
+            async {
+                if let Some(updated) = self.tools.update_ytdlp(&previous).await? {
+                    let (tools, _leases) = self.tools.for_job().await?;
+                    Ok(Some((
+                        tools.with_ytdlp(updated.resolved()),
+                        _leases,
+                        Some(updated),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await
     }
 
     pub async fn remux(
@@ -330,7 +420,7 @@ impl MediaPipeline {
         options: &LocalMediaOptions,
         progress: Option<&Sender<MediaProgressEvent>>,
     ) -> Result<PathBuf, MediaError> {
-        self.process_local(
+        Box::pin(self.process_local(
             LocalJob {
                 input,
                 filename,
@@ -338,7 +428,7 @@ impl MediaPipeline {
                 options,
             },
             progress,
-        )
+        ))
         .await
     }
 
@@ -350,15 +440,19 @@ impl MediaPipeline {
         options: &LocalMediaOptions,
         progress: Option<&Sender<MediaProgressEvent>>,
     ) -> Result<PathBuf, MediaError> {
-        self.process_local(
+        Box::pin(self.process_local(
             LocalJob {
                 input,
                 filename,
-                conversion: Conversion::Audio(preset),
+                conversion: if preset == AudioPreset::Original {
+                    Conversion::OriginalAudio(original_audio_container(input))
+                } else {
+                    Conversion::Audio(preset)
+                },
                 options,
             },
             progress,
-        )
+        ))
         .await
     }
 
@@ -378,7 +472,11 @@ impl MediaPipeline {
                 "output.{}",
                 container_extension(job.conversion.container())
             ));
-            self.convert(job.input, &output, job.conversion, job.options, progress)
+            let (tools, _leases) = self.tools.for_job().await?;
+            let mut active = self.clone();
+            active.tools = tools;
+            active
+                .convert(job.input, &output, job.conversion, job.options, progress)
                 .await?;
             stage
                 .publish(&[(output, destination)], job.options.source_url.as_deref())
@@ -405,6 +503,12 @@ impl MediaPipeline {
                 .is_some_and(|items| items.parse::<u32>().is_ok());
         let binary = self.tools.require_ytdlp()?;
         let preset = download_audio_preset(request)?;
+        let youtube = crate::args::is_youtube_url(&request.url);
+        let (runtime, _node) = if youtube {
+            self.tools.js_runtime(true).await
+        } else {
+            (None, None)
+        };
         let filename = prevalidate_download_filename(
             request.filename.as_deref(),
             preset,
@@ -418,9 +522,21 @@ impl MediaPipeline {
             ));
         }
         let mut builder = BuildYtDlpArgs::download(playlist)
+            .retries(10)
+            .fragment_retries(10)
+            .concurrent_fragments(4)
             .ffmpeg_location(&self.tools.ffmpeg().path)?
             .merge_output_format(request.target_container)
-            .headers(&ensure_default_user_agent(&request.headers))?;
+            .headers(&ensure_default_user_agent_for_url(
+                &request.url,
+                &request.headers,
+            ))?;
+        if let Some(runtime) = &runtime {
+            builder = builder.js_runtime(runtime)?;
+        }
+        if !playlist {
+            builder = builder.track_stream_progress();
+        }
         if let Some(dir) = &options.cache_dir {
             builder = builder.cache_dir(dir)?;
         }
@@ -436,19 +552,19 @@ impl MediaPipeline {
             &request.sponsorblock_categories
         };
         builder = builder.sponsorblock_remove(categories)?;
-        if options.embed_chapters {
+        if options.embed_chapters || request.embed_chapters {
             builder = builder.embed_chapters();
         }
         if options.split_chapters || request.split_chapters {
             builder = builder.split_chapters(playlist);
         }
-        if options.embed_thumbnail {
+        if (options.embed_thumbnail || request.embed_thumbnail) && preset.is_none() {
             builder = builder.embed_thumbnail();
         }
         if options.embed_metadata {
             builder = builder.add_metadata();
         }
-        let clip = match (request.clip_start_seconds, request.clip_end_seconds) {
+        let legacy_clip = match (request.clip_start_seconds, request.clip_end_seconds) {
             (Some(start), Some(end)) => Some((start, end)),
             (None, None) => options.clip_range,
             _ => {
@@ -458,25 +574,38 @@ impl MediaPipeline {
                 ))
             }
         };
-        if let Some((start, end)) = clip {
+        let (clip, fractional) = match (request.clip_start_sec, request.clip_end_sec) {
+            (Some(start), Some(end)) => (Some((start, end)), true),
+            (None, None) => (
+                legacy_clip.map(|(start, end)| (start as f64, end as f64)),
+                false,
+            ),
+            _ => {
+                return Err(MediaError::argument(
+                    "clip range",
+                    "start and end are required",
+                ))
+            }
+        };
+        if fractional {
+            let (start, end) = clip.expect("fractional clip bounds");
+            builder = builder.fractional_sections(start, end)?;
+        } else if let Some((start, end)) = legacy_clip {
             builder = builder.download_sections(start, end)?;
-        }
-        if let Some(format) = request
-            .format_id
-            .as_deref()
-            .or(preset.map(|_| "bestaudio/best"))
-        {
-            builder = builder.format(format)?;
-        } else if playlist || request.max_height.is_some() {
-            builder = builder.playlist_video(request.max_height)?;
         }
         if let Some(items) = &request.playlist_items {
             builder = builder.playlist_items(items)?;
         }
         builder = builder.subtitles(&request.embed_subtitles_langs)?;
-        if options.embed_cover_art {
+        let cover_art = options.embed_cover_art
+            || (options.embed_thumbnail || request.embed_thumbnail) && preset.is_some();
+        if cover_art {
             builder = builder.write_thumbnail().convert_thumbnail_to_png();
         }
+        let fallback_builder =
+            (!playlist && request.format_id.is_some() && request.audio_language.is_none())
+                .then(|| builder.clone());
+        builder = select_format(builder, request, playlist, preset)?;
         let args = builder.clone().build(&request.url)?;
 
         let save_dir = request
@@ -487,22 +616,24 @@ impl MediaPipeline {
         let save_dir = canonical_save_dir(save_dir, self.create_save_dir).await?;
         let stage = Stage::create(&save_dir).await?;
         emit(progress, MediaProgressEvent::Probing).await;
+        let probe_options = ProbeOptions {
+            playlist,
+            cache_dir: options.cache_dir.clone(),
+            headers: request.headers.clone(),
+            proxy: options.proxy.clone(),
+            cookies_from_browser: options.cookies_from_browser.clone(),
+        };
         let probe = match options.pre_probe.as_ref().filter(|probe| {
             validate_http_url(&probe.source_url).is_ok_and(|source| source == url)
                 && validate_probe_matches_mode(playlist, probe, &request.url).is_ok()
         }) {
             Some(probe) => probe.clone(),
             None => {
-                crate::probe_url(
-                    &self.tools,
+                crate::probe::probe_with_runtime(
+                    binary,
                     &request.url,
-                    ProbeOptions {
-                        playlist,
-                        cache_dir: options.cache_dir.clone(),
-                        headers: request.headers.clone(),
-                        proxy: options.proxy.clone(),
-                        cookies_from_browser: options.cookies_from_browser.clone(),
-                    },
+                    &probe_options,
+                    runtime.as_ref(),
                 )
                 .await?
             }
@@ -519,32 +650,76 @@ impl MediaPipeline {
             },
         )
         .await;
+        if !playlist
+            && probe.has_direct_http_formats
+            && categories.is_empty()
+            && !options.split_chapters
+            && !request.split_chapters
+            && options.proxy.is_none()
+            && options.cookies_from_browser.is_none()
+        {
+            let direct = direct::DirectJob {
+                request,
+                options,
+                probe: &probe,
+                probe_options: &probe_options,
+                binary,
+                runtime: runtime.as_ref(),
+                stage: &stage,
+                preset,
+                clip,
+                cover_art,
+                filename: filename.as_deref(),
+                progress,
+            };
+            if let Some(outcome) = Box::pin(direct.run(self)).await? {
+                return Ok(outcome);
+            }
+        }
         emit(
             progress,
             MediaProgressEvent::Downloading(DownloadProgress::default()),
         )
         .await;
-        let download =
+        let mut download =
             match run_streaming(binary, "yt-dlp", &args, Some(&stage.path), progress).await {
-                Err(err)
-                    if !playlist
-                        && is_http_403_error(&err)
-                        && std::fs::read_dir(&stage.path)
-                            .map(|mut entries| entries.next().is_none())
-                            .unwrap_or(false) =>
-                {
+                Err(err) if !playlist && is_http_403_error(&err) => {
+                    stage.clear_failed_attempt().await?;
                     let args = builder.force_ipv4().build(&request.url)?;
                     run_streaming(binary, "yt-dlp", &args, Some(&stage.path), progress).await
                 }
                 result => result,
             };
-        let download = download.map_err(|error| {
-            crate::args::protect_ytdlp_error(
-                error,
-                options.proxy.as_deref(),
-                options.cookies_from_browser.as_deref(),
-            )
-        });
+        if let (Err(err), Some(fallback_builder)) = (&download, fallback_builder) {
+            if is_format_unavailable_error(err) || is_http_403_error(err) {
+                stage.clear_failed_attempt().await?;
+                let fallback_format = if preset.is_some() {
+                    "bestaudio/best"
+                } else {
+                    "bestvideo+bestaudio/best"
+                };
+                tracing::warn!(
+                    requested_format = ?request.format_id,
+                    fallback_format,
+                    "retrying single-video download with fallback format"
+                );
+                let mut fallback_builder = fallback_builder.format(fallback_format)?;
+                if is_http_403_error(err) {
+                    fallback_builder = fallback_builder.force_ipv4();
+                }
+                let fallback_args = fallback_builder.build(&request.url)?;
+                download = run_streaming(
+                    binary,
+                    "yt-dlp",
+                    &fallback_args,
+                    Some(&stage.path),
+                    progress,
+                )
+                .await;
+            }
+        }
+        let download = download
+            .map_err(|error| crate::probe::runtime_diagnostic(error, youtube && runtime.is_none()));
         let download = match download {
             Err(MediaError::ToolFailed { status, .. })
                 if playlist && matches!(status.code(), Some(1 | 101)) =>
@@ -612,7 +787,7 @@ impl MediaPipeline {
                     missing_requested_subtitle = true;
                 }
             }
-            if options.embed_cover_art && chapter == 0 {
+            if cover_art && chapter == 0 {
                 local_options.cover_art = item.cover;
                 if !playlist && local_options.cover_art.is_none() {
                     return Err(MediaError::InvalidToolOutput {
@@ -622,20 +797,39 @@ impl MediaPipeline {
                 }
             }
             let native_container = default_container(&input);
-            let clean_matroska = request.lossless_remux
-                && request.target_container.is_none()
+            let target_matches_native = request.target_container.is_none()
+                || request.target_container == Some(native_container);
+            let already_clean_container = request.lossless_remux
+                && target_matches_native
                 && preset.is_none()
                 && !local_options.requires_conversion()
-                && matches!(extension(&input).as_str(), "mkv" | "webm")
-                && self.detects_demuxer(&input, "matroska", "matroska").await;
-            let mut conversion = preset.map(Conversion::Audio).or_else(|| {
-                let needs_conversion = (request.lossless_remux && !clean_matroska)
-                    || local_options.requires_conversion();
-                request
-                    .target_container
-                    .or_else(|| needs_conversion.then_some(native_container))
-                    .map(Conversion::Remux)
-            });
+                && match extension(&input).as_str() {
+                    "mp4" | "m4a" => self.detects_demuxer(&input, "mov,mpegts", "mov").await,
+                    "mkv" | "webm" => {
+                        self.detects_demuxer(&input, "matroska,mpegts", "matroska")
+                            .await
+                    }
+                    _ => false,
+                };
+            let mut conversion = preset
+                .map(|preset| {
+                    if preset == AudioPreset::Original {
+                        Conversion::OriginalAudio(original_audio_container(&input))
+                    } else {
+                        Conversion::Audio(preset)
+                    }
+                })
+                .or_else(|| {
+                    if already_clean_container {
+                        return None;
+                    }
+                    let needs_conversion =
+                        request.lossless_remux || local_options.requires_conversion();
+                    request
+                        .target_container
+                        .or_else(|| needs_conversion.then_some(native_container))
+                        .map(Conversion::Remux)
+                });
             if playlist && conversion.is_none() {
                 match self.playlist_raw_conversion(&input).await {
                     Ok(required) => conversion = required,
@@ -725,7 +919,12 @@ impl MediaPipeline {
         if ready.is_empty() {
             return Err(first_processing_error.unwrap_or(MediaError::NoMedia));
         }
-        let paths = stage.publish(&ready, Some(&request.url)).await?;
+        let paths = stage
+            .publish(
+                &ready,
+                (!options.skip_download_mark).then_some(request.url.as_str()),
+            )
+            .await?;
         let completion_notice = if playlist {
             let expected = if media_count == indices.len() {
                 selected_count.filter(|&count| count >= media_count as u64)
@@ -869,6 +1068,7 @@ impl MediaPipeline {
                     | MediaContainer::M4a
                     | MediaContainer::Mp3
                     | MediaContainer::Flac
+                    | MediaContainer::Mkv
             ) {
                 return Err(MediaError::argument(
                     "cover art output container",
@@ -876,25 +1076,18 @@ impl MediaPipeline {
                 ));
             }
             let cover = canonical_input(cover).await?;
-            if !matches!(extension(&cover).as_str(), "png" | "jpg" | "jpeg") {
-                return Err(MediaError::argument(
-                    "cover art input",
-                    cover.to_string_lossy(),
-                ));
-            }
-            args.input(&cover)?;
+            args.cover_art(&cover, container)?;
         }
-        let cover_video_index =
-            if options.cover_art.is_some() && subtitle_codec(container).is_some() {
-                match self.tools.ffprobe() {
-                    Some(ffprobe) => count_video_streams(ffprobe, &input, demuxer)
-                        .await
-                        .unwrap_or(1),
-                    None => 1,
-                }
-            } else {
-                0
-            };
+        let cover_video_index = if options.cover_art.is_some() && container == MediaContainer::Mp4 {
+            match self.tools.ffprobe() {
+                Some(ffprobe) => count_video_streams(ffprobe, &input, demuxer)
+                    .await
+                    .unwrap_or(1),
+                None => 1,
+            }
+        } else {
+            0
+        };
         let copy_all_subtitles = demuxer == "matroska"
             && match container {
                 MediaContainer::Mkv => extension(&input) != "webm",
@@ -1055,13 +1248,14 @@ struct LocalJob<'a> {
 enum Conversion {
     Remux(MediaContainer),
     Audio(AudioPreset),
+    OriginalAudio(MediaContainer),
     PcmIntermediate,
 }
 
 impl Conversion {
     fn container(self) -> MediaContainer {
         match self {
-            Self::Remux(container) => container,
+            Self::Remux(container) | Self::OriginalAudio(container) => container,
             Self::Audio(preset) => audio_container(preset),
             Self::PcmIntermediate => MediaContainer::Wav,
         }
@@ -1075,9 +1269,9 @@ impl Conversion {
         embedded_subtitles: &[(Option<u64>, &'static str)],
     ) {
         let container = self.container();
-        let cover = options.cover_art.is_some();
+        let cover = options.cover_art.is_some() && container != MediaContainer::Mkv;
         let subtitles = subtitle_codec(container);
-        let video = subtitles.is_some();
+        let video = subtitles.is_some() && !matches!(self, Self::OriginalAudio(_));
         if video {
             args.option("-map", "0:V?");
             args.option("-map", "0:a?");
@@ -1102,10 +1296,10 @@ impl Conversion {
         args.option("-c", "copy");
         match self {
             Self::Audio(preset) => configure_audio(args, preset),
-            Self::Remux(_) if options.normalize_audio => {
+            Self::Remux(_) | Self::OriginalAudio(_) if options.normalize_audio => {
                 configure_normalized_remux_audio(args, container)
             }
-            Self::Remux(_) => {}
+            Self::Remux(_) | Self::OriginalAudio(_) => {}
             Self::PcmIntermediate => args.option("-c:a", "pcm_f64le"),
         }
         for (index, subtitle) in options.subtitles.iter().enumerate() {
@@ -1252,9 +1446,21 @@ fn configure_normalized_remux_audio(args: &mut BuildFfmpegArgs, container: Media
 
 fn configure_audio(args: &mut BuildFfmpegArgs, preset: AudioPreset) {
     match preset {
-        AudioPreset::Mp3_320 => {
+        AudioPreset::Original => {}
+        AudioPreset::Mp3Vbr
+        | AudioPreset::Mp3_320
+        | AudioPreset::Mp3_256
+        | AudioPreset::Mp3_192
+        | AudioPreset::Mp3_128 => {
             args.option("-c:a", "libmp3lame");
-            args.option("-b:a", "320k");
+            match preset {
+                AudioPreset::Mp3Vbr => args.option("-q:a", "2"),
+                AudioPreset::Mp3_320 => args.option("-b:a", "320k"),
+                AudioPreset::Mp3_256 => args.option("-b:a", "256k"),
+                AudioPreset::Mp3_192 => args.option("-b:a", "192k"),
+                AudioPreset::Mp3_128 => args.option("-b:a", "128k"),
+                _ => unreachable!(),
+            }
             args.option("-id3v2_version", "3");
         }
         AudioPreset::M4aAac => {
@@ -1275,12 +1481,53 @@ fn configure_audio(args: &mut BuildFfmpegArgs, preset: AudioPreset) {
 
 fn audio_container(preset: AudioPreset) -> MediaContainer {
     match preset {
-        AudioPreset::Mp3_320 => MediaContainer::Mp3,
+        AudioPreset::Original => MediaContainer::M4a,
+        AudioPreset::Mp3Vbr
+        | AudioPreset::Mp3_320
+        | AudioPreset::Mp3_256
+        | AudioPreset::Mp3_192
+        | AudioPreset::Mp3_128 => MediaContainer::Mp3,
         AudioPreset::M4aAac => MediaContainer::M4a,
         AudioPreset::Opus => MediaContainer::Opus,
         AudioPreset::Flac => MediaContainer::Flac,
         AudioPreset::Wav => MediaContainer::Wav,
     }
+}
+
+fn original_audio_container(path: &Path) -> MediaContainer {
+    match extension(path).as_str() {
+        "mp4" | "m4a" | "aac" | "mov" => MediaContainer::M4a,
+        "mp3" => MediaContainer::Mp3,
+        "flac" => MediaContainer::Flac,
+        "opus" => MediaContainer::Opus,
+        "wav" => MediaContainer::Wav,
+        _ => MediaContainer::Mkv,
+    }
+}
+
+fn select_format(
+    mut builder: BuildYtDlpArgs,
+    request: &AddMediaDownloadRequest,
+    playlist: bool,
+    preset: Option<AudioPreset>,
+) -> Result<BuildYtDlpArgs, MediaError> {
+    if let Some(language) = &request.audio_language {
+        builder = builder.audio_language(
+            language,
+            request.format_id.as_deref(),
+            preset.is_some(),
+            request.max_height,
+        )?;
+    } else if let Some(format) = request
+        .format_id
+        .as_deref()
+        .or(preset.map(|_| "bestaudio/best"))
+    {
+        builder = builder.format(format)?;
+    } else if playlist || request.max_height.is_some() {
+        builder = builder.playlist_video(request.max_height)?;
+    }
+    Ok(builder)
 }
 
 fn preset_for_container(container: MediaContainer) -> Option<AudioPreset> {
@@ -1298,7 +1545,7 @@ fn download_audio_preset(
     request: &AddMediaDownloadRequest,
 ) -> Result<Option<AudioPreset>, MediaError> {
     if let (Some(preset), Some(container)) = (request.audio_only_preset, request.target_container) {
-        if audio_container(preset) != container {
+        if preset == AudioPreset::Original || audio_container(preset) != container {
             return Err(MediaError::argument(
                 "audio preset output container",
                 container_extension(container),
@@ -1390,7 +1637,7 @@ impl MediaMetadata {
     }
 }
 
-async fn emit(progress: Option<&Sender<MediaProgressEvent>>, event: MediaProgressEvent) {
+pub(crate) async fn emit(progress: Option<&Sender<MediaProgressEvent>>, event: MediaProgressEvent) {
     if let Some(progress) = progress {
         let _ = progress.send(event).await;
     }
@@ -1500,7 +1747,7 @@ async fn read_progress(
     Ok(String::from_utf8_lossy(&tail).trim().to_owned())
 }
 
-async fn canonical_save_dir(path: &Path, create: bool) -> Result<PathBuf, MediaError> {
+pub(crate) async fn canonical_save_dir(path: &Path, create: bool) -> Result<PathBuf, MediaError> {
     if path.as_os_str().is_empty() {
         return Err(slipstream_protocol::PathSecurityError::Empty.into());
     }
@@ -1783,6 +2030,20 @@ impl Stage {
         Ok(())
     }
 
+    async fn clear_failed_attempt(&self) -> Result<(), MediaError> {
+        self.check().await?;
+        let clear = async {
+            let mut entries = fs::read_dir(&self.path).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                fs::remove_file(entry.path()).await?;
+            }
+            Ok(())
+        };
+        clear
+            .await
+            .map_err(|err| MediaError::io("clear files from failed download", &self.path, err))
+    }
+
     // Keys are (download ordinal, playlist index, chapter), with zero for the main file.
     async fn downloaded_items(
         &self,
@@ -1929,6 +2190,18 @@ impl Stage {
     }
 }
 
+fn is_format_unavailable_error(error: &MediaError) -> bool {
+    matches!(
+        error,
+        MediaError::ToolFailed { tool: "yt-dlp", stderr, .. }
+            if stderr.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("requested format is not available")
+                    || lower.contains("requested format not available")
+            })
+    )
+}
+
 fn set_unique(slot: &mut Option<PathBuf>, path: PathBuf) -> Result<(), MediaError> {
     if slot.replace(path).is_some() {
         return Err(MediaError::InvalidToolOutput {
@@ -1984,7 +2257,7 @@ mod tests {
     use crate::{parse_ytdlp_probe_json, test_support::RetryTool, ToolchainConfig};
 
     #[tokio::test]
-    async fn download_retries_only_single_video_http_403_before_staging_output() {
+    async fn single_video_retries_with_clean_staging_and_uses_youtube_agent() {
         let tool = RetryTool::build().await;
         let tools = MediaToolchain::discover(ToolchainConfig {
             ytdlp_path: Some(tool.executable()),
@@ -1998,10 +2271,17 @@ mod tests {
         for (case, expected_stderr) in [
             ("download-retry", None),
             ("download-playlist", Some("403: Forbidden")),
-            ("download-partial", Some("403: Forbidden")),
+            ("download-partial", None),
+            ("download-fallback", None),
+            ("download-youtube", None),
             ("download-non-403", Some("HTTP Error 404")),
         ] {
-            let url = format!("https://example.com/{case}");
+            let host = if case == "download-youtube" {
+                "www.youtube.com"
+            } else {
+                "example.com"
+            };
+            let url = format!("https://{host}/{case}");
             let playlist = case == "download-playlist";
             let probe_json = if playlist {
                 r#"{"title":"Fixture playlist","entries":[{"title":"Fixture video"}]}"#
@@ -2010,6 +2290,7 @@ mod tests {
             };
             let mut request: AddMediaDownloadRequest = serde_json::from_value(serde_json::json!({
                 "url": url,
+                "filename": format!("{case}.mp4"),
                 "download_playlist": playlist,
                 "embed_subtitles_langs": [],
                 "lossless_remux": false,
@@ -2017,10 +2298,13 @@ mod tests {
                 "headers": {"referer": "https://example.com/watch"},
             }))
             .unwrap();
-            if case == "download-non-403" {
+            if matches!(case, "download-non-403" | "download-youtube") {
                 request
                     .headers
                     .insert("user-agent".into(), "Fixture browser".into());
+            }
+            if case == "download-fallback" {
+                request.format_id = Some("137+140".into());
             }
             let options = DownloadOptions {
                 pre_probe: Some(parse_ytdlp_probe_json(probe_json, &request.url).unwrap()),
@@ -2044,7 +2328,12 @@ mod tests {
                     fs::read_to_string(&paths[0]).await.unwrap(),
                     "fixture output"
                 );
-                assert_eq!(tool.attempts(case), "default\nipv4\n", "{case}");
+                let attempts = match case {
+                    "download-fallback" => "default\nfallback\n",
+                    "download-youtube" => "default\n",
+                    _ => "default\nipv4\n",
+                };
+                assert_eq!(tool.attempts(case), attempts, "{case}");
             }
         }
     }
@@ -2190,6 +2479,7 @@ mod tests {
                 total_bytes: Some(200),
                 speed: Some(1.5),
                 finished: false,
+                combined_percent: None,
             })
         );
         parser.push_line("out_time_us=-23000");
@@ -2292,6 +2582,7 @@ mod tests {
         );
 
         let playlist_probe = MediaProbeResult {
+            has_direct_http_formats: false,
             title: "Playlist".into(),
             source_url: "https://example.com/playlist?list=PL1".into(),
             extractor: "youtube:tab".into(),
@@ -2303,6 +2594,8 @@ mod tests {
             playlist_items: Vec::new(),
             formats: Vec::new(),
             subtitles: Vec::new(),
+            audio_tracks: Vec::new(),
+            runtime_diagnostic: None,
         };
         assert!(matches!(
             validate_probe_matches_mode(false, &playlist_probe, &playlist_probe.source_url),
@@ -2314,5 +2607,56 @@ mod tests {
         assert!(
             validate_probe_matches_mode(true, &playlist_probe, &playlist_probe.source_url).is_ok()
         );
+    }
+
+    #[test]
+    fn single_video_stream_progress_and_format_unavailable_classifier() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let video_line = "SLIPSTREAM|500|1000|NA|100|5|1|1|137";
+        let audio_line = "SLIPSTREAM|100|200|NA|50|2|1|1|140";
+        assert_eq!(
+            parse_ytdlp_progress_event(video_line),
+            Some(MediaProgressEvent::PlaylistDownloading {
+                progress: DownloadProgress {
+                    downloaded_bytes: 500,
+                    total_bytes: Some(1000),
+                    speed_bps: Some(100),
+                    eta_seconds: Some(5),
+                },
+                playlist_index: 1,
+                playlist_count: Some(1),
+                format_id: Some("137".into()),
+            })
+        );
+        assert_eq!(
+            parse_ytdlp_progress_line(audio_line),
+            Some(DownloadProgress {
+                downloaded_bytes: 100,
+                total_bytes: Some(200),
+                speed_bps: Some(50),
+                eta_seconds: Some(2),
+            })
+        );
+
+        for (stderr, expected) in [
+            (
+                "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available. Use --list-formats",
+                true,
+            ),
+            ("ERROR: Requested format not available", true),
+            ("ERROR: HTTP Error 403: Forbidden", false),
+            ("ERROR: HTTP Error 404: Not Found", false),
+        ] {
+            let err = MediaError::ToolFailed {
+                tool: "yt-dlp",
+                stderr: stderr.into(),
+                status: std::process::ExitStatus::from_raw(1),
+            };
+            assert_eq!(is_format_unavailable_error(&err), expected, "{stderr}");
+        }
     }
 }

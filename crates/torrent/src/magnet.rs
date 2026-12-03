@@ -1,17 +1,9 @@
-use crate::TorrentError;
-use slipstream_protocol::{
-    is_private_or_loopback_ip, sanitize_filename, validate_magnet_uri, UrlSecurityError,
-};
-use std::{
-    collections::{BTreeSet, HashSet},
-    net::IpAddr,
-    time::Duration,
-};
-use tokio::{net::lookup_host, time::timeout};
-use url::{Host, Url};
+use crate::{trackers::allowed_tracker_url, TorrentError};
+use slipstream_protocol::{sanitize_filename, validate_magnet_uri, UrlSecurityError};
+use std::collections::BTreeSet;
+use url::Url;
 
-const MAX_MAGNET_TRACKERS: usize = 8;
-const TRACKER_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_MAGNET_TRACKERS: usize = 24;
 
 // `so` is peer/user input. Bound expansion independently of the index values.
 const MAX_SELECTED_INDICES: usize = 100_000;
@@ -47,28 +39,6 @@ impl ParsedMagnet {
             uri.query_pairs_mut().append_pair("tr", tracker);
         }
         Some(uri.into())
-    }
-
-    pub(crate) async fn resolve_trackers(
-        &self,
-        extra_trackers: &[String],
-        udp_only: bool,
-        allow_loopback: bool,
-    ) -> Vec<String> {
-        let mut urls = Vec::new();
-        let mut seen = HashSet::new();
-        for tracker in self.trackers.iter().chain(extra_trackers) {
-            if !seen.insert(tracker) {
-                continue;
-            }
-            if let Some(url) = resolve_tracker(tracker, udp_only, allow_loopback)
-                .await
-                .filter(|url| !urls.contains(url))
-            {
-                urls.push(url);
-            }
-        }
-        urls
     }
 }
 
@@ -113,7 +83,7 @@ pub(crate) fn parse_magnet_uri_with_loopback(
                 }
             }
             "tr" if magnet.trackers.len() < MAX_MAGNET_TRACKERS
-                && tracker_url(&value, allow_loopback).is_some()
+                && allowed_tracker_url(&value, allow_loopback)
                 && !magnet.trackers.iter().any(|tracker| tracker == &value) =>
             {
                 magnet.trackers.push(value.into_owned());
@@ -131,99 +101,6 @@ pub(crate) fn parse_magnet_uri_with_loopback(
         magnet.select_only = Some(selection.into_iter().collect());
     }
     Ok(magnet)
-}
-
-pub(crate) fn allowed_tracker_url(raw: &str, allow_loopback: bool) -> bool {
-    tracker_url(raw, allow_loopback).is_some()
-}
-
-pub(crate) fn validated_tracker_urls(
-    urls: &[String],
-    allow_loopback: bool,
-) -> Result<Vec<String>, TorrentError> {
-    let mut seen = HashSet::new();
-    let mut trackers = Vec::new();
-    for url in urls
-        .iter()
-        .map(|url| url.trim())
-        .filter(|url| !url.is_empty())
-    {
-        if !allowed_tracker_url(url, allow_loopback) {
-            return Err(TorrentError::InvalidState("invalid tracker URL".into()));
-        }
-        if seen.insert(url) {
-            trackers.push(url.to_owned());
-        }
-    }
-    Ok(trackers)
-}
-
-fn tracker_url(raw: &str, allow_loopback: bool) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https" | "udp") || raw.chars().any(char::is_control) {
-        return None;
-    }
-    let allowed = match tracker_host(&url)? {
-        Host::Ipv4(ip) => tracker_ip_allowed(ip.into(), allow_loopback),
-        Host::Ipv6(ip) => tracker_ip_allowed(ip.into(), allow_loopback),
-        Host::Domain(host) => {
-            let host = host.trim_end_matches('.');
-            !host.is_empty()
-                && (allow_loopback || (host != "localhost" && !host.ends_with(".localhost")))
-        }
-    };
-    allowed.then_some(url)
-}
-
-fn tracker_host(url: &Url) -> Option<Host<String>> {
-    // Normalize UDP's opaque host to recognize alternate IPv4 spellings.
-    Host::parse(url.host_str()?).ok()
-}
-
-fn tracker_ip_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
-    let ip = ip.to_canonical();
-    (allow_loopback && ip.is_loopback())
-        || (!is_private_or_loopback_ip(ip)
-            && !matches!(ip, IpAddr::V6(ip) if ip.segments()[..2] == [0x2001, 0xdb8]))
-}
-
-async fn resolve_tracker(raw: &str, udp_only: bool, allow_loopback: bool) -> Option<String> {
-    let mut url = tracker_url(raw, allow_loopback)?;
-    let udp = url.scheme() == "udp";
-    if udp_only && !udp {
-        return None;
-    }
-    let port = url.port_or_known_default().filter(|port| *port != 0)?;
-    let host = match tracker_host(&url)? {
-        Host::Ipv4(ip) => ip.to_string(),
-        Host::Ipv6(ip) => ip.to_string(),
-        Host::Domain(host) => host,
-    };
-    let mut addrs = timeout(TRACKER_DNS_TIMEOUT, lookup_host((host.as_str(), port)))
-        .await
-        .ok()?
-        .ok()?;
-    let first = addrs.next()?.ip();
-    if !tracker_ip_allowed(first, allow_loopback) {
-        return None;
-    }
-    let mut v4 = match first.to_canonical() {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(_) => None,
-    };
-    for addr in addrs {
-        if !tracker_ip_allowed(addr.ip(), allow_loopback) {
-            return None;
-        }
-        if let IpAddr::V4(ip) = addr.ip().to_canonical() {
-            v4.get_or_insert(ip);
-        }
-    }
-    if udp {
-        // librqbit uses an IPv4 UDP socket. Pin the checked address to avoid a second DNS lookup.
-        url.set_ip_host(IpAddr::V4(v4?)).ok()?;
-    }
-    Some(url.into())
 }
 
 fn is_hex(hash: &str, len: usize) -> bool {
@@ -287,6 +164,8 @@ fn parse_selection(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::trackers::resolve_tracker;
+    use std::net::IpAddr;
 
     pub(crate) const PUBLIC_TRACKERS: &[&str] = &[
         "http://tracker.example.com/announce",
@@ -331,7 +210,7 @@ pub(crate) mod tests {
     fn caps_distinct_magnet_trackers() {
         let mut magnet =
             Url::parse("magnet:?xt=urn:btih:0000000000000000000000000000000000000000").unwrap();
-        let trackers: Vec<_> = (0..10)
+        let trackers: Vec<_> = (0..28)
             .map(|i| format!("udp://tracker{i}.example:6969/announce"))
             .collect();
         magnet.query_pairs_mut().extend_pairs(
@@ -344,7 +223,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             parse_magnet_uri(magnet.as_str()).unwrap().trackers,
-            trackers[..8]
+            trackers[..24]
         );
     }
 

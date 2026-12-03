@@ -22,6 +22,7 @@ export component DropBasketWindow inherits Window {
     always-on-top: true;
     background: Theme.bg-canvas;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     in property <string> down-speed: "0 B/s";
     in property <string> up-speed: "0 B/s";
@@ -74,8 +75,8 @@ export component DropBasketWindow inherits Window {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 2px;
-                Text { text: "↓ " + root.down-speed; color: Theme.accent; font-size: 11px; overflow: elide; }
-                Text { text: "↑ " + root.up-speed; color: Theme.green; font-size: 11px; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: "↓ " + root.down-speed; color: Theme.accent; font-size: 11px; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: "↑ " + root.up-speed; color: Theme.green; font-size: 11px; overflow: elide; }
                 HorizontalLayout {
                     alignment: start;
                     PillBadge { text: root.active-count + " active"; tone: root.active-count > 0 ? 1 : 0; }
@@ -105,6 +106,7 @@ export component CompletionBannerWindow inherits Window {
     always-on-top: true;
     background: Theme.bg-elevated;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     in property <string> headline;
     in property <string> filename;
@@ -126,8 +128,8 @@ export component CompletionBannerWindow inherits Window {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 3px;
-                Text { text: root.headline; font-size: 13px; color: Theme.text-1; overflow: elide; }
-                Text { text: root.filename; font-size: 11px; color: Theme.text-2; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: root.headline; font-size: 13px; color: Theme.text-1; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: root.filename; font-size: 11px; color: Theme.text-2; overflow: elide; }
             }
             CircleIconButton {
                 icon: @image-url("icons/x.svg");
@@ -175,6 +177,7 @@ component FloatingChrome inherits HorizontalLayout {
             }
 
             Text {
+                min-width: 0px;
                 horizontal-stretch: 1;
                 text: root.title-text;
                 font-family: Theme.font-sans;
@@ -258,6 +261,7 @@ component DuplicateRadioRow inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
             text: root.label;
             font-family: Theme.font-sans;
             font-size: 12.5px;
@@ -300,6 +304,8 @@ export component DownloadConfirmWindow inherits Window {
     callback start-drag();
     callback minimize-window();
     callback cancel-clicked();
+    in property <bool> can-preview-zip: false;
+    callback preview-zip-clicked();
     callback duplicate-ok-clicked();
     callback category-selected(int);
     callback add-category-toggled();
@@ -315,6 +321,7 @@ export component DownloadConfirmWindow inherits Window {
     no-frame: true;
     background: Theme.bg-canvas;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     Rectangle {
         width: 100%;
@@ -345,6 +352,7 @@ export component DownloadConfirmWindow inherits Window {
                 spacing: 8px;
 
                 Text {
+                    vertical-alignment: center;
                     text: "This address is already in the list of downloads:";
                     font-size: 12.5px;
                     font-weight: 600;
@@ -352,6 +360,8 @@ export component DownloadConfirmWindow inherits Window {
                 }
 
                 Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.duplicate-filename;
                     font-size: 12px;
                     color: Theme.text-2;
@@ -379,8 +389,10 @@ export component DownloadConfirmWindow inherits Window {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }
@@ -558,6 +570,8 @@ export component DownloadConfirmWindow inherits Window {
                                         label: "Remember this path for \"" + root.category-label + "\" category";
                                     }
                                     Text {
+                                        vertical-alignment: center;
+                                        min-width: 0px;
                                         text: root.save-dir != "" ? root.save-dir : root.resolved-dir-hint;
                                         font-family: Theme.font-mono;
                                         font-size: 11px;
@@ -626,6 +640,9 @@ export component DownloadConfirmWindow inherits Window {
                             }
 
                             Text {
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
                                 text: root.size-text;
                                 font-family: Theme.font-mono;
                                 font-size: 12px;
@@ -635,6 +652,8 @@ export component DownloadConfirmWindow inherits Window {
                             }
 
                             Text {
+                                vertical-alignment: center;
+                                min-width: 0px;
                                 text: root.source-domain;
                                 font-size: 11px;
                                 color: Theme.text-3;
@@ -646,8 +665,10 @@ export component DownloadConfirmWindow inherits Window {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }
@@ -655,6 +676,11 @@ export component DownloadConfirmWindow inherits Window {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 8px;
+                    if root.can-preview-zip : GhostButton {
+                        label: "Preview ZIP";
+                        enabled: !root.submitting;
+                        clicked => { root.preview-zip-clicked(); }
+                    }
                     GhostButton {
                         label: "Download Later";
                         enabled: !root.submitting;
@@ -682,8 +708,10 @@ component ProgressStat inherits HorizontalLayout {
     in property <bool> accent: false;
 
     spacing: 10px;
-    Text { width: 122px; text: root.label; font-size: 12px; color: Theme.text-2; }
+    Text { vertical-alignment: center; overflow: elide; width: 122px; text: root.label; font-size: 12px; color: Theme.text-2; }
     Text {
+        vertical-alignment: center;
+        min-width: 0px;
         horizontal-stretch: 1;
         text: root.value;
         font-size: 12px;
@@ -732,6 +760,8 @@ export component DownloadProgressWindow inherits Window {
     callback close-clicked();
     callback toggle-pause-clicked();
     callback cancel-transfer-clicked();
+    in property <bool> can-keep-stream: false;
+    callback keep-stream-clicked();
     callback stop-transfer-clicked();
     callback toggle-details-clicked();
     callback apply-speed-limit(bool, string, int);
@@ -748,6 +778,7 @@ export component DownloadProgressWindow inherits Window {
     no-frame: true;
     background: Theme.bg-canvas;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     changed show-details => {
         if (root.show-details) {
@@ -808,6 +839,8 @@ export component DownloadProgressWindow inherits Window {
                         border-color: Theme.border;
 
                         tab-txt := Text {
+                            min-width: 0px;
+                            overflow: elide;
                             text: tab-spec.label;
                             font-size: 12px;
                             font-weight: root.active-tab == tab-spec.idx ? 600 : 500;
@@ -840,6 +873,8 @@ export component DownloadProgressWindow inherits Window {
                         spacing: 8px;
 
                         Text {
+                            vertical-alignment: center;
+                            min-width: 0px;
                             text: root.url;
                             font-family: Theme.font-mono;
                             font-size: 11px;
@@ -856,13 +891,18 @@ export component DownloadProgressWindow inherits Window {
                             ProgressStat { label: "Transfer rate"; value: root.speed-text; }
                             ProgressStat { label: "Time left"; value: root.eta-text; }
                             ProgressStat { label: "Resume capability"; value: root.resume-text; }
-                            ProgressStat { label: "Server"; value: root.server-text; }
+                            ProgressStat { label: root.is-torrent ? "Protocol" : "Server"; value: root.server-text; }
                             if root.is-torrent : HorizontalLayout {
                                 spacing: 10px;
-                                Text { width: 122px; text: "Upload / Peers"; font-size: 12px; color: Theme.text-2; }
+                                Text { vertical-alignment: center; width: 122px; text: "Upload / Peers"; font-size: 12px; color: Theme.text-2; }
                                 Text {
+                                    vertical-alignment: center;
+                                    min-width: 0px;
+                                    font-family: Theme.font-mono;
                                     horizontal-stretch: 1;
-                                    text: root.upload-speed-text + "  •  " + root.peers-summary-text;
+                                    text: root.peers-summary-text != ""
+                                        ? root.upload-speed-text + "  •  " + root.peers-summary-text
+                                        : root.upload-speed-text;
                                     font-size: 12px;
                                     color: Theme.text-1;
                                     overflow: elide;
@@ -871,8 +911,10 @@ export component DownloadProgressWindow inherits Window {
                         }
 
                         if root.error-text != "" : Text {
+                            vertical-alignment: center;
+                            min-width: 0px;
                             text: root.error-text;
-                            font-size: 11.5px;
+                            font-size: Theme.caption-size;
                             color: Theme.danger;
                             wrap: word-wrap;
                         }
@@ -886,7 +928,7 @@ export component DownloadProgressWindow inherits Window {
                         if root.show-details && root.is-torrent : VerticalLayout {
                             vertical-stretch: 1;
                             spacing: 6px;
-                            Text { text: "Connected Peers"; font-size: 11px; color: Theme.text-2; }
+                            Text { vertical-alignment: center; text: "Connected Peers"; font-size: 11px; color: Theme.text-2; }
                             TorrentPeerTable { vertical-stretch: 1; peers: root.peers; }
                         }
 
@@ -896,6 +938,7 @@ export component DownloadProgressWindow inherits Window {
                             padding-top: 2px;
 
                             Text {
+                                vertical-alignment: center;
                                 text: "Start positions and download progress by connections";
                                 font-size: 11px;
                                 color: Theme.text-3;
@@ -941,9 +984,9 @@ export component DownloadProgressWindow inherits Window {
                                                 padding-left: 8px;
                                                 padding-right: 8px;
                                                 spacing: 8px;
-                                                Text { width: 34px; text: row.num-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-2; vertical-alignment: center; }
-                                                Text { width: 92px; text: row.downloaded-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; }
-                                                Text { horizontal-stretch: 1; text: row.info-text; font-size: 11px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
+                                                Text { overflow: elide; width: 34px; text: row.num-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-2; vertical-alignment: center; }
+                                                Text { overflow: elide; width: 92px; text: row.downloaded-text; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-1; vertical-alignment: center; }
+                                                Text { min-width: 0px; horizontal-stretch: 1; text: row.info-text; font-size: 11px; color: Theme.text-2; vertical-alignment: center; overflow: elide; }
                                             }
                                         }
                                     }
@@ -980,7 +1023,12 @@ export component DownloadProgressWindow inherits Window {
                         btn-height: 29px;
                         clicked => { root.toggle-pause-clicked(); }
                     }
-                    if !root.is-completed && root.can-pause-resume : GhostButton {
+                    if root.can-keep-stream : GhostButton {
+                        label: "Stop & Keep";
+                        btn-height: 29px;
+                        clicked => { root.keep-stream-clicked(); }
+                    }
+                    if !root.is-completed && root.can-pause-resume && !root.can-keep-stream : GhostButton {
                         label: "Stop";
                         enabled: root.can-stop;
                         btn-height: 29px;
@@ -1103,6 +1151,7 @@ export component DownloadCompleteWindow inherits Window {
     no-frame: true;
     background: Theme.bg-canvas;
     default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
 
     Rectangle {
         width: 100%;
@@ -1154,6 +1203,7 @@ export component DownloadCompleteWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
+                                min-width: 0px;
                                 horizontal-stretch: 1;
                                 text: root.filename;
                                 font-size: 13.5px;
@@ -1169,9 +1219,12 @@ export component DownloadCompleteWindow inherits Window {
                             }
                         }
                         Text {
+                            vertical-alignment: center;
+                            min-width: 0px;
+                            overflow: elide;
                             text: root.size-text;
                             font-family: Theme.font-mono;
-                            font-size: 11.5px;
+                            font-size: Theme.caption-size;
                             color: Theme.text-2;
                         }
                     }
@@ -1180,6 +1233,8 @@ export component DownloadCompleteWindow inherits Window {
                 VerticalLayout {
                     spacing: 4px;
                     Text {
+                        vertical-alignment: center;
+                        min-width: 0px;
                         text: "Saved to " + root.save-path;
                         font-family: Theme.font-mono;
                         font-size: 11px;
@@ -1187,6 +1242,8 @@ export component DownloadCompleteWindow inherits Window {
                         overflow: elide;
                     }
                     if root.url != "" : Text {
+                        vertical-alignment: center;
+                        min-width: 0px;
                         text: root.url;
                         font-family: Theme.font-mono;
                         font-size: 10.5px;
@@ -1196,8 +1253,10 @@ export component DownloadCompleteWindow inherits Window {
                 }
 
                 if root.error-text != "" : Text {
+                    vertical-alignment: center;
+                    min-width: 0px;
                     text: root.error-text;
-                    font-size: 11.5px;
+                    font-size: Theme.caption-size;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }

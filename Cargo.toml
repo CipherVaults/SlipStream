@@ -1,17 +1,23 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/torrent/vendor/librqbit"]
 members = [
     "crates/protocol",
     "crates/engine",
     "crates/media",
     "crates/torrent",
     "crates/native-host",
+    "crates/services",
+    "crates/mcp",
     "apps/desktop",
     "tests/safety-eval",
 ]
 
+[patch.crates-io]
+librqbit = { path = "crates/torrent/vendor/librqbit" }
+
 [workspace.package]
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Mohamed Sayed"]

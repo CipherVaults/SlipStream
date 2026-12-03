@@ -1,11 +1,19 @@
+pub(crate) mod claims;
+mod persistence;
 mod relocation;
 mod telemetry;
 
 use crate::{
     error::session_error,
-    magnet::{parse_magnet_uri_with_loopback, validated_tracker_urls},
+    magnet::parse_magnet_uri_with_loopback,
+    ownership::{cleanup_created_dirs, PayloadFiles, TorrentOwnershipStore},
     parse_torrent_bytes,
-    storage::{is_link, reject_existing_links, validate_local_path, validate_output, SharedBitmap},
+    storage::{
+        is_link, open_regular_file, payload_identity, reject_existing_links, remove_owned_payload,
+        validate_local_path, validate_output, validate_save_directory, FileHandleCache,
+        SharedBitmap, TorrentAccess,
+    },
+    trackers::{self, validated_tracker_urls},
     ConfinedStorageFactory, ParsedMagnet, PieceBitmap, TorrentError, TorrentMetadata,
     MAX_TORRENT_BYTES,
 };
@@ -15,6 +23,7 @@ use librqbit::{
     api::TorrentIdOrHash, limits::LimitsConfig, AddTorrent, AddTorrentOptions, AddTorrentResponse,
     ManagedTorrent, Session, SessionOptions,
 };
+use serde::{Deserialize, Serialize};
 use slipstream_protocol::{
     safe_join_under, AddTorrentRequest, PathSecurityError, TorrentFileEntry, TorrentPeerSummary,
     TorrentPreviewResult, TransferSnapshot,
@@ -49,6 +58,10 @@ const RATE_LIMIT_WAIT: Duration = Duration::from_secs(2);
 pub struct TorrentManagerConfig {
     pub default_save_dir: PathBuf,
     pub enable_dht: bool,
+    pub dht_persistence_path: Option<PathBuf>,
+    /// Defaults to .slipstream-torrents under the default save directory.
+    pub state_dir: Option<PathBuf>,
+    pub max_open_files: usize,
     /// `None` disables incoming TCP. Use `Some(0..1)` to choose an available port.
     pub listen_port_range: Option<Range<u16>>,
     pub enable_upnp: bool,
@@ -68,6 +81,9 @@ impl Default for TorrentManagerConfig {
         Self {
             default_save_dir: PathBuf::from("downloads"),
             enable_dht: true,
+            dht_persistence_path: None,
+            state_dir: None,
+            max_open_files: 256,
             listen_port_range: Some(6881..6891),
             enable_upnp: false,
             global_download_limit_bps: None,
@@ -82,12 +98,15 @@ impl Default for TorrentManagerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TorrentAddOptions {
-    /// Alternate output folder, relative to or strictly within `default_save_dir`.
+    /// Alternate output folder, either relative to `default_save_dir` or an absolute local path.
     pub save_dir: Option<PathBuf>,
     pub selected_file_indices: Option<Vec<usize>>,
     pub sequential: Option<bool>,
+    /// Defaults to the effective sequential preference.
+    pub first_and_last_pieces_first: Option<bool>,
     pub start_paused: bool,
     /// Allow opening and verifying files already present in the save directory.
     pub overwrite: bool,
@@ -107,6 +126,9 @@ struct ManagerInner {
     shutting_down: AtomicBool,
     stop: CancellationToken,
     entries: RwLock<BTreeMap<String, Arc<Entry>>>,
+    claims: claims::PathClaims,
+    ownership: TorrentOwnershipStore,
+    file_handles: Arc<FileHandleCache>,
 }
 
 struct Entry {
@@ -116,22 +138,29 @@ struct Entry {
     created_at: DateTime<Utc>,
     operation: AsyncMutex<()>,
     bitmap: SharedBitmap,
+    files: PayloadFiles,
     state: Mutex<EntryState>,
 }
 
 struct EntryState {
+    base_save_dir: PathBuf,
     save_dir: PathBuf,
     options: TorrentAddOptions,
     metadata: Option<Arc<TorrentMetadata>>,
     bytes: Option<Bytes>,
     handle: Option<Arc<ManagedTorrent>>,
+    claims: Option<claims::Reservation>,
     resolution: Option<(CancellationToken, JoinHandle<()>)>,
     error: Option<String>,
+    existing_file_conflicts: Option<Vec<PathBuf>>,
     bitmap_synced: bool,
     completed_at: Option<DateTime<Utc>>,
     reset_completion_after_recheck: bool,
     extra_trackers: Vec<String>,
     previous_uploads: u64,
+    previous_seeding: Duration,
+    saved_usage: persistence::Usage,
+    access: Option<Arc<TorrentAccess>>,
     seen_peers: u32,
     peer_rate_samples: HashMap<String, (u64, Instant)>,
     updated_at: DateTime<Utc>,
@@ -139,10 +168,28 @@ struct EntryState {
 
 impl TorrentManager {
     pub async fn new(mut config: TorrentManagerConfig) -> Result<Self, TorrentError> {
+        config.default_save_dir = strip_verbatim_disk_prefix(&config.default_save_dir)?;
+        validate_local_path(&config.default_save_dir)?;
         config.default_save_dir = std::path::absolute(&config.default_save_dir)?;
-        validate_output(&config.default_save_dir, &config.default_save_dir)?;
+        validate_save_directory(&config.default_save_dir)?;
+        config.dht_persistence_path = config
+            .dht_persistence_path
+            .take()
+            .filter(|_| config.enable_dht)
+            .map(|path| prepare_dht_persistence(&path))
+            .transpose()?;
         config.socks_proxy_url = validate_socks_proxy(config.socks_proxy_url.as_deref())?;
-        config.blocklist_url = validate_blocklist(config.blocklist_url.as_deref())?;
+        let blocklist =
+            crate::blocklist::load_local(config.blocklist_url.as_deref())?.map(Arc::new);
+        let tracker_client =
+            trackers::http_client(config.allow_loopback, config.socks_proxy_url.as_deref())?;
+        let state_dir = config
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| config.default_save_dir.join(".slipstream-torrents"));
+        let state_dir = std::path::absolute(strip_verbatim_disk_prefix(&state_dir)?)?;
+        let ownership = TorrentOwnershipStore::open(&state_dir)?;
+        let file_handles = FileHandleCache::new(config.max_open_files);
         let ratelimits = limits(
             config.global_download_limit_bps,
             config.global_upload_limit_bps,
@@ -172,28 +219,45 @@ impl TorrentManager {
                 };
                 let attempt = stop.child_token();
                 let cancel_attempt = attempt.clone().drop_guard();
+                let (disable_dht_persistence, dht_config) = match &config.dht_persistence_path {
+                    Some(path) if config.enable_dht => (
+                        false,
+                        Some(librqbit::dht::PersistentDhtConfig {
+                            config_filename: Some(path.clone()),
+                            ..Default::default()
+                        }),
+                    ),
+                    _ => (true, None),
+                };
                 let start = Session::new_with_opts(
                     config.default_save_dir.clone(),
                     SessionOptions {
                         disable_dht: !config.enable_dht,
-                        disable_dht_persistence: true,
+                        disable_dht_persistence,
+                        dht_config,
                         listen_port_range,
                         enable_upnp_port_forwarding: config.enable_upnp,
                         socks_proxy_url: config.socks_proxy_url.clone(),
-                        blocklist_url: config.blocklist_url.clone(),
+                        tracker_http_client: Some(tracker_client.clone()),
+                        peer_ip_filter: blocklist
+                            .clone()
+                            .map(|list| Arc::new(move |ip| list.contains(ip)) as _),
+                        metadata_paths: Some(Arc::new(|bytes| {
+                            let manifest =
+                                crate::metadata::parse_wire_metadata(bytes, Path::new(""))?;
+                            let paths = manifest
+                                .file_specs
+                                .into_iter()
+                                .map(|file| PathBuf::from(file.relative_path))
+                                .collect();
+                            Ok((manifest.name, paths))
+                        })),
                         ratelimits,
                         cancellation_token: Some(attempt),
                         ..Default::default()
                     },
                 );
-                let result = if config.blocklist_url.is_some() {
-                    // librqbit 8.1.1 panics if it cannot read or decompress the blocklist.
-                    tokio::spawn(start).await.map_err(|error| {
-                        TorrentError::Session(format!("could not load local blocklist: {error}"))
-                    })?
-                } else {
-                    start.await
-                };
+                let result = start.await;
                 attempts -= 1;
                 match result {
                     Ok(session) => {
@@ -205,7 +269,7 @@ impl TorrentManager {
                 }
             }
         };
-        Ok(Self {
+        let manager = Self {
             inner: Arc::new(ManagerInner {
                 config,
                 session,
@@ -213,8 +277,19 @@ impl TorrentManager {
                 shutting_down: AtomicBool::new(false),
                 stop,
                 entries: RwLock::new(BTreeMap::new()),
+                claims: claims::PathClaims::default(),
+                ownership,
+                file_handles,
             }),
-        })
+        };
+        manager.inner.restore_entries().await?;
+        manager.inner.start_usage_checkpoints();
+        Ok(manager)
+    }
+
+    /// Number of payload handles retained by this session.
+    pub fn open_file_handle_count(&self) -> usize {
+        self.inner.file_handles.len()
     }
 
     pub fn listen_port(&self) -> Option<u16> {
@@ -234,13 +309,23 @@ impl TorrentManager {
     }
 
     pub async fn add_torrent(&self, req: AddTorrentRequest) -> Result<String, TorrentError> {
-        let options = TorrentAddOptions {
-            save_dir: req.save_dir.map(PathBuf::from),
-            selected_file_indices: req.selected_file_indices,
-            sequential: Some(req.sequential),
-            start_paused: req.start_paused,
-            ..Default::default()
-        };
+        self.add_torrent_with_options(req, TorrentAddOptions::default())
+            .await
+    }
+
+    pub async fn add_torrent_with_options(
+        &self,
+        req: AddTorrentRequest,
+        mut options: TorrentAddOptions,
+    ) -> Result<String, TorrentError> {
+        options.save_dir = req.save_dir.map(PathBuf::from).or(options.save_dir);
+        options.selected_file_indices = req.selected_file_indices.or(options.selected_file_indices);
+        options.sequential = Some(req.sequential);
+        options.first_and_last_pieces_first = req
+            .first_and_last_pieces_first
+            .or(options.first_and_last_pieces_first);
+        options.overwrite |= req.overwrite_existing;
+        options.start_paused = req.start_paused;
         if is_magnet_source(&req.source) {
             return self.add_magnet(&req.source, options).await;
         }
@@ -255,11 +340,11 @@ impl TorrentManager {
         source: &str,
         save_dir: Option<&Path>,
         cancel: CancellationToken,
-    ) -> Result<(TorrentPreviewResult, Option<Bytes>), TorrentError> {
+    ) -> Result<(TorrentPreviewResult, Option<Bytes>, Vec<SocketAddr>), TorrentError> {
         // A network lookup must not hold the lifecycle lock through shutdown.
         self.inner.check_running()?;
         let save_dir = self.inner.save_dir(save_dir)?;
-        let (metadata, magnet, bytes, seen_peers) = tokio::select! {
+        let (metadata, magnet, bytes, mut seen_peers) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(TorrentError::InvalidState("preview canceled".into()));
@@ -276,6 +361,9 @@ impl TorrentManager {
         if let Some(magnet) = &magnet {
             validate_magnet_hashes(magnet, &metadata)?;
         }
+        if metadata.private {
+            seen_peers.clear();
+        }
         let trackers = magnet.as_ref().map_or_else(
             || torrent_trackers(Some(&metadata), None, &[]),
             |magnet| magnet.trackers.clone(),
@@ -284,6 +372,7 @@ impl TorrentManager {
             .name
             .or_else(|| magnet.as_ref().map(ParsedMagnet::safe_display_name))
             .unwrap_or_else(|| info_hash.clone());
+        let seen_peer_count = u32::try_from(seen_peers.len()).unwrap_or(u32::MAX);
         Ok((
             TorrentPreviewResult {
                 info_hash,
@@ -295,11 +384,12 @@ impl TorrentManager {
                 private: metadata.private,
                 trackers,
                 files: metadata.files,
-                seen_peers,
+                seen_peers: seen_peer_count,
                 is_magnet: magnet.is_some(),
                 preview_token: None,
             },
             Some(bytes),
+            seen_peers,
         ))
     }
 
@@ -307,11 +397,19 @@ impl TorrentManager {
         &self,
         source: &str,
         save_dir: &Path,
-    ) -> Result<(TorrentMetadata, Option<ParsedMagnet>, Bytes, u32), TorrentError> {
+    ) -> Result<
+        (
+            TorrentMetadata,
+            Option<ParsedMagnet>,
+            Bytes,
+            Vec<SocketAddr>,
+        ),
+        TorrentError,
+    > {
         if !is_magnet_source(source) {
             let bytes = read_torrent_file(Path::new(source)).await?;
             let metadata = parse_torrent_bytes(&bytes, save_dir)?;
-            return Ok((metadata, None, bytes.into(), 0));
+            return Ok((metadata, None, bytes.into(), Vec::new()));
         }
 
         let magnet = self.inspect_magnet(source)?;
@@ -347,8 +445,12 @@ impl TorrentManager {
             .map_err(session_error)?;
         let resolved = resolved_magnet(response)?;
         let metadata = crate::metadata::parse_wire_metadata(&resolved.torrent_bytes, save_dir)?;
-        let seen_peers = u32::try_from(resolved.seen_peers.len()).unwrap_or(u32::MAX);
-        Ok((metadata, Some(magnet), resolved.torrent_bytes, seen_peers))
+        Ok((
+            metadata,
+            Some(magnet),
+            resolved.torrent_bytes,
+            resolved.seen_peers,
+        ))
     }
 
     pub async fn add_torrent_bytes(
@@ -368,7 +470,7 @@ impl TorrentManager {
     ) -> Result<String, TorrentError> {
         let _running = self.inner.running().await?;
         let save_dir = self.inner.save_dir(options.save_dir.as_deref())?;
-        let (metadata, magnet) = if is_magnet_source(&source) {
+        let (mut metadata, magnet) = if is_magnet_source(&source) {
             let magnet = self.inspect_magnet(&source)?;
             let mut metadata = crate::metadata::parse_wire_metadata(&bytes, &save_dir)?;
             validate_magnet_hashes(&magnet, &metadata)?;
@@ -388,11 +490,23 @@ impl TorrentManager {
         } else {
             (parse_torrent_bytes(&bytes, &save_dir)?, None)
         };
+        let effective_save_dir = effective_torrent_dir(&save_dir, &metadata)?;
+        if effective_save_dir != save_dir {
+            reresolve_metadata_paths(&mut metadata, &effective_save_dir)?;
+        }
         let id = metadata
             .info_hash_v1
             .map(hex::encode)
             .ok_or_else(unsupported_v2)?;
-        let entry = Arc::new(Entry::new(id.clone(), source, save_dir, magnet, options));
+        let entry = Arc::new(Entry::new(
+            id.clone(),
+            source,
+            save_dir,
+            effective_save_dir,
+            magnet,
+            options,
+            self.inner.ownership.load(&id)?,
+        ));
         let _operation = entry.operation.lock().await;
         self.inner.insert(&entry)?;
         if let Err(error) = self
@@ -400,6 +514,18 @@ impl TorrentManager {
             .attach(&entry, bytes, Arc::new(metadata), false, None)
             .await
         {
+            self.inner.entries.write().unwrap().remove(&id);
+            return Err(error);
+        }
+        if let Err(error) = self.inner.persist_registration(&entry) {
+            let handle = entry.state.lock().unwrap().handle.clone();
+            if let Some(handle) = handle {
+                let _ = handle.wait_until_initialized().await;
+                let _ = self
+                    .inner
+                    .detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
+                    .await;
+            }
             self.inner.entries.write().unwrap().remove(&id);
             return Err(error);
         }
@@ -424,12 +550,18 @@ impl TorrentManager {
         let entry = Arc::new(Entry::new(
             id.clone(),
             uri.trim().to_owned(),
+            save_dir.clone(),
             save_dir,
             Some(magnet),
             options,
+            self.inner.ownership.load(&id)?,
         ));
         let _operation = entry.operation.lock().await;
         self.inner.insert(&entry)?;
+        if let Err(error) = self.inner.persist_registration(&entry) {
+            self.inner.entries.write().unwrap().remove(&id);
+            return Err(error);
+        }
         self.inner.start_resolution(&entry);
         Ok(id)
     }
@@ -485,7 +617,8 @@ impl TorrentManager {
         let entry = self.inner.entry(id)?;
         let _operation = entry.operation.lock().await;
         self.inner.check_entry(&entry)?;
-        self.inner.pause_entry(&entry).await
+        self.inner.pause_entry(&entry).await?;
+        self.inner.persist_registration(&entry)
     }
 
     pub async fn resume(&self, id: &str) -> Result<(), TorrentError> {
@@ -507,12 +640,36 @@ impl TorrentManager {
                     .await
                     .map_err(session_error)?;
             }
+            let (metadata, indices, access) = {
+                let state = entry.state.lock().unwrap();
+                (
+                    state.metadata.clone(),
+                    state.options.selected_file_indices.clone(),
+                    state.access.clone(),
+                )
+            };
             if failed || handle.is_paused() {
+                if let Some(metadata) = metadata {
+                    check_selected_destinations(
+                        &metadata,
+                        indices.as_deref(),
+                        false,
+                        &entry.files,
+                    )?;
+                }
+                if failed {
+                    if let Some(access) = &access {
+                        access.set_read_only(false);
+                    }
+                }
                 self.inner
                     .session
                     .unpause(&handle)
                     .await
                     .map_err(session_error)?;
+            }
+            if let Some(access) = access {
+                access.set_paused(false);
             }
             entry.state.lock().unwrap().options.start_paused = false;
         } else {
@@ -539,7 +696,7 @@ impl TorrentManager {
             }
         }
         entry.state.lock().unwrap().updated_at = Utc::now();
-        Ok(())
+        self.inner.persist_registration(&entry)
     }
 
     pub async fn force_recheck(&self, id: &str) -> Result<(), TorrentError> {
@@ -559,6 +716,7 @@ impl TorrentManager {
             state.bitmap_synced = false;
             entry.bitmap.write().unwrap().set_bits(&[]);
             state.error = None;
+            state.existing_file_conflicts = None;
             state.reset_completion_after_recheck = true;
             state.updated_at = Utc::now();
             state.bytes.clone().zip(state.metadata.clone())
@@ -616,7 +774,7 @@ impl TorrentManager {
             entry.cancel_resolution().await;
             self.inner.start_resolution(&entry);
         }
-        Ok(())
+        self.inner.persist_registration(&entry)
     }
 
     pub async fn reannounce(&self, id: &str) -> Result<(), TorrentError> {
@@ -653,7 +811,8 @@ impl TorrentManager {
             .map_err(|error| TorrentError::Session(format!("storage move task failed: {error}")))?
     }
 
-    pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), TorrentError> {
+    /// Returns existing paths that were preserved by the ownership or selection check.
+    pub async fn remove(&self, id: &str, delete_files: bool) -> Result<Vec<PathBuf>, TorrentError> {
         let _running = self.inner.running().await?;
         let entry = self.inner.entry(id)?;
         let _operation = entry.operation.lock().await;
@@ -661,44 +820,26 @@ impl TorrentManager {
         entry.cancel_resolution().await;
         let handle = entry.state.lock().unwrap().handle.clone();
         if let Some(handle) = handle {
-            // Wait for rqbit's checksum task before detaching its open files.
             let _ = handle.wait_until_initialized().await;
-            let delete_result = self
-                .inner
-                .session
-                .delete(TorrentIdOrHash::Id(handle.id()), delete_files)
-                .await;
-            if delete_result.is_ok()
-                || self
-                    .inner
-                    .session
-                    .get(TorrentIdOrHash::Id(handle.id()))
-                    .is_none()
-            {
-                let mut state = entry.state.lock().unwrap();
-                state.handle = None;
-                state.updated_at = Utc::now();
-            }
-            if let Err(error) = delete_result {
-                let error = session_error(error);
-                entry.set_error(&error);
-                return Err(error);
-            }
+            self.inner
+                .detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
+                .await?;
         }
+        let mut skipped = Vec::new();
         if delete_files {
-            let (save_dir, metadata) = {
-                let state = entry.state.lock().unwrap();
-                (state.save_dir.clone(), state.metadata.clone())
-            };
-            if let Some(metadata) = metadata {
-                if let Err(error) = cleanup_deleted_files(&save_dir, &metadata) {
-                    entry.set_error(&error);
-                    return Err(error);
-                }
+            let state = entry.state.lock().unwrap();
+            if let Some(metadata) = &state.metadata {
+                skipped = cleanup_deleted_files(
+                    &state.base_save_dir,
+                    metadata,
+                    state.options.selected_file_indices.as_deref(),
+                    &entry.files,
+                )?;
             }
         }
+        self.inner.unregister(id)?;
         self.inner.entries.write().unwrap().remove(id);
-        Ok(())
+        Ok(skipped)
     }
 
     pub fn set_global_rate_limits(
@@ -803,20 +944,23 @@ impl TorrentManager {
         if let Some((bytes, metadata)) = manifest {
             self.inner.reattach(&entry, bytes, metadata).await?;
         }
-        Ok(())
+        self.inner.persist_registration(&entry)
     }
 
-    /// Records the preference. librqbit v8 always prioritizes the first and last
-    /// pieces of each file, followed by the remaining pieces in file order.
     pub async fn set_sequential(&self, id: &str, sequential: bool) -> Result<(), TorrentError> {
         let _running = self.inner.running().await?;
         let entry = self.inner.entry(id)?;
         let _operation = entry.operation.lock().await;
         self.inner.check_entry(&entry)?;
-        let mut state = entry.state.lock().unwrap();
-        state.options.sequential = Some(sequential);
-        state.updated_at = Utc::now();
-        Ok(())
+        {
+            let mut state = entry.state.lock().unwrap();
+            state.options.sequential = Some(sequential);
+            if let Some(handle) = &state.handle {
+                handle.set_file_edge_priority(state.options.file_edge_priority(&self.inner.config));
+            }
+            state.updated_at = Utc::now();
+        }
+        self.inner.persist_registration(&entry)
     }
 
     pub fn stats(&self, id: &str) -> Result<TorrentStatsReport, TorrentError> {
@@ -866,6 +1010,17 @@ impl TorrentManager {
                 self.inner.check_running()?;
                 let report = self.stats(id)?;
                 if let Some(error) = report.snapshot.error_message {
+                    if let Some(paths) = self
+                        .inner
+                        .entry(id)?
+                        .state
+                        .lock()
+                        .unwrap()
+                        .existing_file_conflicts
+                        .clone()
+                    {
+                        return Err(TorrentError::ExistingFileConflict { paths });
+                    }
                     return Err(TorrentError::Session(error));
                 }
                 if (completion && report.finished) || (!completion && report.initialized) {
@@ -890,7 +1045,11 @@ impl TorrentManager {
             }
         }
         let _cancel_guard = CancelOnDrop(&self.inner.stop);
-        for entry in self.inner.list_entries() {
+        let entries = self.inner.list_entries();
+        for entry in &entries {
+            entry.evict_file_handles();
+        }
+        for entry in entries {
             let _operation = entry.operation.lock().await;
             entry.cancel_resolution().await;
             let handle = {
@@ -903,7 +1062,9 @@ impl TorrentManager {
                 if handle.live().is_none() && !handle.is_paused() {
                     let _ = handle.wait_until_initialized().await;
                 }
-                let _ = self.inner.pause_handle_and_record(&entry, &handle).await;
+                if let Err(error) = self.inner.pause_handle_and_record(&entry, &handle).await {
+                    tracing::warn!(id = %entry.id, %error, "could not checkpoint torrent at shutdown");
+                }
             }
         }
         self.inner.stop.cancel();
@@ -914,6 +1075,9 @@ impl TorrentManager {
 impl Drop for TorrentManager {
     fn drop(&mut self) {
         self.inner.stop.cancel();
+        for entry in self.inner.list_entries() {
+            entry.evict_file_handles();
+        }
     }
 }
 
@@ -962,15 +1126,55 @@ impl ManagerInner {
                 entry.id
             )));
         }
+        self.load_usage(entry)?;
         entries.insert(entry.id.clone(), entry.clone());
         Ok(())
     }
 
     fn save_dir(&self, path: Option<&Path>) -> Result<PathBuf, TorrentError> {
         let base = &self.config.default_save_dir;
-        let output = path.map_or_else(|| base.clone(), |path| base.join(path));
-        validate_output(base, &output)?;
-        Ok(output)
+        match path {
+            None => Ok(base.clone()),
+            Some(p) if p.is_absolute() => {
+                let stripped = strip_verbatim_disk_prefix(p)?;
+                validate_local_path(&stripped)?;
+                let output = std::path::absolute(&stripped)?;
+                validate_save_directory(&output)?;
+                Ok(output)
+            }
+            Some(p) => {
+                validate_local_path(p)?;
+                let output = base.join(p);
+                validate_output(base, &output)?;
+                Ok(output)
+            }
+        }
+    }
+
+    fn reserve_paths(
+        &self,
+        entry: &Entry,
+        metadata: &TorrentMetadata,
+        paths: &[PathBuf],
+    ) -> Result<claims::Reservation, TorrentError> {
+        self.claims.reserve(
+            &entry.id,
+            metadata
+                .file_specs
+                .iter()
+                .zip(paths)
+                .filter(|(file, _)| !file.is_padding)
+                .map(|(_, path)| path.as_path()),
+            [
+                Some(self.ownership.directory()),
+                self.config
+                    .dht_persistence_path
+                    .as_deref()
+                    .and_then(Path::parent),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 
     async fn detach(
@@ -993,6 +1197,11 @@ impl ManagerInner {
         if result.is_ok() || self.session.get(id).is_none() {
             let mut state = entry.state.lock().unwrap();
             state.handle = None;
+            if let Some(access) = state.access.take() {
+                access.set_paused(true);
+                state.previous_seeding =
+                    state.previous_seeding.saturating_add(access.seeding_time());
+            }
             state.previous_uploads = state
                 .previous_uploads
                 .saturating_add(live.map_or(0, |live| live.get_uploaded_bytes()));
@@ -1002,7 +1211,8 @@ impl ManagerInner {
         if let Err(error) = &result {
             entry.set_error(error);
         }
-        result
+        result?;
+        self.persist_usage(entry)
     }
 
     async fn reattach(
@@ -1023,31 +1233,38 @@ impl ManagerInner {
         let entry = self.entry(id)?;
         let _operation = entry.operation.lock().await;
         self.check_entry(&entry)?;
-        let target_dir = self.save_dir(Some(new_save_dir))?;
-        let (old_dir, handle, manifest) = {
+        let target_base = self.save_dir(Some(new_save_dir))?;
+        let (old_base, old_dir, handle, manifest, selection) = {
             let state = entry.state.lock().unwrap();
-            if state.save_dir == target_dir {
-                return Ok(());
-            }
             (
+                state.base_save_dir.clone(),
                 state.save_dir.clone(),
                 state.handle.clone(),
                 state.bytes.clone().zip(state.metadata.clone()),
+                state.options.selected_file_indices.clone(),
             )
         };
-        fs::create_dir_all(&target_dir)?;
-        reject_existing_links(&target_dir)?;
         let Some((bytes, metadata)) = manifest else {
+            fs::create_dir_all(&target_base)?;
+            validate_save_directory(&target_base)?;
             let mut state = entry.state.lock().unwrap();
-            state.save_dir = target_dir;
+            state.base_save_dir = target_base.clone();
+            state.save_dir = target_base;
             state.updated_at = Utc::now();
-            return Ok(());
+            drop(state);
+            return self.persist_registration(&entry);
         };
+        let target_dir = effective_torrent_dir(&target_base, &metadata)?;
+        if claims::path_key(&old_dir)? == claims::path_key(&target_dir)? {
+            return Ok(());
+        }
         let target_paths = metadata
             .file_specs
             .iter()
             .map(|spec| safe_join_under(&target_dir, &spec.relative_path))
             .collect::<Result<Vec<_>, _>>()?;
+        let _target_claims = self.reserve_paths(&entry, &metadata, &target_paths)?;
+        validate_save_directory(&target_dir)?;
         if let Some(handle) = handle {
             self.detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
                 .await?;
@@ -1055,9 +1272,18 @@ impl ManagerInner {
         let moved = tokio::task::spawn_blocking({
             let metadata = metadata.clone();
             let target_dir = target_dir.clone();
+            let files = entry.files.clone();
+            let target_base = target_base.clone();
             move || {
-                let relocation =
-                    relocation::move_files(old_dir, target_dir, &metadata, &target_paths)?;
+                let relocation = relocation::move_files(
+                    old_dir,
+                    target_dir,
+                    (old_base, target_base),
+                    &metadata,
+                    &target_paths,
+                    selection.as_deref(),
+                    files,
+                )?;
                 Ok::<_, TorrentError>((relocation, target_paths))
             }
         })
@@ -1074,7 +1300,13 @@ impl ManagerInner {
         let mut metadata = metadata;
         Arc::make_mut(&mut metadata).resolved_paths = target_paths;
         if let Err(error) = self
-            .attach(&entry, bytes, metadata, true, Some(target_dir))
+            .attach(
+                &entry,
+                bytes,
+                metadata,
+                true,
+                Some((target_base, target_dir)),
+            )
             .await
         {
             let error = tokio::task::spawn_blocking(move || relocation.rollback(error))
@@ -1086,7 +1318,7 @@ impl ManagerInner {
             return Err(error);
         }
         relocation.cleanup();
-        Ok(())
+        self.persist_registration(&entry)
     }
 
     async fn attach(
@@ -1095,13 +1327,18 @@ impl ManagerInner {
         bytes: Bytes,
         metadata: Arc<TorrentMetadata>,
         reuse_files: bool,
-        save_dir: Option<PathBuf>,
+        save_dir: Option<(PathBuf, PathBuf)>,
     ) -> Result<(), TorrentError> {
-        let (options, save_dir, extra_trackers) = {
+        let (options, base_save_dir, save_dir, extra_trackers) = {
             let state = entry.state.lock().unwrap();
+            let (base_save_dir, save_dir) = match save_dir {
+                Some(target) => target,
+                None => (state.base_save_dir.clone(), state.save_dir.clone()),
+            };
             (
                 state.options.clone(),
-                save_dir.unwrap_or_else(|| state.save_dir.clone()),
+                base_save_dir,
+                save_dir,
                 state.extra_trackers.clone(),
             )
         };
@@ -1114,31 +1351,34 @@ impl ManagerInner {
         if let Some(indices) = &options.selected_file_indices {
             validate_selection(&metadata, indices)?;
         }
-        let vetted_tiers;
-        let engine_trackers = if !self.config.enable_trackers {
-            None
-        } else if let Some(magnet) = entry.magnet.as_ref().filter(|_| reuse_files) {
-            // Initial magnet metadata already carries vetted trackers. Recheck the current list on reattach.
-            vetted_tiers = [self.magnet_trackers(magnet, &extra_trackers, false).await];
-            Some((vetted_tiers[0].first(), vetted_tiers.as_slice()))
+        let claims = self.reserve_paths(entry, &metadata, &metadata.resolved_paths)?;
+        let trackers = if self.config.enable_trackers {
+            trackers::engine_trackers(
+                tracker_urls(Some(&metadata), entry.magnet.as_ref(), &extra_trackers),
+                false,
+                self.config.allow_loopback,
+            )
+            .await
         } else {
-            Some((
-                metadata.announce.as_ref(),
-                metadata.announce_list.as_slice(),
-            ))
+            Vec::new()
         };
-        let engine_bytes = engine_manifest(&bytes, engine_trackers)?;
+        let tiers = [trackers];
+        let engine_bytes = engine_manifest(&bytes, Some((tiers[0].first(), &tiers)))?;
+        let access = self.file_handles.for_torrent(options.start_paused);
         let factory = ConfinedStorageFactory::new(
-            &self.config.default_save_dir,
+            &base_save_dir,
             &save_dir,
             entry.bitmap.clone(),
             entry.magnet.is_some(),
+            entry.files.clone(),
+            access.clone(),
         );
         let rqbit_options = factory.with_output(AddTorrentOptions {
             paused: options.start_paused,
-            only_files: options.selected_file_indices,
-            overwrite: reuse_files || options.overwrite,
-            initial_peers: Some(options.initial_peers),
+            only_files: options.selected_file_indices.clone(),
+            overwrite: options.overwrite && !reuse_files,
+            first_and_last_pieces_first: Some(options.file_edge_priority(&self.config)),
+            initial_peers: (!metadata.private).then_some(options.initial_peers),
             ratelimits: limits(options.download_limit_bps, options.upload_limit_bps)?,
             ..Default::default()
         })?;
@@ -1158,12 +1398,20 @@ impl ManagerInner {
             ));
         };
         let mut state = entry.state.lock().unwrap();
+        state.base_save_dir = base_save_dir;
         state.save_dir = save_dir;
         state.bytes = Some(bytes);
+        state.options.overwrite = false;
+        state.access = Some(access);
+        if metadata.private {
+            state.options.initial_peers.clear();
+        }
         state.metadata = Some(metadata);
         state.handle = Some(handle);
+        state.claims = Some(claims);
         state.peer_rate_samples.clear();
         state.error = None;
+        state.existing_file_conflicts = None;
         state.bitmap_synced = false;
         state.updated_at = Utc::now();
         Ok(())
@@ -1172,6 +1420,7 @@ impl ManagerInner {
     fn start_resolution(self: &Arc<Self>, entry: &Arc<Entry>) {
         let mut state = entry.state.lock().unwrap();
         state.error = None;
+        state.existing_file_conflicts = None;
         let Some(magnet) = &entry.magnet else {
             return;
         };
@@ -1243,9 +1492,12 @@ impl ManagerInner {
         udp_only: bool,
     ) -> Vec<String> {
         if self.config.enable_trackers {
-            magnet
-                .resolve_trackers(extra_trackers, udp_only, self.config.allow_loopback)
-                .await
+            trackers::engine_trackers(
+                magnet.trackers.iter().chain(extra_trackers),
+                udp_only,
+                self.config.allow_loopback,
+            )
+            .await
         } else {
             Vec::new()
         }
@@ -1257,18 +1509,22 @@ impl ManagerInner {
         resolved: librqbit::ListOnlyResponse,
         trackers: &[String],
     ) -> Result<(), TorrentError> {
-        let save_dir = entry.state.lock().unwrap().save_dir.clone();
+        let save_dir = entry.state.lock().unwrap().base_save_dir.clone();
         let mut metadata =
             crate::metadata::parse_wire_metadata(&resolved.torrent_bytes, &save_dir)?;
         if let Some(magnet) = &entry.magnet {
             validate_magnet_hashes(magnet, &metadata)?;
+        }
+        let effective_save_dir = effective_torrent_dir(&save_dir, &metadata)?;
+        if effective_save_dir != save_dir {
+            reresolve_metadata_paths(&mut metadata, &effective_save_dir)?;
         }
         if self.config.enable_trackers {
             metadata.announce = None;
             metadata.announce_list.clear();
             merge_metadata_trackers(&mut metadata, trackers);
         }
-        {
+        if !metadata.private {
             let mut state = entry.state.lock().unwrap();
             let peers = &mut state.options.initial_peers;
             peers.extend(resolved.seen_peers);
@@ -1280,9 +1536,10 @@ impl ManagerInner {
             resolved.torrent_bytes,
             Arc::new(metadata),
             false,
-            None,
+            Some((save_dir, effective_save_dir)),
         )
-        .await
+        .await?;
+        self.persist_registration(entry)
     }
 
     async fn pause_handle_and_record(
@@ -1298,7 +1555,10 @@ impl ManagerInner {
             state.peer_rate_samples.clear();
             state.updated_at = Utc::now();
         }
-        Ok(())
+        if let Some(access) = &entry.state.lock().unwrap().access {
+            access.set_paused(true);
+        }
+        self.persist_usage(entry)
     }
 
     async fn pause_entry(self: &Arc<Self>, entry: &Arc<Entry>) -> Result<(), TorrentError> {
@@ -1307,6 +1567,9 @@ impl ManagerInner {
             let mut state = entry.state.lock().unwrap();
             state.options.start_paused = true;
             state.updated_at = Utc::now();
+            if let Some(access) = &state.access {
+                access.set_paused(true);
+            }
             state.handle.clone()
         };
         if let Some(handle) = handle {
@@ -1369,27 +1632,50 @@ impl ManagerInner {
         entry: &Entry,
         indices: HashSet<usize>,
     ) -> Result<(), TorrentError> {
-        let handle = entry
-            .state
-            .lock()
-            .unwrap()
-            .handle
-            .clone()
-            .ok_or_else(unresolved)?;
-        handle
-            .wait_until_initialized()
-            .await
-            .map_err(session_error)?;
-        self.session
-            .update_only_files(&handle, &indices)
-            .await
-            .map_err(session_error)?;
+        let (handle, bytes, metadata, previous) = {
+            let state = entry.state.lock().unwrap();
+            (
+                state.handle.clone().ok_or_else(unresolved)?,
+                state.bytes.clone().ok_or_else(unresolved)?,
+                state.metadata.clone().ok_or_else(unresolved)?,
+                state.options.selected_file_indices.clone(),
+            )
+        };
         let mut indices: Vec<_> = indices.into_iter().collect();
         indices.sort_unstable();
-        let mut state = entry.state.lock().unwrap();
-        state.options.selected_file_indices = Some(indices);
-        state.updated_at = Utc::now();
-        Ok(())
+        if previous.as_ref() == Some(&indices) {
+            return Ok(());
+        }
+        check_selected_destinations(&metadata, Some(&indices), false, &entry.files)?;
+        self.detach(entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
+            .await?;
+        entry.state.lock().unwrap().options.selected_file_indices = Some(indices);
+        if let Err(error) = self
+            .attach(entry, bytes.clone(), metadata.clone(), true, None)
+            .await
+        {
+            entry.state.lock().unwrap().options.selected_file_indices = previous;
+            self.reattach(entry, bytes, metadata).await?;
+            return Err(error);
+        }
+        self.persist_registration(entry)
+    }
+}
+
+impl TorrentAddOptions {
+    fn file_edge_priority(&self, config: &TorrentManagerConfig) -> bool {
+        self.first_and_last_pieces_first
+            .unwrap_or_else(|| self.sequential.unwrap_or(config.default_sequential))
+    }
+}
+
+impl EntryState {
+    fn seeding_time(&self) -> Duration {
+        self.previous_seeding.saturating_add(
+            self.access
+                .as_ref()
+                .map_or(Duration::ZERO, |access| access.seeding_time()),
+        )
     }
 }
 
@@ -1397,9 +1683,11 @@ impl Entry {
     fn new(
         id: String,
         source: String,
+        base_save_dir: PathBuf,
         save_dir: PathBuf,
         magnet: Option<ParsedMagnet>,
         mut options: TorrentAddOptions,
+        files: PayloadFiles,
     ) -> Self {
         if let Some(indices) = &mut options.selected_file_indices {
             indices.sort_unstable();
@@ -1413,19 +1701,26 @@ impl Entry {
             created_at,
             operation: AsyncMutex::new(()),
             bitmap: Arc::new(RwLock::new(PieceBitmap::new(0, 0, 0))),
+            files,
             state: Mutex::new(EntryState {
+                base_save_dir,
                 save_dir,
                 options,
                 metadata: None,
                 bytes: None,
                 handle: None,
+                claims: None,
                 resolution: None,
                 error: None,
+                existing_file_conflicts: None,
                 bitmap_synced: false,
                 completed_at: None,
                 reset_completion_after_recheck: false,
                 extra_trackers: Vec::new(),
                 previous_uploads: 0,
+                previous_seeding: Duration::ZERO,
+                saved_usage: persistence::Usage::default(),
+                access: None,
                 seen_peers: 0,
                 peer_rate_samples: HashMap::new(),
                 updated_at: created_at,
@@ -1445,7 +1740,17 @@ impl Entry {
     fn set_error(&self, error: &TorrentError) {
         let mut state = self.state.lock().unwrap();
         state.error = Some(error.to_string());
+        state.existing_file_conflicts = match error {
+            TorrentError::ExistingFileConflict { paths } => Some(paths.clone()),
+            _ => None,
+        };
         state.updated_at = Utc::now();
+    }
+
+    fn evict_file_handles(&self) {
+        if let Some(access) = &self.state.lock().unwrap().access {
+            access.set_paused(true);
+        }
     }
 
     async fn cancel_resolution(&self) {
@@ -1621,43 +1926,6 @@ fn validate_socks_proxy(raw: Option<&str>) -> Result<Option<String>, TorrentErro
     Ok(Some(url.into()))
 }
 
-fn validate_blocklist(raw: Option<&str>) -> Result<Option<String>, TorrentError> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let invalid = || {
-        TorrentError::InvalidState(
-            "blocklist URL must name a regular local file via file://".into(),
-        )
-    };
-    let (scheme, suffix) = raw.split_once("://").ok_or_else(invalid)?;
-    if !scheme.eq_ignore_ascii_case("file")
-        || raw.chars().any(char::is_control)
-        || suffix.contains('\\')
-        // The URL parser removes literal and percent-encoded dot segments.
-        || suffix.to_ascii_lowercase().replace("%2e", ".").split('/').any(|part| part == "..")
-    {
-        return Err(invalid());
-    }
-    let url = Url::parse(raw).map_err(|_| invalid())?;
-    if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
-        return Err(invalid());
-    }
-    let path = url.to_file_path().map_err(|()| invalid())?;
-    validate_local_path(&path).map_err(|_| invalid())?;
-    if !path.is_absolute() {
-        return Err(invalid());
-    }
-    reject_existing_links(&path).map_err(|_| invalid())?;
-    let metadata = fs::symlink_metadata(&path).map_err(|_| invalid())?;
-    if is_link(&metadata) || !metadata.is_file() {
-        return Err(invalid());
-    }
-    Url::from_file_path(path.components().collect::<PathBuf>())
-        .map(|url| Some(url.into()))
-        .map_err(|()| invalid())
-}
-
 fn limits(down: Option<u64>, up: Option<u64>) -> Result<LimitsConfig, TorrentError> {
     fn limit(rate: Option<u64>) -> Result<Option<NonZeroU32>, TorrentError> {
         let rate = rate.unwrap_or(0);
@@ -1782,53 +2050,165 @@ async fn read_torrent_file(path: &Path) -> Result<Vec<u8>, TorrentError> {
     Ok(buf)
 }
 
-fn cleanup_deleted_files(save_dir: &Path, metadata: &TorrentMetadata) -> Result<(), TorrentError> {
-    let mut paths = Vec::new();
-    for (file, path) in metadata.file_specs.iter().zip(&metadata.resolved_paths) {
+fn check_selected_destinations(
+    metadata: &TorrentMetadata,
+    selected: Option<&[usize]>,
+    overwrite: bool,
+    files: &PayloadFiles,
+) -> Result<(), TorrentError> {
+    crate::storage::check_destinations(
+        metadata
+            .file_specs
+            .iter()
+            .zip(&metadata.resolved_paths)
+            .enumerate()
+            .filter(|(index, (file, _))| {
+                !file.is_padding && selected.is_none_or(|s| s.binary_search(index).is_ok())
+            })
+            .map(|(index, (file, path))| (index, Path::new(&file.relative_path), path)),
+        overwrite,
+        files,
+    )
+}
+
+fn cleanup_deleted_files(
+    base: &Path,
+    metadata: &TorrentMetadata,
+    selected: Option<&[usize]>,
+    files: &PayloadFiles,
+) -> Result<Vec<PathBuf>, TorrentError> {
+    let mut skipped = Vec::new();
+    for (index, (file, path)) in metadata
+        .file_specs
+        .iter()
+        .zip(&metadata.resolved_paths)
+        .enumerate()
+    {
         if file.is_padding {
             continue;
         }
-        validate_output(save_dir, path)?;
-        match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(meta) if is_link(&meta) => return Err(PathSecurityError::EscapesBaseDir.into()),
-            Ok(meta) if meta.file_type().is_file() => {
-                std::fs::remove_file(path)?;
-            }
-            Ok(_) => {
-                return Err(TorrentError::Session(format!(
-                    "could not delete non-regular path {}",
-                    path.display()
-                )));
-            }
+        let deleted = if selected.is_some_and(|indices| indices.binary_search(&index).is_err()) {
+            matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        } else {
+            remove_owned_payload(path, Path::new(&file.relative_path), index, files)?
+        };
+        if !deleted {
+            skipped.push(path.clone());
         }
-        paths.push(path.as_path());
     }
-    cleanup_empty_dirs(save_dir, paths)
+    cleanup_created_dirs(base, files)?;
+    Ok(skipped)
 }
 
-fn cleanup_empty_dirs<'a>(
+fn effective_torrent_dir(
     save_dir: &Path,
-    paths: impl IntoIterator<Item = &'a Path>,
-) -> Result<(), TorrentError> {
-    let dirs: HashSet<_> = paths
-        .into_iter()
-        .flat_map(|path| path.ancestors().skip(1))
-        .filter(|dir| *dir != save_dir && dir.starts_with(save_dir))
-        .collect();
-    let mut dirs: Vec<_> = dirs.into_iter().collect();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.as_os_str().len()));
-    for dir in dirs {
-        validate_output(save_dir, dir)?;
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) if !is_link(&meta) && meta.is_dir() => {
-                let _ = std::fs::remove_dir(dir);
+    metadata: &TorrentMetadata,
+) -> Result<PathBuf, TorrentError> {
+    if !metadata.multi_file {
+        return Ok(save_dir.to_path_buf());
+    }
+    let Some(folder_name) = metadata
+        .name
+        .as_deref()
+        .and_then(|name| slipstream_protocol::sanitize_filename(name).ok())
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(save_dir.to_path_buf());
+    };
+    let already_named = save_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|existing| {
+            #[cfg(windows)]
+            {
+                existing.eq_ignore_ascii_case(&folder_name)
             }
-            _ => {}
+            #[cfg(not(windows))]
+            {
+                existing == folder_name
+            }
+        });
+    if already_named {
+        return Ok(save_dir.to_path_buf());
+    }
+    safe_join_under(save_dir, &folder_name).map_err(TorrentError::from)
+}
+
+fn reresolve_metadata_paths(
+    metadata: &mut TorrentMetadata,
+    save_dir: &Path,
+) -> Result<(), TorrentError> {
+    metadata.resolved_paths = metadata
+        .file_specs
+        .iter()
+        .map(|spec| safe_join_under(save_dir, &spec.relative_path))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(())
+}
+
+fn prepare_dht_persistence(path: &Path) -> Result<PathBuf, TorrentError> {
+    let path = strip_verbatim_disk_prefix(path)?;
+    validate_local_path(&path)?;
+    let path = std::path::absolute(path)?;
+    let parent = path.parent().ok_or(PathSecurityError::EscapesBaseDir)?;
+    let dir = parent.join("dht-state");
+    validate_save_directory(&dir)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    validate_save_directory(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(TorrentError::InvalidState(
+                "DHT state directory is not private".into(),
+            ));
         }
     }
-    Ok(())
+    // librqbit also opens dht.json.tmp.<pid> with truncation.
+    for child in fs::read_dir(&dir)? {
+        let path = child?.path();
+        payload_identity(&open_regular_file(&path)?)?;
+    }
+    let file_name = path.file_name().ok_or(PathSecurityError::EscapesBaseDir)?;
+    Ok(safe_join_under(
+        &dir,
+        crate::storage::path_text(Path::new(file_name))?,
+    )?)
+}
+
+fn strip_verbatim_disk_prefix(path: &Path) -> Result<PathBuf, TorrentError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            if let Prefix::VerbatimDisk(drive) = prefix.kind() {
+                if !matches!(components.next(), Some(Component::RootDir)) {
+                    return Err(PathSecurityError::EscapesBaseDir.into());
+                }
+                let mut normalized = PathBuf::from(format!("{}:\\", char::from(drive)));
+                for component in components {
+                    let Component::Normal(part) = component else {
+                        return Err(PathSecurityError::Traversal.into());
+                    };
+                    let part = crate::storage::path_text(Path::new(part))?;
+                    if part.contains([':', '/', '\\']) || part.ends_with(['.', ' ']) {
+                        return Err(PathSecurityError::InvalidCharacter.into());
+                    }
+                    normalized.push(part);
+                }
+                return Ok(normalized);
+            }
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 fn unresolved() -> TorrentError {
@@ -1837,4 +2217,114 @@ fn unresolved() -> TorrentError {
 
 fn unsupported_v2() -> TorrentError {
     TorrentError::Unsupported("librqbit v8.1.1 requires a BTv1 info hash for transfers".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bencode::{self, BencodeValue},
+        build_v1_single_file_torrent,
+    };
+
+    #[test]
+    fn dht_state_is_isolated_and_rejects_aliased_persistence_files() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = root.path().join("dht.json");
+        fs::write(&configured, b"existing unrelated file").unwrap();
+        let state = prepare_dht_persistence(&configured).unwrap();
+        assert_eq!(state, root.path().join("dht-state/dht.json"));
+        let temporary = state.with_file_name(format!("dht.json.tmp.{}", std::process::id()));
+        fs::hard_link(&configured, &temporary).unwrap();
+        assert!(prepare_dht_persistence(&configured).is_err());
+        assert_eq!(fs::read(configured).unwrap(), b"existing unrelated file");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_disk_path_rejects_components_that_could_replace_the_drive() {
+        assert_eq!(
+            strip_verbatim_disk_prefix(Path::new(r"\\?\E:\folder\download")).unwrap(),
+            Path::new(r"E:\folder\download"),
+        );
+        for malformed in [
+            r"\\?\E:\folder\C:\other",
+            r"\\?\E:\folder\/C:/other",
+            r"\\?\E:\folder\..\other",
+        ] {
+            assert!(strip_verbatim_disk_prefix(Path::new(malformed)).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_private_magnet_clears_preview_peers_and_resolution_checks_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(TorrentManagerConfig {
+            default_save_dir: root.path().to_owned(),
+            enable_dht: false,
+            enable_trackers: false,
+            listen_port_range: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let first = build_v1_single_file_torrent("file.bin", b"public", 16384).unwrap();
+        let private = build_v1_single_file_torrent("file.bin", b"private", 16384).unwrap();
+        let BencodeValue::Dict(mut root_dict) = bencode::decode(&private).unwrap() else {
+            panic!()
+        };
+        let Some(BencodeValue::Dict(info)) = root_dict.get_mut(b"info".as_slice()) else {
+            panic!()
+        };
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let private = Bytes::from(bencode::encode(&BencodeValue::Dict(root_dict)));
+        let hash = parse_torrent_bytes(&private, root.path())
+            .unwrap()
+            .info_hash_v1
+            .unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{}", hex::encode(hash));
+        let paused = TorrentAddOptions {
+            start_paused: true,
+            ..Default::default()
+        };
+        let first_id = manager
+            .add_torrent_bytes(&first, paused.clone())
+            .await
+            .unwrap();
+        let id = manager.add_magnet(&magnet, paused.clone()).await.unwrap();
+        let entry = manager.inner.entry(&id).unwrap();
+        let result = manager
+            .inner
+            .session
+            .add_torrent(
+                AddTorrent::from_bytes(private.clone()),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.inner.finish_resolution(&entry, resolved_magnet(result).unwrap(), &[]).await,
+            Err(TorrentError::InvalidState(message)) if message.contains("already claimed"),
+        ));
+        manager.remove(&first_id, true).await.unwrap();
+        manager.remove(&id, false).await.unwrap();
+        let id = manager
+            .add_pre_resolved_torrent(
+                magnet,
+                private,
+                TorrentAddOptions {
+                    initial_peers: vec!["192.0.2.1:6881".parse().unwrap()],
+                    ..paused
+                },
+            )
+            .await
+            .unwrap();
+        let entry = manager.inner.entry(&id).unwrap();
+        assert!(entry.state.lock().unwrap().options.initial_peers.is_empty());
+        assert_eq!(manager.peer_summary(&id).unwrap().seen, 0);
+        manager.shutdown().await;
+    }
 }
