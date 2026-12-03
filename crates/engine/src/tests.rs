@@ -296,8 +296,8 @@ const KIB: usize = 1024;
 const CHUNK: usize = 16 * KIB;
 const WAIT: Duration = Duration::from_secs(20);
 
-#[path = "tests/mister.rs"]
-mod mister;
+#[path = "tests/resilience.rs"]
+mod resilience;
 
 #[derive(Debug, Clone)]
 struct Request {

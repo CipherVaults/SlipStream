@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Write},
     mem::size_of,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -17,13 +17,14 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
+    Foundation::GENERIC_READ,
     Security::Cryptography::{
         BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
         BCRYPT_SHA256_ALG_HANDLE,
     },
     Storage::FileSystem::{
         FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        GetLongPathNameW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
@@ -381,9 +382,7 @@ fn file_for_operation(path: &Path, delete: bool) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if path.as_os_str() != opened_file_path(&file)? {
-        return Err(invalid("transfer path changed during open"));
-    }
+    check_handle_path(&opened_file_path(&file)?, path)?;
     Ok(file)
 }
 
@@ -410,8 +409,29 @@ pub(crate) fn final_handle_path(file: &File) -> io::Result<OsString> {
 }
 
 pub(crate) fn verify_handle_path(file: &File, expected: &Path) -> io::Result<PathBuf> {
-    let actual = local_drive_path(Path::new(&final_handle_path(file)?))?;
-    let expected = local_drive_path(expected)?;
+    check_handle_path(&final_handle_path(file)?, expected)
+}
+
+fn check_handle_path(opened: &OsStr, expected: &Path) -> io::Result<PathBuf> {
+    let actual = local_drive_path(Path::new(opened))?;
+    let mut expected = local_drive_path(expected)?;
+    if let (Some(parent), Some(leaf)) = (expected.parent(), expected.file_name()) {
+        validate_existing_ancestors(parent)?;
+        let parent_file = directory_handle(parent, FILE_READ_ATTRIBUTES)?;
+        let resolved = local_drive_path(Path::new(&final_handle_path(&parent_file)?))?;
+        // A raced ancestor junction could redirect both opens. Only accept a
+        // different parent spelling if expanding the requested 8.3 names agrees.
+        if !resolved
+            .as_os_str()
+            .eq_ignore_ascii_case(parent.as_os_str())
+            && !resolved
+                .as_os_str()
+                .eq_ignore_ascii_case(&long_directory_name(parent)?)
+        {
+            return Err(invalid("parent path changed during open"));
+        }
+        expected = resolved.join(leaf);
+    }
     if !actual
         .as_os_str()
         .eq_ignore_ascii_case(expected.as_os_str())
@@ -419,6 +439,27 @@ pub(crate) fn verify_handle_path(file: &File, expected: &Path) -> io::Result<Pat
         return Err(invalid("path changed during open"));
     }
     Ok(actual)
+}
+
+fn long_directory_name(path: &Path) -> io::Result<OsString> {
+    // The input is already a validated absolute drive path.
+    let input: Vec<_> = OsStr::new(r"\\?\")
+        .encode_wide()
+        .chain(path.as_os_str().encode_wide())
+        .chain([0])
+        .collect();
+    let mut buffer = vec![0; 32_768];
+    let len = unsafe { GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize >= buffer.len() {
+        return Err(invalid("expanded directory path is too long"));
+    }
+    Ok(
+        local_drive_path(Path::new(&OsString::from_wide(&buffer[..len as usize])))?
+            .into_os_string(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,7 +482,7 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(FileIdentity, u32)> {
 pub(crate) fn open_local_file(path: &Path, delete_access: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     if delete_access {
-        options.access_mode(windows_sys::Win32::Foundation::GENERIC_READ | DELETE);
+        options.access_mode(GENERIC_READ | DELETE);
     } else {
         options.read(true);
     }
@@ -483,8 +524,14 @@ pub(crate) fn open_unlinked_local_file(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn open_local_directory(path: &Path) -> io::Result<File> {
+    let directory = directory_handle(path, GENERIC_READ)?;
+    verify_handle_path(&directory, path)?;
+    Ok(directory)
+}
+
+fn directory_handle(path: &Path, access: u32) -> io::Result<File> {
     let directory = OpenOptions::new()
-        .read(true)
+        .access_mode(access)
         // Keep the directory from being renamed while allowing child
         // creation and the filesystem's destination open during publication.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -494,7 +541,6 @@ pub(crate) fn open_local_directory(path: &Path) -> io::Result<File> {
     if reparse(&metadata) || !metadata.is_dir() {
         return Err(invalid("expected a regular non-reparse directory"));
     }
-    verify_handle_path(&directory, path)?;
     Ok(directory)
 }
 
@@ -522,10 +568,8 @@ pub(crate) fn write_zone_identifier(root: &Path, relative: &str) -> io::Result<(
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)?;
-    if path.as_os_str() != opened_file_path(&base)? {
-        return Err(invalid("transfer path changed during open"));
-    }
-    let mut stream = path.into_os_string();
+    let mut stream = opened_file_path(&base)?;
+    check_handle_path(&stream, &path)?;
     stream.push(":Zone.Identifier");
     let mut file = OpenOptions::new()
         .write(true)
@@ -535,11 +579,14 @@ pub(crate) fn write_zone_identifier(root: &Path, relative: &str) -> io::Result<(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&stream)?;
     let opened = opened_file_path(&file)?;
-    if opened != stream {
+    if !opened.eq_ignore_ascii_case(&stream) {
         stream.push(":$DATA");
-        if opened != stream {
+        if !opened.eq_ignore_ascii_case(&stream) {
             return Err(invalid("transfer stream path changed during open"));
         }
+    }
+    if file_identity(&file)?.0 != file_identity(&base)?.0 {
+        return Err(invalid("transfer stream belongs to a different file"));
     }
     file.set_len(0)?;
     file.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")
@@ -615,4 +662,50 @@ pub(crate) fn hash_file(root: &Path, relative: &str) -> io::Result<[u8; 32]> {
     let mut digest = [0u8; 32];
     check(unsafe { BCryptFinishHash(hash.0, digest.as_mut_ptr(), digest.len() as u32, 0) })?;
     Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    #[test]
+    fn opens_file_under_short_parent_and_rejects_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("Directory with a long name");
+        let nested = parent.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let path = nested.join("file.bin");
+        fs::write(&path, b"fixture").unwrap();
+
+        let long = fs::canonicalize(&parent).unwrap();
+        let input: Vec<_> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0; 32_768];
+        let len =
+            unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        assert!(len > 0, "{}", io::Error::last_os_error());
+        assert!((len as usize) < buffer.len());
+        // On volumes without short names Windows returns the original spelling.
+        let short =
+            local_drive_path(Path::new(&OsString::from_wide(&buffer[..len as usize]))).unwrap();
+        let expected = short.join("nested").join("file.bin");
+        let file = open_local_file(&expected, false).unwrap();
+        assert_eq!(
+            verify_handle_path(&file, &expected).unwrap(),
+            local_drive_path(&fs::canonicalize(&path).unwrap()).unwrap()
+        );
+        assert!(verify_handle_path(&file, &short.join("nested").join("other.bin")).is_err());
+        file_for_operation(&expected, false).unwrap();
+        write_zone_identifier(&short, "nested/file.bin").unwrap();
+        assert_eq!(
+            fs::read(nested.join("file.bin:Zone.Identifier")).unwrap(),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+
+        let junction = temp.path().join("link");
+        crate::tests::directory_junction(&junction, &parent);
+        let redirected = junction.join("nested").join("file.bin");
+        assert!(verify_handle_path(&file, &redirected).is_err());
+        assert!(open_local_file(&redirected, false).is_err());
+    }
 }

@@ -1062,11 +1062,11 @@ mod tests {
     }
 
     #[test]
-    fn imports_wrappers_and_idm_fields_without_path_traversal() {
+    fn imports_wrappers_and_ef2_fields_without_path_traversal() {
         let original = "https://example.org/asset.zip";
         let text = format!(
             "thunder://{}\nflashget://{}&fixture\nqqdl://{}\n{original}#fragment\n\
-            <\nhttps://example.org/idm.bin\nreferer: https://example.org/page\ncookie: sid=abc\nfilename: Readme.zip\n>\n\
+            <\nhttps://example.org/export.bin\nreferer: https://example.org/page\ncookie: sid=abc\nfilename: Readme.zip\n>\n\
             <\nhttps://example.org/second.bin\nfilename: ../escape.zip\n>\n\
             <\nhttps://example.org/third.bin\nfilename: C:\\escape.zip\n>\n\
             <\nhttps://example.org/fourth.bin\nfilename: NUL.zip\n>\n",
@@ -1077,11 +1077,11 @@ mod tests {
         let resolved = import_links(&text, false);
         assert_eq!(resolved.len(), 5);
         assert_eq!(resolved[0].item.url, original);
-        let idm = &resolved[1];
-        assert_eq!(idm.item.source_page, "https://example.org/page");
-        assert_eq!(idm.item.filename, "Readme.zip");
-        assert_eq!(idm.browser.cookies[0].value, "sid=abc");
-        assert_eq!(idm.browser.cookies[0].url, "https://example.org/idm.bin");
+        let ef2 = &resolved[1];
+        assert_eq!(ef2.item.source_page, "https://example.org/page");
+        assert_eq!(ef2.item.filename, "Readme.zip");
+        assert_eq!(ef2.browser.cookies[0].value, "sid=abc");
+        assert_eq!(ef2.browser.cookies[0].url, "https://example.org/export.bin");
         assert_eq!(resolved[2].item.filename, "second.bin");
         assert_eq!(resolved[3].item.filename, "third.bin");
         assert_eq!(resolved[4].item.filename, "fourth.bin");

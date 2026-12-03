@@ -99,7 +99,7 @@ impl Drop for RegistryKey {
     }
 }
 
-fn directory_junction(link: &Path, destination: &Path) {
+pub(crate) fn directory_junction(link: &Path, destination: &Path) {
     // A mount-point reparse buffer works without Windows Developer Mode or
     // symlink privileges. Offsets and lengths are bytes within PathBuffer.
     fs::create_dir(link).unwrap();

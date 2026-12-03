@@ -257,8 +257,6 @@ fn trusted_origin(raw: &str) -> Option<String> {
 enum Route {
     Plain,
     Encrypted,
-    Status,
-    Script,
 }
 
 struct Incoming {
@@ -281,14 +279,11 @@ fn request_header(bytes: &[u8]) -> Result<Option<(Incoming, usize)>, Reply> {
     let route = match request.path {
         Some("/flash/add") => Route::Plain,
         Some("/flash/addcrypted2") => Route::Encrypted,
-        Some("/flash" | "/flash/") => Route::Status,
-        Some("/jdcheck.js") => Route::Script,
         _ => return Err((404, "Unknown endpoint")),
     };
-    let probe = matches!(route, Route::Status | Route::Script);
-    let preflight = match (request.method, probe) {
-        (Some("POST"), false) | (Some("GET"), true) => false,
-        (Some("OPTIONS"), false) => true,
+    let preflight = match request.method {
+        Some("POST") => false,
+        Some("OPTIONS") => true,
         _ => return Err((405, "Method not allowed")),
     };
     let header = |name: &str| -> Result<Option<&str>, Reply> {
@@ -318,7 +313,7 @@ fn request_header(bytes: &[u8]) -> Result<Option<(Incoming, usize)>, Reply> {
         Some(length) => length
             .parse::<usize>()
             .map_err(|_| (400, "Invalid body length"))?,
-        None if preflight || probe => 0,
+        None if preflight => 0,
         None => return Err((411, "Content length required")),
     };
     if size > MAX_BODY {
@@ -328,10 +323,6 @@ fn request_header(bytes: &[u8]) -> Result<Option<(Incoming, usize)>, Reply> {
         if origin.is_none() || size != 0 || header("Access-Control-Request-Method")? != Some("POST")
         {
             return Err((403, "Origin unavailable"));
-        }
-    } else if probe {
-        if size != 0 {
-            return Err((400, "Unexpected request body"));
         }
     } else if !header("Content-Type")?
         .and_then(|value| value.split(';').next())
@@ -379,16 +370,6 @@ async fn write_reply(
     (status, message): Reply,
     origin: Option<&str>,
 ) -> std::io::Result<()> {
-    write_response(stream, (status, message), message, "text/plain", origin).await
-}
-
-async fn write_response(
-    stream: &mut TcpStream,
-    (status, message): Reply,
-    body: &str,
-    content_type: &str,
-    origin: Option<&str>,
-) -> std::io::Result<()> {
     let origin = origin.map_or_else(String::new, |origin| {
         format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
     });
@@ -397,7 +378,7 @@ async fn write_response(
     } else {
         ""
     };
-    let response = format!("HTTP/1.1 {status} {message}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{origin}{preflight}\r\n{body}", body.len());
+    let response = format!("HTTP/1.1 {status} {message}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{origin}{preflight}\r\n{message}", message.len());
     timeout(
         Duration::from_secs(2),
         stream.write_all(response.as_bytes()),
@@ -430,7 +411,6 @@ fn parse_links(route: Route, bytes: &[u8]) -> Result<Vec<GrabLink>, Reply> {
             };
             decrypt(key, crypted).ok_or((400, "Invalid encrypted body"))?
         }
-        Route::Status | Route::Script => return Err((405, "Method not allowed")),
     };
     let urls = text
         .lines()
@@ -463,29 +443,6 @@ async fn handle(
             Err(_) => return write_reply(&mut stream, (408, "Request timed out"), None).await,
         };
     let origin = request.origin.as_deref();
-    match request.route {
-        Route::Status => {
-            return write_response(
-                &mut stream,
-                (200, "OK"),
-                "JDownloader",
-                "text/plain",
-                origin,
-            )
-            .await
-        }
-        Route::Script => {
-            return write_response(
-                &mut stream,
-                (200, "OK"),
-                "var jdownloader = true;",
-                "application/javascript",
-                origin,
-            )
-            .await
-        }
-        _ => {}
-    }
     let reply = if request.preflight {
         (204, "")
     } else {
@@ -859,8 +816,8 @@ mod tests {
         let host = "Host: 127.0.0.1:9666\r\nOrigin: https://example.org\r\n";
         let body = "urls=http%3A%2F%2Flocalhost%2Fprivate";
         let requests = [
-            (format!("GET /flash/ HTTP/1.1\r\n{host}\r\n"), "200", "JDownloader"),
-            (format!("GET /jdcheck.js HTTP/1.1\r\n{host}\r\n"), "200", "var jdownloader = true;"),
+            (format!("GET /flash/ HTTP/1.1\r\n{host}\r\n"), "404", "Unknown endpoint"),
+            (format!("GET /jdcheck.js HTTP/1.1\r\n{host}\r\n"), "404", "Unknown endpoint"),
             (format!("OPTIONS /flash/add HTTP/1.1\r\n{host}Access-Control-Request-Method: POST\r\n\r\n"), "204", ""),
             (format!("POST /flash/add HTTP/1.1\r\n{host}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len()), "400", "Blocked download URL"),
         ];
@@ -870,7 +827,10 @@ mod tests {
             let mut response = String::new();
             stream.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
-            assert!(response.contains("Access-Control-Allow-Origin: https://example.org"));
+            assert_eq!(
+                response.contains("Access-Control-Allow-Origin: https://example.org"),
+                status != "404"
+            );
             assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
         }
         server.await.unwrap();
