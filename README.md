@@ -1,154 +1,126 @@
-<p align="left">
-  <img src="apps/desktop/icons/icon.png" width="72" height="72" alt="SlipStream Icon" />
-</p>
-
 # SlipStream
 
-**A fast, quiet, security-hardened Windows 10/11 download manager built cleanly with Pure Rust, Slint, and a Manifest V3 browser extension.**
+**A native Windows download manager for direct files, video and audio, and torrents.**
 
-SlipStream combines a browser-like multi-segment HTTP download engine, a Rust-accelerated `yt-dlp` + `FFmpeg` + `gallery-dl` media pipeline with managed Node.js JS runtime, hardened native BitTorrent/Magnet support, Link Grabber hubs & Click'n'Load 2, Debrid / aria2 JSON-RPC / LAN Remote Control / MCP integrations, and an isolated MV3 browser extension inside a dual-theme (**Soft Graphite Dark** ↔ **Porcelain Light**) native desktop workspace.
+SlipStream is built with Rust and Slint for Windows 10 and 11 (64-bit). Use it on its own by pasting a link, or use the optional browser extension to hand downloads over from Chrome, Edge, Brave, or Firefox.
 
-![SlipStream Desktop — Graphite Dark](docs/screenshots/slipstream-desktop.png)
+[Download v4.0.1](https://github.com/CipherVaults/SlipStream/releases/tag/v4.0.1) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/CipherVaults/SlipStream/issues/new)
 
-<details>
-<summary>More v4.0.0 screenshots (Porcelain Light, Advanced Settings &amp; Floating Progress)</summary>
+![SlipStream desktop in Graphite Dark](docs/screenshots/slipstream-desktop.png)
 
-![SlipStream Desktop — Porcelain Light](docs/screenshots/slipstream-light.png)
+## Get started
 
-![SlipStream Settings — Site Rules, Host Limits &amp; Media Helpers](docs/screenshots/slipstream-settings-advanced.png)
+1. **Install or extract.** Run `SlipStream_4.0.1_x64-setup.exe` for a per-user installation. For portable use, extract the entire `SlipStream-4.0.1-windows-x64-portable.zip` and run `SlipStream.exe` from the extracted folder. Keep `bin/`, `extensions/`, and `portable.flag` beside it.
+2. **Try a direct download.** Paste a public file URL into the desktop app. Start here before enabling browser capture; it helps distinguish a download problem from a browser connection problem.
+3. **Set up browser capture if you want it.** In SlipStream, open **Settings → Browser Integration** and select your browser. In Chrome, Edge, or Brave, enable **Developer mode**, click **Load unpacked**, and select the folder SlipStream opens. In Firefox, use **Load Temporary Add-on** and select the supplied `manifest.json`; Firefox removes temporary add-ons when it closes.
+4. **Check the extension before using it.** Open its toolbar popup and check the connection status. If you kept an older unpacked copy, its ID can differ from the supplied copy. Check the ID in your browser and in SlipStream’s Browser Integration settings. Keep only the copy you intend to use enabled.
 
-![SlipStream Floating Progress — GeoIP RTT &amp; Live Connections](docs/screenshots/slipstream-float-progress.png)
+The [release page](https://github.com/CipherVaults/SlipStream/releases/tag/v4.0.1) also contains standalone browser extension ZIPs and `SHA256SUMS.txt`. The extension uses native messaging; loading it by itself does not install the Windows host.
 
-</details>
+## What you can use
 
----
+| Area | What it does |
+| --- | --- |
+| **Direct downloads** | Downloads HTTP(S) files, uses multiple connections when the server supports byte ranges, and can resume compatible partial files. Also supports queues, speed limits, mirrors, checksums, and remote ZIP preview on compatible servers. |
+| **Video and audio** | Uses `yt-dlp` to find media and FFmpeg to combine or convert it. Eligible streams use SlipStream’s Rust downloader. Format choices, playlists, subtitles, and audio extraction depend on the site and available helpers. |
+| **Torrents and magnets** | Supports native BitTorrent, file selection, seeding, and persistent torrent state. Torrent recovery is separate from HTTP and media recovery. |
+| **Browser extension** | Hands supported downloads to the desktop app. It can also send selected links and images from a page. Whether automatic capture works depends on the browser, the link, and the site. |
+| **Link Grabber** | Collects candidate links from pasted text, browser selections, supported page scans, and supported providers. Review the results before adding them to the download queue. |
+| **Advanced tools** | Optional RSS, debrid, aria2-compatible RPC, and LAN remote control. The `slipstream-mcp` server is in the source tree and is not bundled in the standard v4.0.1 Windows packages. |
 
-## About SlipStream
+## Known issues and limits in v4.0.1
 
-SlipStream connects its browser extension to the desktop app through **Browser Native Messaging** and a Windows named pipe restricted to the current user. The pipe rejects remote clients and uses a 256-bit session token. Browser requests have limited permissions, and file operations check paths and junctions to keep downloads inside the selected directory.
+### Windows desktop
 
-- **Created by:** Mohamed Sayed
-- **Publisher:** CipherVaults
-- **Target OS:** Windows 10 / Windows 11 (`x86_64`)
-- **Public repository:** [CipherVaults/SlipStream](https://github.com/CipherVaults/SlipStream)
-- **Latest release:** [v4.0.1](https://github.com/CipherVaults/SlipStream/releases/tag/v4.0.1)
+- **The v4.0.0 startup crash was fixed in v4.0.1.** The packaged executable now declares the Windows Common Controls dependency required for `TaskDialogIndirect`. If you still see that error, check which executable you launched; an older portable copy or shortcut can still point to v4.0.0.
+- **The release check does not test normal use of the installed app.** It checks the executable manifest and runs `SlipStream.exe --version`. That does not open the main window, exercise the installer, or complete a real browser-to-desktop download.
 
----
+### Direct downloads
 
-## Features
+- **A job can remain on “Probing” while the server is being retried.** It does not mean bytes are already arriving. If a link works in the browser but not when pasted, it may need browser session information or a fresh link. Testing a simple public file helps isolate the issue.
+- **Resume depends on the server and file.** It is not guaranteed for links that expire, content that changes, or servers that do not honor range requests. The cause of reported direct-download stalls on particular sites has not yet been confirmed.
 
-### 1. Browser-Like Segmented HTTP/1.1 & HTTP/2 Engine (`crates/engine`)
-- **Browser-Like 3-Tier Anti-Bot Fallback & Per-Site Rules:** Automatically falls back across `Normal → Browser-Like → Explicit SlipStream UA` on WAF/403/412 refusals (cached per host), paired with wildcard/scheme **Site Rules** (custom UA, headers, max connections, `Always browser-like`, per-site proxy with redirect-scoped credentials) and **Auto-Learned Host Limits**.
-- **Dynamic 1–32 Connections, Slow-Worker Redistribution & Crash-Safe Resume:** Probes Range support, splits active segments mid-flight, redistributes stalled ranges onto faster workers, persists SQLite WAL resume state with `If-Range` / strong `ETag` / `Last-Modified`, and commits atomically via `MoveFileExW`.
-- **Built-In Site Resolvers & Fresh-Link Refresh:** Resolves Google Drive (virus-scan confirmation bypass & Google Docs/Sheets/Slides export), MediaFire, waiting pages/form reposts, and automatically refreshes expired signed URLs (`403` / `410`) while preserving already-downloaded bytes.
-- **Remote ZIP/ZIP64 Preview, Damaged-Range Repair & Stop & Keep:** Preview and selectively extract entries inside remote `.zip` archives via tail range requests, re-download only corrupted byte ranges in-place after CRC verification, and finalize endless/unknown-size streams with **Stop & Keep**.
-- **Built-In Integrity & SSRF Hardening:** SHA-256 / MD5 verification, `CheckedDns` IP filtering across redirect hops, cross-origin `Cookie` / `Authorization` stripping, credential scrubbing on cancel, and policy-aware Windows NTFS `:Zone.Identifier` Mark-of-the-Web preservation.
+### YouTube and other media
 
-### 2. Rust-Accelerated Media, YouTube, JS Runtime & Gallery Pipeline (`crates/media`)
-- **Rust Multi-Connection YouTube & Video Downloader:** Eligible HTTP(S) streams resolved by `yt-dlp` download directly through SlipStream's Rust chunked downloader (**10 MiB range chunks** on YouTube, live speed limits, pause/resume across restarts, automatic fresh-URL refresh on 403/410 expiry), while `FFmpeg` handles muxing, clip trimming, chapters, subtitles, cover art, and audio conversion (`MP3`, `Opus`, `FLAC`, `M4A`, `WAV`). Falls back cleanly to `yt-dlp` for live/RTMP/RTSP/encrypted streams.
-- **Managed Helpers, JS Runtime & Auto-Update Rollback:** Auto-detects `Deno`, `Node.js >= 22`, `QuickJS`, and `Bun`, supports SHA-256-verified managed Node.js LTS + `yt-dlp` + `FFmpeg` + `gallery-dl`, keeps one previous helper version for rollback with deferred activation, and auto-updates & retries once on stale-extractor errors.
-- **Rich Codec Labels, Presets & Image Galleries:** Displays normalized codec/fps/HDR/SDR labels (`2160p MP4 · AV1 · 60 fps · HDR`), synthesizes a **`Most compatible (H.264 + AAC)`** preset, supports multi-language audio tracks, selective playlists, and **`gallery-dl`** image galleries.
-- **Zero Shell Interpolation:** Invokes helpers strictly via discrete argument arrays, allowlisted flags (rejecting raw `-protocol_whitelist`/`-attach`), `--`, `YTDLP_NO_PLUGINS=1`, and junction-free canonical executable checks.
+- **A single job can appear to download the same data twice.** A YouTube transfer has been reported to reach 100%, drop back near 1%, and transfer roughly the same amount again before producing one file. The code has retry paths that clear an unsuccessful attempt and start over after certain server or format errors. The exact trigger in that report is unconfirmed. A progress bar reaching 100% does not necessarily mean the final file has been saved.
+- **“Probing” can cover more than one lookup.** The accelerated path can look up the selected stream after the initial format list is ready. Some lookups can wait up to 90 seconds per attempt.
+- **Media downloads do not restore after a full app restart.** Some accelerated transfers can reuse partial data while the same app session is running, but the desktop app does not restore media jobs after exit. Don’t rely on media pause and resume across a restart.
+- **Formats vary by site.** An unsupported site, unavailable format, or missing helper can prevent a media download. YouTube may require a supported JavaScript runtime for full format discovery. The installer includes `yt-dlp` and FFmpeg; check the media helper settings if the app reports a missing runtime or tool.
 
-### 3. Hardened Native BitTorrent, Magnet & Smart RSS (`crates/torrent`)
-- **Persistent File Ownership & Payload Claim Locks (`librqbit`):** Tracks SlipStream-created files across restarts (`TorrentOwnershipStore`), protects pre-existing user files with explicit conflict prompts, prevents different info hashes from sharing/corrupting overlapping paths, and deletes only owned selected files on removal.
-- **Global Open-Handle Cap & Read-Only Seeding:** Shared 256-handle LRU open-file budget across all torrents, immediate handle release on pause/shutdown, and read-only file opens while seeding so other apps can read/play completed files freely.
-- **Streaming Priority, SSRF-Safe Trackers & Smart RSS:** Supports **Sequential** + **First & Last Pieces First**, **Reannounce**, SSRF-safe **Add Trackers** (blocking localhost/LAN/private IPs and stripping `Referer` on tracker redirects), IPv4/IPv6 P2P/CIDR blocklists, strict UTF-8 `name.utf-8`/`path.utf-8` validation, persistent upload/seeding stats, and RSS wildcard/regex + episode-range (`S01E05`, `1x5-8`, `2x1-`) filters with deduplication.
+### Browser extension
 
-### 4. Browser Integration & Link Grabber Hubs (`crates/native-host`, `extensions/browser`, `apps/desktop`)
-- **Cross-Browser MV3 (`Chrome`, `Edge`, `Brave`, `Firefox`):** Native Messaging (`1 MiB` framing, per-user `HKCU`), redirect-chain cookies & `finalUrl` fallback, non-file form POST replay, strict PSL `SameSite=Strict` protection (`tldts`), private-window cookie isolation, opt-in inline-open interception (skipping inline JS PDF viewers), 1-click **"Never take downloads from this site"**, largest-`srcset` **"Find images on this page"**, **"Download all/selected links"**, floating media pill, and toolbar status/diagnostics.
-- **Link Grabber Hubs & Click'n'Load 2:** Bounded HTTP `"Index of"` directory crawler, **Hugging Face** models/datasets, **GitHub Releases** (with published SHA-256 verification), **Google Drive** shared folders, multi-part archive package grouping (`.part1.rar`, `.7z.001`), `thunder://`/`flashget://`/`qqdl://` decoders, `.ef2` export list import, and opt-in **Click'n'Load 2** (`127.0.0.1:9666`, AES-128-CBC, per-origin consent, SSRF private-IP rejection, and rate limits).
+- **A slow handoff can leave both the browser and SlipStream downloading.** The Chromium extension can stop waiting before the desktop replies. The code allows the desktop to accept a request that the browser has already stopped waiting for; this timing case still needs an installed Windows test.
+- **Not every download can be intercepted.** Links generated inside the page, file-upload forms, and other requests the extension cannot safely reproduce may stay in the browser. If automatic capture causes trouble on a site, disable it for that site and use the browser or paste a direct URL when one is available.
+- **Firefox setup in this release is temporary.** Reload the add-on after restarting Firefox. The supplied ZIP is not a permanent Firefox Add-ons installation.
 
-### 5. Power Ecosystem & Native Desktop Experience (`crates/services`, `crates/mcp`, `apps/desktop`)
-- **Debrid, Offline GeoIP & Archive Verification (`crates/services`):** DPAPI-backed accounts for **Real-Debrid**, **AllDebrid**, **Premiumize**, **TorBox**, and **Mega-Debrid** (with per-provider rate limits); privacy-preserving offline GeoIP + server RTT tiers (`near`/`medium`/`far`); and in-process ZIP CRC verification wired to damaged-range repair plus `7z t` checking.
-- **Automation Interfaces (`aria2` RPC, LAN Remote Control, MCP):** Opt-in `127.0.0.1:6800` **aria2 HTTP/WS JSON-RPC** (constant-time token + DNS-rebinding `Host`/`Origin` checks), opt-in **LAN Remote Control** web dashboard (6-digit pairing code, hashed revocable bearer tokens), and **`slipstream-mcp`** stdio Model Context Protocol server (`crates/mcp`) for AI assistants.
-- **Refined Windows Typography, Floating Windows & Portable Mode:** Dual-theme (**Soft Graphite Dark** ↔ **Porcelain Light**) Slint UI using `Segoe UI Variable` + `Cascadia Mono` tabular telemetry verified at `100%`/`125%`/`150%` DPI, standalone floating dialogs (Duplicate, File Info, Progress, Complete), tray-hibernate mode, signed NSIS auto-updates, and `portable.flag` portable mode.
+### Link Grabber
 
----
+- **It does not crawl or extract from every website.** Desktop site scans are bounded and time-limited; they do not act as a full logged-in browser that runs the site’s JavaScript. Browser page tools can help with links already visible on a rendered page. Neither method guarantees it can reach a file behind a login or an expiring link.
+- **A found link is a candidate, not proof the file can download.** Try a failing result on its own first. If it works by itself but not from the Grabber, report whether you used **browser selection**, **pasted links**, **site scan**, or a **provider** such as GitHub Releases, Hugging Face, or a shared Google Drive folder. A general Grabber failure has not yet been reproduced.
 
-## Security & Verification
+## Troubleshoot or report a problem
 
-- **v4.0.0 Engine, Ecosystem, Typography & Security Audit Verification:** Remediated all 16 pre-v4.0.0 findings plus an independent Codex Astra 6.2 (`xhigh`) security review (fixing private tracker redirect `Referer` passkey leaks, hardening FFmpeg raw flags, and enforcing strict malformed `name.utf-8`/`path.utf-8` manifest rejection). Verified across all 9 Rust workspace crates (**414+ Rust tests**, including **1,308 / 1,308** preregistered `slipstream-safety-eval` cases), **112 / 112** browser extension Vitest tests, **zero Clippy `-D warnings`**, and `162` rendered UI previews (`100%`/`125%`/`150%` DPI in Light & Dark).
-- **v3.0.0 Power-User Automation, BitTorrent, DPAPI Privacy & Safety Eval Verification:** Added Win32 DPAPI secret storage (`vault.dat`), `Direct` / Windows `System` / `Manual` HTTP(S) proxy modes, origin-scoped HTTPS `SiteLoginEntry` auth headers, multi-mirror HTTP failover, Metalink v3/v4 parsing, same-origin `SHA256SUMS` discovery, bounded HTML Site Grabber with SSRF loopback guards, VPN adapter kill-switch, live upload limits, SOCKS5, seed ratio/time caps, RSS Auto-Downloader, scheduled speed windows, Gaming/Process Guard, named queues, safe auto-extraction, and privileged `PRIVILEGED_YTDLP_FLAGS` gating—verified with **311 / 311** passing Rust workspace tests (including `slipstream-safety-eval` 1,200 single-input + 108 stateful chaos chains) and **87 / 87** browser extension Vitest tests.
-- **v2.1.0 Reliability, Torrent Preview & Audit Verification:** Remediated all 19 findings from the independent cross-model Codex CLI (`gpt-6.2-sol`) audit across DNS-validated magnet previews, expired preview token rejection, keyed `Rc<VecModel>` click stability, Win32 foreground/monitor fit without `AttachThreadInput`, concurrent `.local-picker` handoff retries, extension `magnet:` fallback navigation, non-destructive `SlipStream.Magnet` NSIS registration, and `skip_serializing_if` backward wire compatibility—verified with **219 / 219** passing Rust workspace tests (including `slipstream-safety-eval`) and **87 / 87** browser extension Vitest tests.
-- **v2.0.0 Pure Rust + Slint Audit & Verification:** Replaced Tauri v2, WebView2 (`msedgewebview2.exe`), and Node/React desktop dependencies with a single native Slint binary (`0` child WebView2 processes). Remediated all 19 findings from the cross-model Codex CLI (`gpt-6.2-sol`) audit across Win32 clipboard bounds/COM pickers/Open-with, origin-scoped seeded headers, overlay state handling, and signed update staging (`FILE_SHARE_READ` lock + CI `slipstream-sign --verify` gate), verified with **209 / 209** passing Rust workspace tests and **69 / 69** browser extension tests.
-- **v1.2.1 Security Audit & DevSecOps Review (`run-2`, `/security-audit` + `/security-auditor`):** Audited `23` coverage units (`15` `candidate`, `7` `covered`, `1` `out_of_scope`) across Rust engines, MV3 extension, React UI, and GitHub Actions with cross-model Codex CLI + Neon verification (`0` confirmed vulnerabilities under read-only/offline policy; `3` prior `v1.0.0` leads verified mitigated in `v1.2.0`). `v1.2.1` landed defense-in-depth hardening across `48+` files—including Completed/legacy SQLite credential scrubbing, strict cross-origin redirect header allowlists + origin-only `Referer` trimming, media userinfo rejection + proxy env cleanup, BitTorrent public-tracker filtering, Win32 Job Objects for `ffmpeg` grandchildren, `GrabBatchUrls` & probe concurrency bounds, WebView CSP/referrer hardening, floating pill live-format & incognito fixes, collision-safe playlist folders/filenames, SHA-pinned CI/Release actions, and lockfile-pinned `@tauri-apps/cli`.
-- **v1.0.0 Baseline (`run-1` & `tests/safety-eval`):** [v1.0.0 changelog entry](CHANGELOG.md#100---2026-11-21) — `3` hunting waves across `19` coverage units (`0` confirmed vulnerabilities) plus the preregistered `slipstream-safety-v1` deterministic oracle suite passing **1,200 / 1,200** single-input boundary cases and **108 / 108** orthogonal 5-factor stateful HTTP chaos chains (`0` broken items, `0` escapes, `0` benign false rejections, `bias-audit` Cramér's `V = 0.0`).
+Select the transfer and check **Logs**. For a browser problem, also check the extension popup. When reporting an issue, include:
 
----
+- SlipStream version, Windows version, and whether you use the installer or portable ZIP.
+- Browser and extension version if relevant, and how you added the download.
+- The exact status or last useful error, what you expected, and what happened instead.
+- A public sample URL if you can share one. For a repeat download, say whether the same row restarted, whether it said **Completed**, and whether the second pass used network data.
 
-## Download, Installation & Browser Setup
+Remove private URLs, access tokens, cookies, passwords, and account details before posting logs.
 
-1. **Installer** Download `SlipStream_4.0.1_x64-setup.exe` and run the per-user installer. It includes the native messaging host, media tools, and both browser extension builds. [v4.0.1 release assets](https://github.com/CipherVaults/SlipStream/releases/tag/v4.0.1)
-2. **Portable ZIP** Extract `SlipStream-4.0.1-windows-x64-portable.zip` (includes `portable.flag` for self-contained local data/config) and run `SlipStream.exe`. Keep the extracted `bin/` and `extensions/` directories beside it.
-3. **Browser extension** In **Settings → Browser Integration**, select your browser. For Chrome, Edge, or Brave, enable **Developer mode**, select **Load unpacked**, and choose the revealed folder. In Firefox, choose **Load Temporary Add-on** and select the revealed `manifest.json`. Separate browser extension ZIPs are also available on the release page.
+## Build and verify from source
 
-**Upgrading from v1.x** SlipStream keeps the valid native messaging IDs already registered for each browser and adds the bundled extension ID. If an older unpacked copy’s ID is missing from the registration, copy the ID from the browser’s extensions page and enter it in **Settings → Browser Integration** for that browser.
-
-### Building from Source (Windows 10/11)
-
-Prerequisites: **Rust (stable)**, **Node.js 22**, **pnpm 9+**, **VS Build Tools (C++ x64)** (and optionally **NSIS 3** for installer packaging).
+On Windows, use stable Rust with the MSVC toolchain, Visual Studio Build Tools with C++ x64 support, Node.js 22, and pnpm. NSIS is needed for installer packaging.
 
 ```powershell
 pnpm.cmd install --frozen-lockfile
-if ($LASTEXITCODE -ne 0) { throw 'Workspace dependency installation failed.' }
 pnpm.cmd -r typecheck
-if ($LASTEXITCODE -ne 0) { throw 'Type checking failed.' }
 pnpm.cmd -r test
-if ($LASTEXITCODE -ne 0) { throw 'Frontend tests failed.' }
 pnpm.cmd -r build
-if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
-cargo fetch --locked --target x86_64-pc-windows-msvc
-if ($LASTEXITCODE -ne 0) { throw 'Rust dependency fetch failed.' }
-$env:CARGO_NET_OFFLINE = 'true'
+
 cargo fmt --all -- --check
-if ($LASTEXITCODE -ne 0) { throw 'Rust formatting check failed.' }
 cargo clippy --locked --workspace --all-targets -- -D warnings
-if ($LASTEXITCODE -ne 0) { throw 'Clippy failed.' }
 cargo test --locked --workspace
-if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
 cargo build --locked --release -p slipstream-desktop --bin slipstream-desktop
+cargo build --locked --release -p slipstream-native-host
 ```
 
-The release workflow smoke-tests pinned media tools in a job with no secrets. The signing job verifies fresh downloads against the same pinned SHA-256 digests and packages the tools, notices, and extensions. The release includes the yt-dlp source tarball alongside the installer and ZIPs. [Release workflow](.github/workflows/release.yml), [third-party notices](THIRD_PARTY_NOTICES.md)
+The v4.0.1 source review reran **112 browser-extension tests**, TypeScript checks, and both browser builds successfully. The [Windows CI](https://github.com/CipherVaults/SlipStream/actions/workflows/ci.yml) and [release workflow](.github/workflows/release.yml) cover component checks and packaging. Passing these checks does not verify installed-app behavior or compatibility with live sites.
 
----
+### Reliability priorities
 
-## Roadmap
+1. Make retries visible and avoid re-downloading valid bytes when the server and format allow reuse.
+2. Restore paused media jobs across restarts, or make the current session-only behavior explicit in the app.
+3. Make browser handoff start exactly one download, including when the desktop is slow.
+4. Test the installed Windows package with a direct file, browser capture, a media transfer, and a bounded Link Grabber scan. Check both success and failure paths before shipping.
 
-- **HTTP/3 (QUIC) Transport:** Upgrade HTTP engine beyond HTTP/1.1 & HTTP/2 with `reqwest` HTTP/3 support when stabilized.
-- **OS Power Actions:** Connect OS `PostQueueAction::{Sleep, Shutdown}` execution in the daemon.
-- **Toolchain integrity and Authenticode:** Show tool hashes in Settings and add trusted Windows code-signing for installers.
-- **Browser store listings:** Publish the extension to Chrome Web Store, Edge Add-ons, and Firefox Add-ons.
+## Repository map
 
----
+| Path | Responsibility |
+| --- | --- |
+| `apps/desktop/` | Windows app, Slint UI, integration settings, installer, and updater |
+| `crates/engine/` | HTTP downloads, range requests, resume state, resolvers, and remote archives |
+| `crates/media/` | Media lookup and downloads, conversion, and helper management |
+| `crates/torrent/` | BitTorrent, magnet links, and torrent state |
+| `crates/native-host/`, `crates/protocol/` | Browser-to-desktop messaging and shared request types |
+| `crates/services/`, `crates/mcp/` | Optional integrations and automation |
+| `extensions/browser/`, `packages/ipc-types/` | Browser extension and shared TypeScript message types |
+| `tests/safety-eval/`, `.github/workflows/` | Safety and resilience cases, CI, and release packaging |
 
-## Credits
+<details>
+<summary>More desktop screenshots</summary>
 
-SlipStream is created, designed, and maintained by **Mohamed Sayed** (Publisher: **CipherVaults**).
+![SlipStream in Porcelain Light](docs/screenshots/slipstream-light.png)
 
----
+![Advanced SlipStream settings](docs/screenshots/slipstream-settings-advanced.png)
 
-## Repository Layout
+![Floating transfer progress window](docs/screenshots/slipstream-float-progress.png)
 
-```text
-SlipStream/
-├── .github/workflows/     # Windows CI + tag-driven signed NSIS/ZIP Release workflows
-├── apps/desktop/          # Pure Rust + Slint native desktop app, NSIS installer & Minisign signer
-├── crates/
-│   ├── protocol/          # Shared IPC schemas + strict path/URL/SSRF security primitives
-│   ├── engine/            # Browser-like segmented HTTP engine, resolvers, remote ZIP, hubs, crawler
-│   ├── media/             # Rust stream downloader, managed yt-dlp/FFmpeg/gallery-dl/Node.js runtime
-│   ├── torrent/           # Hardened native Rust BitTorrent / Magnet engine (librqbit + ownership)
-│   ├── services/          # Debrid, offline GeoIP+RTT, archive CRC check, aria2 RPC, LAN Remote Control
-│   ├── mcp/               # Model Context Protocol (stdio) server for AI assistants
-│   └── native-host/       # Browser Native Messaging host + SID-ACL Named Pipe bridge
-├── extensions/browser/    # MV3 Chrome / Edge / Brave / Firefox extension
-├── packages/ipc-types/    # Shared TypeScript protocol mirrors
-├── docs/                  # Architecture & Design System specs
-└── tests/safety-eval/     # Part II safety & resilience evaluation harness
-```
+</details>
 
-## License
+## Credits and license
 
-Copyright (c) 2026 **Mohamed Sayed**. SlipStream is released under the [MIT License](LICENSE). Bundled components have separate licenses documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Created and maintained by **Mohamed Sayed**. Published by **CipherVaults**.
+
+SlipStream is released under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for bundled components.
