@@ -1,12 +1,11 @@
 :where(html, .surface) {
-  font-family: "Segoe UI", system-ui, sans-serif;
-  --font-mono: Consolas, "Liberation Mono", monospace;
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
 }
 :where(html, .surface)[data-theme="dark"] {
   color-scheme: dark;
-  --bg-canvas: #191C23;
-  --bg-elevated: #252B37;
+  --bg-canvas: #1A1C22;
+  --bg-elevated: #262A34;
   --bg-hover: #2C313D;
   --track: #2E3340;
   --border: rgba(255, 255, 255, 0.08);
@@ -25,8 +24,8 @@
 }
 :where(html, .surface)[data-theme="light"] {
   color-scheme: light;
-  --bg-canvas: #FAFBFD;
-  --bg-elevated: #FFFFFF;
+  --bg-canvas: #FFFFFF;
+  --bg-elevated: #F7F8FB;
   --bg-hover: #EFF1F6;
   --track: #E6E8EF;
   --border: rgba(15, 23, 42, 0.08);

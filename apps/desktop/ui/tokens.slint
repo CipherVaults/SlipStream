@@ -4,10 +4,10 @@ export global Theme {
     in-out property <bool> is-light: false;
     in-out property <bool> is-mono: false;
 
-    out property <color> bg-canvas: is-light ? #FAFBFD : #191C23;
+    out property <color> bg-canvas: is-light ? #FFFFFF : #1A1C22;
     out property <color> bg-sidebar: is-light ? #F4F5F8 : #21242C;
-    out property <color> bg-inspector: is-light ? #F6F8FC : #202530;
-    out property <color> bg-elevated: is-light ? #FFFFFF : #252B37;
+    out property <color> bg-inspector: is-light ? #F8F9FB : #1F222A;
+    out property <color> bg-elevated: is-light ? #F7F8FB : #262A34;
     out property <color> bg-hover: is-light ? #EFF1F6 : #2C313D;
     out property <color> bg-input: is-light ? #ECEEF3 : #15171C;
     out property <color> track: is-light ? #E6E8EF : #2E3340;
@@ -22,7 +22,7 @@ export global Theme {
 
     out property <color> text-1: is-light ? #14171F : #F0F2F6;
     out property <color> text-2: is-light ? #5C6374 : #9DA3B4;
-    out property <color> text-3: is-light ? #667082 : #9AA3B4;
+    out property <color> text-3: is-light ? #8B92A4 : #6E7587;
 
     out property <color> accent: is-mono
         ? (is-light ? #181B22 : #E4E7EE)
@@ -62,16 +62,12 @@ export global Theme {
     out property <color> add-accent-ink: accent-ink;
     out property <color> add-danger: danger;
 
-    in-out property <string> font-sans: "Segoe UI";
-    in-out property <string> font-display: "Segoe UI";
-    in-out property <string> font-mono: "Consolas";
+    in-out property <string> font-sans: "Segoe UI Variable Text";
+    in-out property <string> font-display: "Segoe UI Variable Display";
+    in-out property <string> font-mono: "Cascadia Mono";
     out property <length> text-size: 13px;
     out property <length> caption-size: 12px;
-    out property <length> label-size: 11px;
-    out property <length> title-size: 21px;
-    out property <length> transfer-row-height: 38px;
-    out property <length> transfer-table-min: 760px;
-    out property <length> heading-size: 18px;
+    out property <length> heading-size: 17px;
     out property <int> semibold: 600;
     out property <int> bold: 700;
 

@@ -10,9 +10,9 @@ component Section inherits Rectangle {
     border-color: Theme.border;
     background: Theme.bg-canvas;
     content := VerticalLayout {
-        padding: 14px;
-        spacing: 9px;
-        Text { text: root.title; font-size: 15px; font-weight: Theme.semibold; color: Theme.text-1; vertical-alignment: center; min-width: 0px; overflow: elide; }
+        padding: 12px;
+        spacing: 8px;
+        Text { text: root.title; font-size: Theme.text-size; font-weight: Theme.semibold; color: Theme.text-1; vertical-alignment: center; min-width: 0px; overflow: elide; }
         @children
     }
 }
@@ -27,7 +27,7 @@ component Note inherits Text {
 
 component Description inherits VerticalLayout {
     in property <PowerSettingRow> entry;
-    spacing: 3px;
+    spacing: 2px;
     horizontal-stretch: 1;
     min-width: 0px;
     Text { text: root.entry.title; color: Theme.text-1; font-weight: Theme.semibold; vertical-alignment: center; min-width: 0px; overflow: elide; }

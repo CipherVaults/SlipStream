@@ -455,7 +455,7 @@ export component StyledLineEdit inherits Rectangle {
         height: parent.height;
         text: root.placeholder;
         font-family: root.mono ? Theme.font-mono : Theme.font-sans;
-        font-size: root.mono ? Theme.caption-size : Theme.text-size;
+        font-size: root.mono ? 11.5px : 12.5px;
         color: root.porcelain ? Theme.add-muted : Theme.text-3;
         opacity: 0.78;
         vertical-alignment: center;
@@ -470,7 +470,7 @@ export component StyledLineEdit inherits Rectangle {
         read-only: root.read-only;
         enabled: root.enabled;
         font-family: root.mono ? Theme.font-mono : Theme.font-sans;
-        font-size: root.mono ? Theme.caption-size : Theme.text-size;
+        font-size: root.mono ? 11.5px : 12.5px;
         font-weight: 500;
         color: root.read-only
             ? (root.porcelain ? Theme.add-muted : Theme.text-2)
@@ -596,8 +596,8 @@ export component TransferTableRow inherits Rectangle {
     callback double-clicked();
     callback context-clicked(float, float);
 
-    height: Theme.transfer-row-height;
-    min-width: Theme.transfer-table-min;
+    height: 34px;
+    min-width: 638px;
     background: root.heading ? Theme.bg-inspector
         : root.item.selected ? Theme.accent-soft
         : row-touch.has-hover ? Theme.bg-hover : Theme.bg-canvas;
@@ -615,48 +615,37 @@ export component TransferTableRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 10px;
+        padding-right: 10px;
         spacing: 8px;
 
         for column in [
             { id: "name", label: "Name", value: root.item.filename, size: 0px },
-            { id: "size", label: "Size", value: root.item.size-text, size: 76px },
-            { id: "progress", label: "Progress", value: root.item.progress-label, size: 80px },
-            { id: "speed", label: "Speed", value: root.item.speed-text, size: 96px },
-            { id: "eta", label: "ETA", value: root.item.eta-text, size: 60px },
-            { id: "status", label: "Status", value: root.item.status, size: 88px },
-            { id: "category", label: "Category", value: root.item.category-name, size: 84px },
-            { id: "date", label: "Added", value: root.item.added-text, size: 60px },
-        ] : cell := Rectangle {
-            min-width: column.id == "name" ? 136px : column.size;
+            { id: "size", label: "Size", value: root.item.size-text, size: 72px },
+            { id: "progress", label: "Progress", value: root.item.progress-label, size: 76px },
+            { id: "speed", label: "Speed", value: root.item.speed-text, size: 81px },
+            { id: "eta", label: "ETA", value: root.item.eta-text, size: 56px },
+            { id: "status", label: "Status", value: root.item.status, size: 65px },
+            { id: "category", label: "Category", value: root.item.category-name, size: 75px },
+            { id: "date", label: "Added", value: root.item.added-text, size: 50px },
+        ] : Rectangle {
+            min-width: column.id == "name" ? 87px : column.size;
             max-width: column.id == "name" ? 10000px : column.size;
             horizontal-stretch: column.id == "name" ? 1 : 0;
-            property <bool> numeric: column.id == "size" || column.id == "progress" || column.id == "speed" || column.id == "eta";
-            property <bool> sorted: root.heading && column.id == root.sort-column;
             HorizontalLayout {
-                spacing: 3px;
-                if cell.numeric && cell.sorted : Image {
-                    width: 9px;
-                    height: 9px;
-                    y: (parent.height - self.height) / 2;
-                    source: root.sort-ascending ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
-                    colorize: Theme.accent;
-                }
+                spacing: 2px;
                 Text {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.heading ? column.label : column.value;
-                    font-family: !root.heading && cell.numeric ? Theme.font-mono : Theme.font-sans;
-                    font-size: root.heading ? Theme.label-size : Theme.caption-size;
-                    font-weight: root.heading || column.id == "name" ? Theme.semibold : 400;
-                    horizontal-alignment: cell.numeric ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    font-size: 11px;
+                    font-weight: root.heading || column.id == "name" ? 650 : 400;
                     vertical-alignment: center;
                     overflow: elide;
                     color: root.heading && column.id == root.sort-column ? Theme.accent
                         : column.id == "name" ? Theme.text-1 : Theme.text-2;
                 }
-                if !cell.numeric && cell.sorted : Image {
+                if root.heading && column.id == root.sort-column : Image {
                     width: 10px;
                     height: 10px;
                     y: (parent.height - self.height) / 2;

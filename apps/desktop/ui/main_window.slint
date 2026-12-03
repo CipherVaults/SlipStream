@@ -94,7 +94,7 @@ component SidebarNavRow inherits Rectangle {
             horizontal-stretch: 1;
             text: root.label;
             overflow: elide;
-            font-size: Theme.text-size;
+            font-size: 12.5px;
             font-weight: root.active ? 600 : 500;
             color: root.active ? Theme.text-1 : Theme.text-2;
             vertical-alignment: center;
@@ -141,7 +141,7 @@ component ActiveTransferCard inherits Rectangle {
     callback remove-clicked(string);
     callback context-clicked(string, float, float);
 
-    min-height: root.compact ? 68px : 82px;
+    min-height: root.compact ? 64px : 76px;
     border-radius: Theme.radius-lg;
     background: root.selected
         ? Theme.accent-soft
@@ -193,7 +193,7 @@ component ActiveTransferCard inherits Rectangle {
         // Main metadata + 16-segment bar
         VerticalLayout {
             horizontal-stretch: 1;
-            spacing: 6px;
+            spacing: 5px;
             alignment: center;
 
             HorizontalLayout {
@@ -207,7 +207,7 @@ component ActiveTransferCard inherits Rectangle {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.item.filename;
-                    font-size: 14px;
+                    font-size: 13px;
                     font-weight: 600;
                     color: Theme.text-1;
                     overflow: elide;
@@ -229,7 +229,6 @@ component ActiveTransferCard inherits Rectangle {
                     min-width: 0px;
                     overflow: elide;
                     text: root.item.progress-label;
-                    horizontal-alignment: right;
                     font-family: Theme.font-mono;
                     font-size: Theme.caption-size;
                     font-weight: Theme.semibold;
@@ -304,8 +303,8 @@ component InspectorMetric inherits VerticalLayout {
     in property <string> value;
     horizontal-stretch: 1;
     spacing: 3px;
-    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: Theme.label-size; font-weight: Theme.semibold; color: Theme.text-2; }
-    Text { vertical-alignment: center; min-width: 0px; text: root.value; font-size: Theme.caption-size; font-weight: Theme.semibold; color: Theme.text-1; overflow: elide; }
+    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: 9px; font-weight: Theme.bold; color: Theme.text-3; }
+    Text { vertical-alignment: center; min-width: 0px; text: root.value; font-size: 11px; font-weight: 550; color: Theme.text-1; overflow: elide; }
 }
 
 enum TransferAction { pause, stop, floating, open-file, open-folder, copy, refresh, verify, remove }
@@ -913,7 +912,7 @@ export component MainWindow inherits Window {
 
     in-out property <bool> grabber-open: false;
     in-out property <string> grabber-target-url: "";
-    in-out property <int> grabber-depth-index: 2;
+    in-out property <int> grabber-depth-index: 3;
     in-out property <bool> grabber-hide-pages: true;
     in-out property <bool> grabber-hide-images: false;
     in-out property <bool> grabber-same-origin-only: false;
@@ -1605,8 +1604,6 @@ export component MainWindow inherits Window {
                             }
                             GhostButton {
                                 label: "Grabber";
-                                icon: @image-url("icons/link-2.svg");
-                                has-icon: true;
                                 btn-height: 30px;
                                 pad-x: 7px;
                                 clicked => { root.open-grabber-clicked(); }
@@ -1786,7 +1783,7 @@ export component MainWindow inherits Window {
                                     overflow: elide;
                                     text: root.search-query != "" || root.active-category-filter != "" || root.active-tag-filter != "" || root.active-nav != "all" ? "No matching transfers" : "Ready to download";
                                     font-family: Theme.font-display;
-                                    font-size: Theme.title-size;
+                                    font-size: 15px;
                                     font-weight: Theme.semibold;
                                     color: Theme.text-1;
                                     horizontal-alignment: center;
@@ -1819,7 +1816,7 @@ export component MainWindow inherits Window {
 
                                 Rectangle {
                                     y: 0px;
-                                    height: Theme.transfer-row-height;
+                                    height: 34px;
                                     width: table-scroll.visible-width;
                                     x: 0px;
                                     clip: true;
@@ -1834,10 +1831,10 @@ export component MainWindow inherits Window {
                                 }
 
                                 table-scroll := ScrollView {
-                                    y: Theme.transfer-row-height;
+                                    y: 34px;
                                     width: parent.width;
                                     height: parent.height - self.y;
-                                    content-width: Math.max(self.visible-width, Theme.transfer-table-min);
+                                    content-width: Math.max(self.visible-width, 638px);
                                     VerticalLayout {
                                         width: table-scroll.content-width;
                                         alignment: start;
@@ -1861,7 +1858,7 @@ export component MainWindow inherits Window {
 
                                 VerticalLayout {
                                     alignment: start;
-                                    padding-top: 16px; padding-right: 20px; padding-bottom: 20px; padding-left: 20px;
+                                    padding-top: 18px; padding-right: 22px; padding-bottom: 20px; padding-left: 22px;
                                     spacing: 16px;
 
                                     // Playlist Queue Groups
@@ -2215,7 +2212,7 @@ export component MainWindow inherits Window {
                                             alignment: start;
                                             PillBadge { text: root.inspector.status-label; tone: root.inspector.status-tone; }
                                         }
-                                        Text { vertical-alignment: center; min-width: 0px; text: root.inspector.filename; font-size: Theme.heading-size; font-weight: Theme.semibold; color: Theme.text-1; wrap: char-wrap; }
+                                        Text { vertical-alignment: center; min-width: 0px; text: root.inspector.filename; font-size: 15px; font-weight: Theme.semibold; color: Theme.text-1; wrap: char-wrap; }
                                         Text {
                                             vertical-alignment: center;
                                             min-width: 0px;
