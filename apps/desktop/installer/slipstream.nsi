@@ -87,6 +87,7 @@ FunctionEnd
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=installer-maintenance.ps1 "installer-maintenance.ps1"
+  SetOutPath "$TEMP"
   StrCpy $1 $INSTDIR
   System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", w r1) i.r0'
   ${If} $0 == 0

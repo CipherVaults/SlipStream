@@ -101,7 +101,11 @@ function Initialize-ProcessImageLookup {
 
     # Process.Path uses MainModule in Windows PowerShell 5.1. Query the Unicode
     # image path directly so lookup also works across process architectures.
-    Add-Type -TypeDefinition @'
+    # Avoid inheriting NSIS $PLUGINSDIR (which contains native System.dll) as CWD for csc.exe.
+    $previousCwd = [Environment]::CurrentDirectory
+    [Environment]::CurrentDirectory = $env:WINDIR
+    try {
+        Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -146,6 +150,9 @@ namespace SlipStream
     }
 }
 '@
+    } finally {
+        [Environment]::CurrentDirectory = $previousCwd
+    }
 }
 
 function Test-RunningImage([string]$Image) {
