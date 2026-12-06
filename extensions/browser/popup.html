@@ -35,6 +35,7 @@
         <button id="find-images" type="button" hidden>Find images on this page</button>
         <button id="toggle-site" type="button" aria-pressed="false" hidden>Never take downloads from this site</button>
         <p id="kept-in-browser" hidden></p>
+        <p id="handoff-recovery" role="status" hidden>A download handoff needs attention. Check SlipStream and your browser’s downloads before retrying.</p>
         <details id="preferences">
           <summary>Interception settings</summary>
           <form id="settings">
@@ -48,6 +49,8 @@
             <label>Muted sites<input id="muted" placeholder="example.com"></label>
             <button type="submit">Save settings</button>
           </form>
+          <label class="checkbox"><input type="checkbox" id="share-cookies" aria-describedby="cookie-sharing-description"> Share cookies for authenticated downloads</label>
+          <p id="cookie-sharing-description">Off by default. When enabled, SlipStream can send cookies scoped to the request and its browser profile. Private windows never share cookies. Turn off Intercept downloads and save to keep using the manual menu.</p>
         </details>
       </div>
       <p id="feedback" role="status"></p>

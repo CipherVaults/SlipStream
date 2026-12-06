@@ -997,9 +997,17 @@ async fn real_ytdlp_probe_and_download_loopback() {
     assert!(events
         .iter()
         .any(|e| matches!(e, MediaProgressEvent::Probing)));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, MediaProgressEvent::Downloading(_))));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            MediaProgressEvent::Downloading(sample)
+                | MediaProgressEvent::DirectDownloading(sample)
+                | MediaProgressEvent::PlaylistDownloading {
+                    progress: sample, ..
+                } if sample.downloaded_bytes > 0
+        )),
+        "missing download progress: {events:?}"
+    );
     assert!(events
         .iter()
         .any(|e| matches!(e, MediaProgressEvent::Remuxing(_))));

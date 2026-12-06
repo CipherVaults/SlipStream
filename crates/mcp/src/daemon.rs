@@ -49,7 +49,7 @@ impl DaemonBackend {
         use slipstream_native_host::{
             pipe::PipeClient,
             security::default_pipe_name,
-            token::{local_app_directory, SessionToken},
+            token::{default_token_path, SessionToken},
         };
         use slipstream_protocol::{control_pipe_name, NativeBridgeResponse, CONTROL_TOKEN_FILE};
 
@@ -61,9 +61,9 @@ impl DaemonBackend {
                     control_pipe_name(
                         &default_pipe_name().map_err(|_| "Local pipe is unavailable")?,
                     ),
-                    local_app_directory()
+                    default_token_path()
                         .map_err(|_| "Local data directory is unavailable")?
-                        .join(CONTROL_TOKEN_FILE),
+                        .with_file_name(CONTROL_TOKEN_FILE),
                 );
                 &fallback
             }

@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     fs,
     future::Future,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
@@ -30,6 +31,8 @@ pub enum HelperKind {
 }
 
 impl HelperKind {
+    const COUNT: usize = Self::Bun as usize + 1;
+
     pub fn name(self) -> &'static str {
         match self {
             Self::YtDlp => "yt-dlp",
@@ -114,7 +117,7 @@ struct Slots {
 struct Shared {
     root: PathBuf,
     slots: Mutex<HashMap<HelperKind, Slots>>,
-    updates: [tokio::sync::Mutex<()>; 4],
+    updates: [tokio::sync::Mutex<()>; HelperKind::COUNT],
     activation: Notify,
     last_check: Mutex<HashMap<HelperKind, Instant>>,
 }
@@ -262,9 +265,14 @@ impl HelperStore {
         let dir = self.directory(kind)?;
         let temp = dir.join(format!("manifest-{}.tmp", Uuid::new_v4()));
         let bytes = serde_json::to_vec(slots).map_err(|_| invalid(kind, "version manifest"))?;
-        fs::write(&temp, bytes)
-            .map_err(|error| MediaError::io("stage helper versions", &temp, error))?;
-        if let Err(error) = fs::rename(&temp, dir.join("versions.json")) {
+        let write = || {
+            let mut file = fs::File::create_new(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, dir.join("versions.json"))
+        };
+        if let Err(error) = write() {
             let _ = fs::remove_file(&temp);
             return Err(MediaError::io("activate helper versions", temp, error));
         }
@@ -303,7 +311,10 @@ impl HelperStore {
         let slots = self.slots(&mut state, kind)?;
         let mut next = slots.clone();
         let older = next.pending.replace(installed);
-        self.save(kind, &next)?;
+        if let Err(error) = self.save(kind, &next) {
+            self.remove(kind, next.pending);
+            return Err(error);
+        }
         *slots = next;
         self.remove(kind, older);
         self.activate(kind, slots)
@@ -324,21 +335,7 @@ impl HelperStore {
                 installed,
             }
         };
-        let dir = lease.directory();
-        let metadata = fs::symlink_metadata(&dir)
-            .map_err(|error| MediaError::io("inspect installed helper", &dir, error))?;
-        if !metadata.is_dir() || is_reparse_point(&metadata) {
-            return Err(invalid(kind, "installed helper directory"));
-        }
-        for (name, checksum) in &lease.installed.binaries {
-            let path = dir.join(name);
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|error| MediaError::io("inspect installed binary", &path, error))?;
-            if !metadata.is_file() || is_reparse_point(&metadata) {
-                return Err(invalid(kind, "installed binary"));
-            }
-            verify_sha256(kind.name(), &path, Some(checksum)).await?;
-        }
+        verify_binaries(kind, &lease.directory(), &lease.installed.binaries).await?;
         Ok(Some(lease))
     }
 
@@ -428,6 +425,28 @@ impl HelperStore {
         self.activate(kind, slots)?;
         Ok(true)
     }
+}
+
+async fn verify_binaries(
+    kind: HelperKind,
+    dir: &Path,
+    binaries: &HashMap<String, String>,
+) -> Result<(), MediaError> {
+    let metadata = fs::symlink_metadata(dir)
+        .map_err(|error| MediaError::io("inspect installed helper", dir, error))?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err(invalid(kind, "installed helper directory"));
+    }
+    for (name, checksum) in binaries {
+        let path = dir.join(name);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| MediaError::io("inspect installed binary", &path, error))?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            return Err(invalid(kind, "installed binary"));
+        }
+        verify_sha256(kind.name(), &path, Some(checksum)).await?;
+    }
+    Ok(())
 }
 
 fn invalid(kind: HelperKind, what: &'static str) -> MediaError {
@@ -530,6 +549,27 @@ mod tests {
             store.acquire(kind).await.unwrap().unwrap().version(),
             "2.0.0"
         );
+
+        // An interrupted candidate can leave payload bytes on disk without updating the slots.
+        let incomplete = store.directory(kind).unwrap().join("incomplete");
+        fs::create_dir(&incomplete).unwrap();
+        fs::write(incomplete.join(kind.executable()), b"partial payload").unwrap();
+        let expected = [(
+            kind.executable(),
+            hex::encode(Sha256::digest(b"full payload")),
+        )]
+        .into();
+        assert!(matches!(
+            verify_binaries(kind, &incomplete, &expected).await,
+            Err(MediaError::ChecksumMismatch { .. })
+        ));
+        let reopened = HelperStore::new(&root).unwrap();
+        assert_eq!(
+            reopened.acquire(kind).await.unwrap().unwrap().version(),
+            "2.0.0"
+        );
+        drop(reopened);
+
         install("3.0.0");
         assert!(!root.join("yt-dlp/1.0.0").exists());
         let current = store.acquire(kind).await.unwrap().unwrap();

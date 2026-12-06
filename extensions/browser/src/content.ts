@@ -189,6 +189,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
       if (entry.requestId !== update.requestId || entry.url !== update.url) continue;
       entry.formats = update.formats;
       entry.isPlaylist = update.isPlaylist;
+      entry.pill.setLoading(update.loading === true);
       renderFormats(entry);
     }
   }
@@ -375,6 +376,7 @@ function updateTarget(entry: Entry, url: string): void {
     entry.formats = undefined;
     entry.isPlaylist = undefined;
     entry.requestId = undefined;
+    entry.pill.setLoading(false);
   }
   renderFormats(entry);
 }
@@ -419,11 +421,17 @@ function showPlayer(player: Player, bounds: DOMRect, fullscreen: Element | null)
         if (!siteStorage || !current || !url) return;
         const requestId = ++nextRequestId;
         current.requestId = requestId;
+        current.pill.setLoading(true);
         const embedded = player instanceof HTMLIFrameElement || Boolean(httpUrl(sourceIdentity(player)));
-        void send({
+        const clearLoading = () => {
+          if (current.requestId === requestId) current.pill.setLoading(false);
+        };
+        void send<ActionResult & { probing?: boolean }>({
           kind: "pill-open", url, isPlaylist: isPlaylistPage(url), requestId,
           ...(embedded && { embedded: true }),
-        }).catch(() => {});
+        }).then((result) => {
+          if (!result?.probing) clearLoading();
+        }, clearLoading);
       },
       onDismiss() {
         dismissed.set(player, sourceIdentity(player));

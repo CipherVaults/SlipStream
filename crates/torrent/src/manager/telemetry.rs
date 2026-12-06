@@ -265,6 +265,7 @@ impl Entry {
             active_peers,
             protocol_label: "BitTorrent".into(),
             format_tags,
+            media_phase: None,
             ui_segments: bitmap.project_to_ui_segments(),
             segments: bitmap.to_segment_snapshots(status, download_speed_bps),
             sha256_verified: None,

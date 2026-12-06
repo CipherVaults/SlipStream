@@ -1,50 +1,71 @@
-# SlipStream Architecture & Security Boundaries
+# SlipStream architecture
 
-## 1. System Topology
+SlipStream is a native Windows 10/11 application. Slint renders the desktop interface and Tokio runs the download daemon and its services in the same Rust executable. The Manifest V3 browser extension is a separate TypeScript application connected through Browser Native Messaging.
 
-```text
-[Untrusted Web Page]
-        │  DOM / Network Requests
-        ▼
-[MV3 Browser Extension] (extensions/browser)
-        │  browser.runtime.connectNative("com.ciphervaults.slipstream")
-        ▼
-[Native Messaging Host] (crates/native-host --stdio)
-        │  Windows Named Pipe \\.\pipe\SlipStream.IPC.<sid-hash>
-        │  SDDL: D:(A;;GA;;;<USER_SID>) + 256-bit per-session bearer token
-        ▼
-[SlipStream Core Daemon / Tauri v2] (apps/desktop/src-tauri)
-   ├── slipstream-protocol   (Schema + Path/ADS/Device-Name/BiDi + URL/SSRF Guards)
-   ├── slipstream-engine     (1–32 Dynamic HTTP Range Segments, SQLite WAL, MotW)
-   ├── slipstream-media      (Hardened yt-dlp + FFmpeg runner, Format/Audio/Subtitles)
-   └── slipstream-torrent    (BitTorrent / Magnet, Selective Files, Piece Map)
-        │  Batched 20 Hz IPC Snapshot
-        ▼
-[React 19 + Tailwind v4 Desktop UI] (apps/desktop/src)
-```
+## Components
 
-## 2. Trust Boundaries & Mandatory Invariants
+| Component | Responsibility |
+| --- | --- |
+| `apps/desktop` | Runs Slint, the Win32 shell and tray integration, and the Tokio daemon. Coordinates transfers, playlists, settings, the DPAPI vault, local services, shutdown, and the signed desktop updater. |
+| `crates/protocol` and `packages/ipc-types` | Define Rust wire contracts, validation primitives, and TypeScript mirrors used by the extension. |
+| `crates/engine` | Handles HTTP range downloads, site rules and resolvers, resume storage, safe file publication, and remote ZIP preview and extraction. |
+| `crates/media` | Resolves formats and playlists, downloads eligible HTTP streams directly, and supervises media helpers, checkpoints, and managed helper updates. |
+| `crates/torrent` | Manages torrents and magnets, file selection and ownership, tracker policy, seeding, and telemetry. |
+| `crates/services` and `crates/mcp` | Supply opt-in local control and pairing, Debrid, offline GeoIP, archive checks, and a separate MCP stdio adapter for automation clients. Click'n'Load 2 runs in the desktop daemon. |
+| `extensions/browser` and `crates/native-host` | Connect Chromium and Firefox browser features to the desktop through the per-user native messaging host and named pipes. |
 
-1. **Web Page ↔ Browser Extension:**
-   - The floating media pill renders inside a closed Shadow DOM root; page scripts cannot spoof extension commands or inspect IPC tokens.
-   - URLs are restricted strictly to `http://` and `https://` (plus `magnet:` when user-initiated).
-2. **Browser Extension ↔ Native Host ↔ Core Daemon:**
-   - **Zero unauthenticated localhost HTTP server.** Browser Native Messaging manifests pin `allowed_origins` strictly to SlipStream's extension IDs under `HKCU\Software\...\NativeMessagingHosts\com.ciphervaults.slipstream`.
-   - Native Messaging stdin/stdout uses 4-byte little-endian length framing capped at **1 MiB** (`1_048_576` bytes).
-   - Named Pipe creation applies an explicit Windows SDDL DACL allowing **only the current user's SID** (`D:(A;;GA;;;<USER_SID>)`) and requires a 256-bit per-session token written to `%LOCALAPPDATA%\SlipStream\session.token` before executing privileged operations.
-3. **Network Redirects & SSRF Defense (`crates/engine`):**
-   - `Cookie` and `Authorization` headers supplied by the browser are scoped strictly to the initial origin and **stripped on cross-origin 30x redirects**.
-   - Public URLs redirecting to loopback (`127.0.0.0/8`, `::1`) or private/link-local/CGNAT ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) are blocked by default unless explicitly permitted in controlled local-test configurations.
-4. **Filesystem & Mark-of-the-Web (`crates/protocol` + `crates/engine` + `crates/torrent`):**
-   - Every filename from `Content-Disposition`, URLs, media titles, or `.torrent` manifests passes `slipstream_protocol::sanitize_filename` and `safe_join_under`.
-   - Rejects `..`, `/` or `\`, NUL bytes, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, even with extensions like `CON.mp4`), NTFS Alternate Data Stream colons (`:`), and Unicode BiDi override characters (`U+202A`–`U+202E`, `U+2066`–`U+2069`).
-   - Completed HTTP/media downloads write Windows **Mark-of-the-Web** (`:Zone.Identifier` ADS with `ZoneId=3`, `HostUrl`, and `ReferrerUrl`) atomically alongside final commit.
-5. **External Sidecar Execution (`crates/media`):**
-   - Invokes `yt-dlp.exe` and `ffmpeg.exe` solely via `std::process::Command::new(pinned_binary)` / `tokio::process::Command` with discrete argument arrays and `--` option termination — **never** `cmd.exe`, PowerShell, or string concatenation.
-   - Allowlists exact safe options; rejects dangerous flags (`--exec`, `--batch-file`, `--config-locations`, raw untrusted FFmpeg `-filter_complex` injection).
+## Native UI and shutdown
 
-## 3. Windows-Specific Performance Engineering
+The main thread owns the Slint event loop, windows, and models. The Tokio runtime owns async transfer work, listeners, and helper supervision. Daemon events enter the UI through `slint::invoke_from_event_loop`. Telemetry is batched on a 250 ms daemon interval and coalesced before model updates. Dialog delivery uses a bounded queue and reports scheduling or delivery errors to callers. The main window can hide to the tray while background work continues. A left click restores it and a right click opens the tray menu.
 
-- **Tray-Hibernate Mode:** Closing the main window hides/destroys the WebView2 surface while the Rust core (`engine` + `torrent` + Named Pipe server) stays alive in the Windows tray at ~10–15 MB RAM.
-- **Batched 20 Hz Telemetry:** Segment progress and thread speeds aggregate in Rust and emit snapshots at 50ms intervals (`20 Hz`) instead of per-packet IPC calls.
-- **Native Windows 11 Frame:** Custom frameless 52px toolbar paired with Win32 `DwmSetWindowAttribute` rounded corners and `WM_NCHITTEST` border/Snap Support.
+Tray Quit and the installer shutdown path use the same daemon shutdown lifecycle. `SlipStream.exe --shutdown` connects to the authenticated control pipe, verifies the server process image, waits for its acknowledgement, and waits for the verified process to exit successfully within a shared 30-second budget. The daemon stops admitting new work, pauses and drains transfer work, stops listeners and owned helper jobs, and checkpoints SQLite. Failure to reach the daemon or finish cleanly makes the CLI exit nonzero. Media helper execution uses argument arrays, validated options and canonical executable paths. Windows Job Objects supervise helper process trees so cancellation can terminate descendants.
+
+## Browser IPC and local control
+
+1. **Page to extension.** Content scripts handle page signals and the floating media control. The extension retains HTTP(S) host access for interception and link detection. Cookie replay requires an explicit optional permission, and private-window data stays isolated from normal browsing. A closed shadow root isolates the pill's presentation. The extension background and desktop enforce permissions and validate the data.
+2. **Extension to native host.** Chromium and Firefox registrations under HKCU point to per-browser manifests for `com.ciphervaults.slipstream`. A portable copy registers its host when the user opens browser integration setup. Chromium uses `allowed_origins` and Firefox uses `allowed_extensions` to restrict which registered IDs can connect. The stdio protocol uses four-byte little-endian lengths with a 1 MiB frame cap. Optional request IDs correlate bounded, concurrent exchanges, which can finish out of order. The host supports deadlines and cancellation while preserving ordered replies for legacy requests without IDs.
+3. **Native host to daemon.** The SID-derived `\\.\pipe\SlipStream.IPC.<sid-hash>` pipe rejects remote clients, grants access to the current Windows SID, and authenticates the initial exchange with a 256-bit token. The browser pipe accepts a limited request set. The `.control` and `.local-picker` pipes have separate tokens and request surfaces for local automation and launch handoff. Browser requests cannot choose arbitrary output directories or invoke control administration.
+4. **Browser download ownership.** A handoff UUID has a separate lifetime and purpose from its transport request ID. The desktop reserves a download without starting it. The extension commits only after browser cancellation succeeds and keeps a recovery entry for ambiguous replies across service-worker restarts. When desktop confirmation is enabled, the browser keeps the canceled download entry until the dialog is resolved. Repeated commits resolve the same outcome. Canceled or expired reservations are discarded, and the native host avoids replaying exchanges that may already have reached the daemon.
+
+| Service | Boundary |
+| --- | --- |
+| aria2 JSON-RPC | Opt-in HTTP and WebSocket on IPv4 loopback, default port 6800, with constant-time secret checks and Host/Origin validation. |
+| Remote Control | Opt-in plaintext HTTP on `127.0.0.1` or `::1`, with Host/Origin checks, expiring pairing codes, and expiring, hashed, revocable bearer tokens. Remote access requires an encrypted tunnel to the loopback listener. |
+| Click'n'Load 2 | Opt-in IPv4 loopback on port 9666 with origin consent, rate and request limits, and public-target validation before accepted links enter Link Grabber. |
+| Debrid and GeoIP | Debrid uses configured providers and DPAPI-backed credentials. GeoIP uses a local dataset and the transfer's network telemetry. |
+| MCP | The stdio adapter forwards a limited download-control surface through the authenticated local control pipe. Pairing, device revocation, and secret rotation are explicit local CLI commands. Installer shutdown is a separate desktop command. |
+
+## Storage and crash recovery
+
+Installed builds put application state under `%LOCALAPPDATA%\SlipStream` by default. With `portable.flag` beside the executable, the executable directory becomes the data directory. Settings are written atomically, and invalid settings can be quarantined and restored from a known-good backup or defaults. Access errors surface separately.
+
+- The `vault.dat` vault uses Windows CurrentUser DPAPI for saved credentials and service secrets. The HTTP and media stores share `slipstream.sqlite` in WAL mode. Request details that may carry credentials are protected with DPAPI or omitted when protection is unavailable. Private-window HTTP records strip query strings and fragments and omit browser context. The HTTP store migrates legacy plaintext rows and checkpoints the WAL as part of the migration.
+- HTTP workers publish live progress in memory. Before saving a durable SQLite cursor they sync partial-file data and record boundary evidence. Restart validation checks the staged file and can fall back to an earlier verified checkpoint or restart a segment. Final output publication uses a confined path and carries Windows Mark-of-the-Web where policy and the filesystem support it.
+- Media job and playlist rows persist identities, selections, working state, and owned checkpoints. Interrupted active phases recover as paused work. The media downloader validates staged checkpoint data and stream identity before reusing partial bytes. Transfers that have lost protected details can ask for a refreshed URL or reauthorization. Torrent ownership records distinguish app-created payloads from pre-existing files.
+
+## Installer and release updater
+
+The per-user NSIS installer records owned program files, including generated browser extension assets. Upgrade and uninstall pass the install path as data, request graceful shutdown first, and limit fallback process handling to exact owned executable paths. Maintenance stops if any owned executable remains locked. Standard uninstall removes installed program files, shortcuts and the uninstall entry, and restores the prior magnet handler where applicable. It keeps settings, transfer history and downloads. Explicit complete removal (interactive choice or silent `/PURGE`) also removes recognized app data and caches, matching native messaging registrations and the owned startup entry. Both modes preserve personal downloads and unrelated files. The [installer maintenance script](../apps/desktop/installer/installer-maintenance.ps1) defines the ownership rules.
+
+The desktop updater reads `latest.json` over HTTPS, offers a newer semantic version, and stages its installer in a private update directory. It verifies the staged bytes with the embedded Minisign public key and checks the signed `version:` comment. A read handle that denies write and delete sharing protects the verified file through launch. The tag-driven release job tests the resolved commit, signs and verifies the installer, and smoke-tests the portable ZIP and silent installer. The publisher rechecks the tag and asset digests. Its dedicated job is the only one with release-write access and it refuses to replace an existing asset.
+
+## Managed helper trust
+
+The managed helper updater has a separate trust chain from the signed desktop installer. It restricts HTTPS hosts and redirect hops per helper, validates release and asset metadata, uses exact platform filenames, and checks SHA-256 before running a candidate. ZIP updates extract only recognized, confined executable members. A confined candidate passes hash and version checks before activation. Running jobs hold a lease on their helper version, and the updater retains one previous version for rollback.
+
+| Helper | Upstream evidence enforced |
+| --- | --- |
+| yt-dlp | GitHub release asset digest and matching `SHA2-256SUMS` entry. The upstream signature is outside the verification chain. |
+| FFmpeg and ffprobe | Managed builds from FFmpeg-Builds on GitHub require the archive asset digest and matching `checksums.sha256` entry. Release-bundled FFmpeg is a separate build input pinned by SHA-256 in the release workflow. |
+| Deno | GitHub release asset digest and matching platform `.sha256sum` attachment. Upstream attestations are outside the verification chain. |
+| Bun | A configured GitHub release tag and its asset digest, with a required match if a recognized checksum attachment is present. |
+| gallery-dl | Official Codeberg release and a recognized checksum attachment. An API digest is also checked when supplied. |
+| Node.js | The selected LTS release and exact archive entry from `nodejs.org` `SHASUMS256.txt` over HTTPS. The updater has no bundled Node.js release-key ring for verifying upstream OpenPGP signatures. |
+
+These checks tie a download to the expected upstream release metadata. Managed helper trust still depends on the upstream accounts, release infrastructure and HTTPS trust chain. An upstream compromise that changes the asset and its digest together remains within that trust boundary.
+
+## Threat model
+
+- Web pages, redirects, DNS results, archive entries, torrent metadata, and helper output are untrusted inputs. URL validation and checked DNS restrict private, link-local and loopback destinations on guarded public fetches. Credentials are origin-scoped on redirects. Output-path validation, ownership checks, decompression limits and CRC checks constrain archive and download writes.
+- The browser, picker and control pipes have different capabilities. Local HTTP listeners are opt-in and loopback-only. Windows per-user pipe ACLs and DPAPI protect against other Windows users and offline disclosure of protected fields. A process already running as the same Windows user shares that user's credential and file access. Helper process confinement manages lifecycle and I/O, while helpers still run under that user's account.
+- Install and update trust depends on source provenance, the published release and signing key, and the upstream helper policy above. A checksum from the same publisher detects corruption or disagreement between published values. Independent publisher authentication comes from verification against a separately trusted signing key.

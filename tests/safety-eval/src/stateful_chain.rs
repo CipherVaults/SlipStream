@@ -26,6 +26,8 @@ const V2: &str = "\"v2\"";
 const TOKEN: &str = "Bearer safety-evaluation-token";
 const RAW_REFERRER: &str = "https://fixture:secret@referrer.example.test/watch?clip=one";
 const CLEAN_REFERRER: &str = "https://referrer.example.test/watch?clip=one";
+// Mark-of-the-Web strips query strings so sensitive query tokens never leak into NTFS ADS.
+const MOTW_REFERRER: &str = "https://referrer.example.test/watch";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
@@ -659,7 +661,7 @@ fn verify_motw(path: &Path, source: &str, expect_referrer: bool) -> ChainResult<
     ads.push(":Zone.Identifier");
     let zone = target("read Mark-of-the-Web ADS", fs::read_to_string(ads))?;
     let host = format!("HostUrl={source}");
-    let expected_referrer = format!("ReferrerUrl={CLEAN_REFERRER}");
+    let expected_referrer = format!("ReferrerUrl={MOTW_REFERRER}");
     let zone_lines: Vec<_> = zone.lines().collect();
     let zone_ids: Vec<_> = zone_lines
         .iter()

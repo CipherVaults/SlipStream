@@ -16,8 +16,9 @@ use tokio::{
 };
 
 use crate::{
-    args::validate_local_path,
+    args::{is_youtube_url, validate_local_path},
     autoupdate::{HelperKind, HelperLease, HelperStore},
+    jsruntime::{self, JsRuntime, RuntimeKind},
     MediaError,
 };
 
@@ -217,14 +218,15 @@ impl MediaToolchain {
             .filter(|lease| lease.path() != previous.path && lease.version() != previous.version))
     }
 
-    pub(crate) async fn js_runtime(
+    pub(crate) async fn extraction_runtime(
         &self,
-        install_if_missing: bool,
-    ) -> (Option<crate::jsruntime::JsRuntime>, Option<HelperLease>) {
-        resolve_js_runtime(
+        url: &str,
+    ) -> Result<ExtractionRuntime<'_>, MediaError> {
+        ExtractionRuntime::new(
+            url,
             self.runtime_path.as_deref(),
             self.managed.as_ref(),
-            install_if_missing && self.auto_update,
+            self.auto_update,
         )
         .await
     }
@@ -253,12 +255,114 @@ fn managed_ffprobe(lease: &HelperLease) -> Option<ResolvedBinary> {
         })
 }
 
-pub(crate) async fn resolve_js_runtime(
-    custom: Option<&Path>,
+pub(crate) struct ExtractionRuntime<'a> {
+    runtime: Option<JsRuntime>,
+    lease: Option<HelperLease>,
+    store: Option<&'a HelperStore>,
+    directories: Vec<PathBuf>,
+    auto_update: bool,
+    youtube: bool,
+    explicit: bool,
+    tried_fallback: bool,
+}
+
+impl<'a> ExtractionRuntime<'a> {
+    pub(crate) async fn new(
+        url: &str,
+        custom: Option<&Path>,
+        store: Option<&'a HelperStore>,
+        auto_update: bool,
+    ) -> Result<Self, MediaError> {
+        let youtube = is_youtube_url(url);
+        let directories = if youtube && custom.is_none() {
+            jsruntime::runtime_directories()
+        } else {
+            Vec::new()
+        };
+        Self::with_directories(youtube, custom, store, auto_update, directories).await
+    }
+
+    pub(crate) async fn with_directories(
+        youtube: bool,
+        custom: Option<&Path>,
+        store: Option<&'a HelperStore>,
+        auto_update: bool,
+        directories: Vec<PathBuf>,
+    ) -> Result<Self, MediaError> {
+        let (runtime, lease) = match (youtube, custom) {
+            (false, _) => (None, None),
+            (true, Some(path)) => {
+                let runtime = jsruntime::read_runtime(path, None).await.ok_or_else(|| {
+                    MediaError::argument(
+                        "JavaScript runtime",
+                        "the configured executable is not a supported runtime",
+                    )
+                })?;
+                (Some(runtime), None)
+            }
+            (true, None) => {
+                resolve_js_runtime(&RuntimeKind::FAST, store, auto_update, false, &directories)
+                    .await
+            }
+        };
+        Ok(Self {
+            runtime,
+            lease,
+            store,
+            directories,
+            auto_update,
+            youtube,
+            explicit: custom.is_some(),
+            tried_fallback: false,
+        })
+    }
+
+    pub(crate) fn selected(&self) -> Option<&JsRuntime> {
+        self.runtime.as_ref()
+    }
+
+    pub(crate) fn needs_fallback(&self) -> bool {
+        self.youtube && !self.explicit && !self.tried_fallback && self.runtime.is_none()
+    }
+
+    pub(crate) async fn enable_fallback(&mut self) -> bool {
+        if !self.needs_fallback() {
+            return false;
+        }
+        self.tried_fallback = true;
+        (self.runtime, self.lease) = resolve_js_runtime(
+            &RuntimeKind::FALLBACK,
+            self.store,
+            self.auto_update,
+            self.auto_update,
+            &self.directories,
+        )
+        .await;
+        self.runtime.is_some()
+    }
+
+    pub(crate) fn startup_timeout(&self) -> Option<Duration> {
+        (!self.explicit
+            && self
+                .selected()
+                .is_some_and(|runtime| RuntimeKind::FALLBACK.contains(&runtime.kind())))
+        .then_some(Duration::from_secs(18))
+    }
+
+    pub(crate) fn record_failure(&self, error: &MediaError) {
+        if let Some(runtime) = self.selected().filter(|_| !self.explicit) {
+            jsruntime::record_automatic_failure(runtime, error);
+        }
+    }
+}
+
+async fn resolve_js_runtime(
+    kinds: &[RuntimeKind],
     store: Option<&HelperStore>,
+    auto_update: bool,
     install_if_missing: bool,
-) -> (Option<crate::jsruntime::JsRuntime>, Option<HelperLease>) {
-    use crate::jsruntime::{discover_with_managed, RuntimeKind};
+    directories: &[PathBuf],
+) -> (Option<JsRuntime>, Option<HelperLease>) {
     let mut leases = Vec::new();
     if let Some(store) = store {
         for (runtime, kind) in [
@@ -266,8 +370,11 @@ pub(crate) async fn resolve_js_runtime(
             (RuntimeKind::Node, HelperKind::Node),
             (RuntimeKind::Bun, HelperKind::Bun),
         ] {
+            if !kinds.contains(&runtime) {
+                continue;
+            }
             if let Ok(Some(lease)) = store.acquire(kind).await {
-                if install_if_missing && custom.is_none() {
+                if auto_update {
                     store.check_in_background(kind);
                 }
                 leases.push((runtime, lease));
@@ -278,8 +385,11 @@ pub(crate) async fn resolve_js_runtime(
         .iter()
         .map(|(runtime, lease)| (*runtime, lease.path()))
         .collect();
-    let runtime = discover_with_managed(custom, &paths).await;
-    if runtime.is_some() || !install_if_missing {
+    let runtime = jsruntime::discover_with_managed(kinds, &paths, directories).await;
+    if runtime.is_some()
+        || !install_if_missing
+        || leases.iter().any(|(kind, _)| *kind == RuntimeKind::Node)
+    {
         let managed = runtime.as_ref().and_then(|selected| {
             leases
                 .into_iter()
@@ -291,7 +401,12 @@ pub(crate) async fn resolve_js_runtime(
     if let Some(store) = store {
         match store.ensure(HelperKind::Node, true).await {
             Ok(Some(lease)) => {
-                let runtime = crate::jsruntime::discover(None, Some(&lease.path())).await;
+                let runtime = jsruntime::discover_with_managed(
+                    kinds,
+                    &[(RuntimeKind::Node, lease.path())],
+                    directories,
+                )
+                .await;
                 return (runtime, Some(lease));
             }
             Err(error) => tracing::warn!(%error, "managed Node.js LTS is unavailable"),
@@ -601,10 +716,13 @@ impl SidecarChild {
 
 pub(crate) fn spawn_sidecar(cmd: &mut Command) -> io::Result<SidecarChild> {
     #[cfg(windows)]
-    let job = windows_job::create()?;
+    let job = {
+        cmd.creation_flags(0x0800_0000 | windows_job::CREATE_SUSPENDED); // CREATE_NO_WINDOW
+        windows_job::create()?
+    };
     let child = cmd.spawn()?;
     #[cfg(windows)]
-    let job = windows_job::assign(job, &child)?;
+    let job = Some(windows_job::assign_and_resume(job, &child)?);
     Ok(SidecarChild {
         #[cfg(windows)]
         job,
@@ -630,6 +748,12 @@ pub(crate) async fn capture(
                     .take(stdout_limit as u64 + 1)
                     .read_to_end(&mut output)
                     .await?;
+                if output.len() > stdout_limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "sidecar stdout limit exceeded",
+                    ));
+                }
                 Ok(output)
             },
             read_stderr(stderr),
@@ -639,14 +763,17 @@ pub(crate) async fn capture(
     })
     .await
     .map_err(|_| MediaError::Timeout { tool, timeout })?
-    .map_err(|err| MediaError::io("run sidecar", path, err))
-    .and_then(|(output, stderr, status)| {
-        if output.len() > stdout_limit {
-            return Err(MediaError::InvalidToolOutput {
+    .map_err(|err| {
+        if err.kind() == io::ErrorKind::FileTooLarge {
+            MediaError::InvalidToolOutput {
                 tool,
                 kind: "stdout",
-            });
+            }
+        } else {
+            MediaError::io("run sidecar", path, err)
         }
+    })
+    .and_then(|(output, stderr, status)| {
         if !status.success() {
             return Err(MediaError::ToolFailed {
                 tool,

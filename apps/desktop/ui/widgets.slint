@@ -804,7 +804,10 @@ export component TorrentPeerTable inherits Rectangle {
         }
         ScrollView {
             vertical-stretch: 1;
-            VerticalLayout {
+            content-width: self.visible-width;
+            content-height: Math.max(self.visible-height, peers-content.min-height);
+            peers-content := VerticalLayout {
+                padding-right: 10px;
                 alignment: start;
                 if root.peers.length == 0 : Text {
                     height: 28px;

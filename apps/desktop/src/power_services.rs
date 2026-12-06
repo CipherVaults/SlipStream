@@ -292,6 +292,7 @@ impl Backend {
         let app = self.app()?;
         let devices = &app.power_services.devices;
         match request {
+            ControlAdminRequest::Shutdown => Ok(ControlAdminReply::ShutdownAccepted),
             ControlAdminRequest::BeginPairing => {
                 Ok(ControlAdminReply::PairingCode(app.start_lan_pairing()?))
             }
@@ -331,6 +332,18 @@ impl Backend {
 }
 
 impl PipeRequestHandler for Backend {
+    fn after_reply(&self, reply: &NativeBridgeResponse) {
+        if let NativeBridgeResponse::ControlAdmin {
+            reply: ControlAdminReply::ShutdownAccepted,
+        } = reply
+        {
+            if let Ok(app) = self.app() {
+                // The acknowledgement must be written before shutdown drains this pipe.
+                tokio::spawn(async move { app.quit().await });
+            }
+        }
+    }
+
     async fn handle(&self, request: NativeBridgeRequest) -> NativeBridgeResponse {
         let result = match request {
             NativeBridgeRequest::Control { request } => self
@@ -469,7 +482,7 @@ impl AppState {
         let config = self.power_services.settings.borrow();
         if !config.remote.enabled || !self.power_services.remote_online.load(Ordering::Acquire) {
             return Err(
-                "LAN remote control is not listening. Check the saved address and port.".into(),
+                "Remote control is offline. Check the saved loopback address and port.".into(),
             );
         }
         Ok(self.power_services.devices.begin_pairing())

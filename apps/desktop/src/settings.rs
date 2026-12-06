@@ -20,10 +20,12 @@ use uuid::Uuid;
 
 pub(crate) const SETTINGS_FILE: &str = "settings.json";
 
+#[cfg(test)]
 pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     read_json_from(fs::File::open(path))
 }
 
+#[cfg(test)]
 pub(crate) fn read_json_from<T: DeserializeOwned + Default>(
     file: io::Result<impl Read>,
 ) -> io::Result<T> {
@@ -35,7 +37,158 @@ pub(crate) fn read_json_from<T: DeserializeOwned + Default>(
 }
 
 pub(crate) fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    write_atomically(path, &serde_json::to_vec_pretty(value)?)
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if path.file_name().is_some_and(|name| name == SETTINGS_FILE) {
+        backup_json::<AppSettings>(path, |settings| normalize_loaded_settings(settings, path))?;
+    }
+    write_atomically(path, &bytes)
+}
+
+pub(crate) fn write_recoverable_json<T: DeserializeOwned + Serialize>(
+    path: &Path,
+    value: &T,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    backup_json::<T>(path, |_| Ok(()))?;
+    write_atomically(path, &bytes)
+}
+
+fn backup_json<T: DeserializeOwned>(
+    path: &Path,
+    validate: impl Fn(&mut T) -> io::Result<()>,
+) -> io::Result<()> {
+    backup_json_with(path, validate, |path| fs::File::open(path))
+}
+
+pub(crate) fn backup_json_with<T: DeserializeOwned, R: Read>(
+    path: &Path,
+    validate: impl Fn(&mut T) -> io::Result<()>,
+    open: impl Fn(&Path) -> io::Result<R>,
+) -> io::Result<()> {
+    match read_validated_json(path, &validate, &open) {
+        Ok((_, bytes)) => write_atomically(&json_sibling(path, ".bak"), &bytes),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn json_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .expect("JSON file has a name")
+        .to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn read_validated_json<T: DeserializeOwned, R: Read>(
+    path: &Path,
+    validate: &impl Fn(&mut T) -> io::Result<()>,
+    open: &impl Fn(&Path) -> io::Result<R>,
+) -> io::Result<(T, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    open(path)?.read_to_end(&mut bytes)?;
+    let mut value = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid JSON or schema"))?;
+    validate(&mut value).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid configuration values")
+        }
+        _ => error,
+    })?;
+    Ok((value, bytes))
+}
+
+pub(crate) fn load_settings_with_recovery(
+    data_dir: &Path,
+) -> io::Result<(AppSettings, Option<String>)> {
+    let path = data_dir.join(SETTINGS_FILE);
+    load_recoverable_json_with(
+        &path,
+        |settings| normalize_loaded_settings(settings, &path),
+        |path| fs::File::open(path),
+    )
+}
+
+fn normalize_loaded_settings(settings: &mut AppSettings, path: &Path) -> io::Result<()> {
+    if let Err(error) = normalize_blocklist_path(settings.torrent_network.blocklist_path.as_deref())
+    {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        tracing::warn!("ignoring invalid torrent blocklist path at startup");
+        settings.torrent_network.blocklist_path = None;
+    }
+    // Upgrade legacy LAN settings without losing the rest of the configuration.
+    if !slipstream_services::remote::is_remote_loopback(settings.remote_control.bind_address) {
+        tracing::warn!("replacing the legacy remote-control address with a loopback address");
+        settings.remote_control.bind_address = std::net::Ipv4Addr::LOCALHOST.into();
+    }
+    normalize(
+        settings,
+        path.parent().expect("settings have a parent directory"),
+    )
+}
+
+pub(crate) fn load_recoverable_json<T: DeserializeOwned + Default + Serialize>(
+    path: &Path,
+) -> io::Result<(T, Option<String>)> {
+    load_recoverable_json_with(path, |_| Ok(()), |path| fs::File::open(path))
+}
+
+pub(crate) fn load_recoverable_json_with<T: DeserializeOwned + Default + Serialize, R: Read>(
+    path: &Path,
+    validate: impl Fn(&mut T) -> io::Result<()>,
+    open: impl Fn(&Path) -> io::Result<R>,
+) -> io::Result<(T, Option<String>)> {
+    let corrupt = match read_validated_json(path, &validate, &open) {
+        Ok((value, _)) => return Ok((value, None)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
+        Err(error) => return Err(error),
+    };
+    let backup = read_validated_json(&json_sibling(path, ".bak"), &validate, &open);
+    let (value, bytes, source) = match backup {
+        Ok((value, bytes)) => (value, bytes, "the last-known-good backup"),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            let mut value = T::default();
+            validate(&mut value)?;
+            if !corrupt {
+                return Ok((value, None));
+            }
+            let bytes = serde_json::to_vec_pretty(&value)?;
+            (value, bytes, "safe defaults")
+        }
+        Err(error) => return Err(error),
+    };
+    let quarantined = if corrupt {
+        let suffix = format!(
+            ".corrupt.{}.{}",
+            chrono::Utc::now().timestamp_millis(),
+            Uuid::new_v4()
+        );
+        let quarantine = json_sibling(path, &suffix);
+        fs::rename(path, &quarantine)?;
+        format!(" Preserved the original as {}.", quarantine.display())
+    } else {
+        String::new()
+    };
+    write_atomically(path, &bytes)?;
+    let notice = format!("Recovered {} from {source}.{quarantined}", path.display());
+    tracing::warn!(%notice, "startup configuration recovery");
+    Ok((value, Some(notice)))
 }
 
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -148,11 +301,9 @@ pub(crate) fn normalize_phase4_network_and_media(settings: &mut AppSettings) -> 
         }
     }
     if settings.remote_control.enabled
-        && !slipstream_services::remote::is_lan_address(settings.remote_control.bind_address)
+        && !slipstream_services::remote::is_remote_loopback(settings.remote_control.bind_address)
     {
-        return Err(invalid(
-            "Remote control requires a specific LAN or loopback address",
-        ));
+        return Err(invalid(slipstream_services::remote::REMOTE_BIND_ERROR));
     }
     if settings.aria2.port == 0 || settings.remote_control.port == 0 {
         return Err(invalid("Integration ports must be between 1 and 65535"));
@@ -697,8 +848,125 @@ pub(crate) fn remote_address(value: &str) -> Result<std::net::IpAddr, String> {
         .trim()
         .parse::<std::net::IpAddr>()
         .ok()
-        .filter(|ip| slipstream_services::remote::is_lan_address(*ip))
-        .ok_or_else(|| "Enter a specific LAN or loopback IP address.".into())
+        .filter(|ip| slipstream_services::remote::is_remote_loopback(*ip))
+        .ok_or_else(|| slipstream_services::remote::REMOTE_BIND_ERROR.into())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_settings_restore_last_good_and_preserve_the_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let settings = AppSettings {
+            default_connections: 7,
+            default_download_dir: dir.path().join("downloads").to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        let mut initial = serde_json::to_value(&settings).unwrap();
+        initial["future_setting"] = serde_json::json!({ "enabled": true });
+        write_json_atomically(&path, &initial).unwrap();
+        let expected_backup = fs::read(&path).unwrap();
+        write_json_atomically(
+            &path,
+            &AppSettings {
+                default_connections: 3,
+                ..settings
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(json_sibling(&path, ".bak")).unwrap(),
+            expected_backup
+        );
+        let corrupt = b"{\"default_connections\":";
+        fs::write(&path, corrupt).unwrap();
+        let (loaded, notice) = load_settings_with_recovery(dir.path()).unwrap();
+        assert_eq!(loaded.default_connections, 7);
+        assert!(notice.unwrap().contains("last-known-good backup"));
+        assert_eq!(fs::read(&path).unwrap(), expected_backup);
+        let quarantine = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt.")
+            })
+            .unwrap();
+        assert_eq!(fs::read(quarantine.path()).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn invalid_settings_schema_and_normalization_use_safe_defaults() {
+        for invalid_schema in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut invalid = serde_json::to_value(AppSettings::default()).unwrap();
+            invalid["default_download_dir"] = serde_json::json!(dir.path().join("downloads"));
+            if invalid_schema {
+                invalid["default_connections"] = serde_json::json!("bad value");
+            } else {
+                invalid["remote_control"]["port"] = serde_json::json!(0);
+            }
+            let path = dir.path().join(SETTINGS_FILE);
+            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            fs::write(json_sibling(&path, ".bak"), b"[truncated").unwrap();
+            let (settings, notice) = load_settings_with_recovery(dir.path()).unwrap();
+            assert_eq!(
+                settings.default_connections,
+                AppSettings::default().default_connections
+            );
+            assert!(notice.unwrap().contains("safe defaults"));
+            assert!(load_settings_with_recovery(dir.path()).unwrap().1.is_none());
+            assert_eq!(
+                fs::read(json_sibling(&path, ".bak")).unwrap(),
+                b"[truncated"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_access_errors_leave_primary_and_backup_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(&path, b"{").unwrap();
+        let backup = json_sibling(&path, ".bak");
+        fs::write(&backup, b"{}").unwrap();
+        for denied in [&path, &backup] {
+            let error = load_recoverable_json_with::<AppSettings, _>(
+                &path,
+                |_| Ok(()),
+                |candidate| {
+                    if candidate == denied {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        fs::File::open(candidate)
+                    }
+                },
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&path).unwrap(), b"{");
+            assert_eq!(fs::read(&backup).unwrap(), b"{}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn startup_metadata_quarantines_corruption_and_restarts_from_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        let original = vec![String::from("existing transfer")];
+        write_recoverable_json(&path, &original).unwrap();
+        write_recoverable_json(&path, &Vec::<String>::new()).unwrap();
+        fs::write(&path, b"42").unwrap();
+        let (values, notice) = load_recoverable_json::<Vec<String>>(&path).unwrap();
+        assert_eq!(values, original);
+        assert!(notice.unwrap().contains("metadata.json.corrupt."));
+    }
 }
 
 #[cfg(test)]

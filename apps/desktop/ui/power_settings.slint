@@ -158,7 +158,7 @@ export component PowerSettingsPanel inherits VerticalLayout {
     }
 
     Section {
-        title: "Local integrations and LAN remote control";
+        title: "Local integrations and remote control";
         HorizontalLayout {
             spacing: 8px;
             CheckBoxRow { horizontal-stretch: 1; checked <=> root.aria-enabled; label: "Enable aria2 JSON-RPC · 127.0.0.1"; }
@@ -169,10 +169,11 @@ export component PowerSettingsPanel inherits VerticalLayout {
             Note { horizontal-stretch: 1; text: root.aria-secret == "" ? "Save settings, then load the RPC secret." : "RPC secret copied to the clipboard."; }
             GhostButton { label: "Copy RPC Secret"; enabled: !root.power-busy; clicked => { root.power-action("aria-secret", ""); } }
         }
-        CheckBoxRow { checked <=> root.remote-enabled; label: "Enable LAN remote control"; }
+        CheckBoxRow { checked <=> root.remote-enabled; label: "Enable loopback remote control"; }
+        Note { text: "HTTP listens on this PC only. Use an encrypted tunnel for access from another device. Paired devices expire after 24 hours."; }
         HorizontalLayout {
             spacing: 8px;
-            StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.remote-address; placeholder: "LAN IP address"; }
+            StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.remote-address; placeholder: "127.0.0.1 or ::1"; }
             StyledLineEdit { width: 100px; mono: true; text <=> root.remote-port; placeholder: "Port"; }
         }
         if root.remote-enabled : HorizontalLayout {

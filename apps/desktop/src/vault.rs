@@ -3,7 +3,7 @@ use crate::{
         ensure_safe_directory, open_local_directory, open_unlinked_local_file,
         reject_existing_links,
     },
-    settings::{read_json_from, write_json_atomically},
+    settings::{backup_json_with, load_recoverable_json_with, write_json_atomically},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{collections::BTreeMap, io, path::Path, ptr, slice};
@@ -23,10 +23,16 @@ pub struct SecretVault {
 }
 
 impl SecretVault {
+    #[cfg(test)]
     pub fn load(data_dir: &Path) -> io::Result<Self> {
+        Self::load_with_recovery(data_dir).map(|(vault, _)| vault)
+    }
+
+    pub fn load_with_recovery(data_dir: &Path) -> io::Result<(Self, Option<String>)> {
         let path = reject_existing_links(&data_dir.join(VAULT_FILE))?;
-        let secrets = read_json_from(open_unlinked_local_file(&path))?;
-        Ok(Self { secrets })
+        let (secrets, notice) =
+            load_recoverable_json_with(&path, |_| Ok(()), open_unlinked_local_file)?;
+        Ok((Self { secrets }, notice))
     }
 
     pub fn set_secret(&mut self, data_dir: &Path, key: &str, value: &str) -> io::Result<()> {
@@ -79,10 +85,30 @@ impl SecretVault {
         let directory = ensure_safe_directory(data_dir)?;
         let _directory = open_local_directory(&directory)?;
         let path = reject_existing_links(&directory.join(VAULT_FILE))?;
-        match open_unlinked_local_file(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        // Deleted or replaced secrets must also disappear from the backup.
+        let backup = path.with_file_name("vault.dat.bak");
+        reject_existing_links(&backup)?;
+        if self
+            .secrets
+            .iter()
+            .any(|(key, value)| updated.get(key) != Some(value))
+        {
+            match std::fs::remove_file(&backup) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match open_unlinked_local_file(&path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            backup_json_with::<BTreeMap<String, String>, _>(
+                &path,
+                |_| Ok(()),
+                open_unlinked_local_file,
+            )?;
         }
         write_json_atomically(&path, &updated)?;
         self.secrets = updated;
@@ -138,6 +164,18 @@ impl Drop for LocalBlob {
 
 fn invalid_ciphertext() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid vault ciphertext")
+}
+
+pub(crate) fn protect_media_details(id: &str, data: &[u8]) -> io::Result<Vec<u8>> {
+    dpapi(&format!("media-request.{id}"), data, false).map(|output| output.bytes().to_vec())
+}
+
+pub(crate) fn decode_media_details<T: serde::de::DeserializeOwned>(
+    id: &str,
+    data: &[u8],
+) -> io::Result<T> {
+    let output = dpapi(&format!("media-request.{id}"), data, true)?;
+    serde_json::from_slice(output.bytes()).map_err(|_| invalid_ciphertext())
 }
 
 fn dpapi(key: &str, data: &[u8], decrypt: bool) -> io::Result<LocalBlob> {

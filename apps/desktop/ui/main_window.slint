@@ -1,5 +1,5 @@
-import { ScrollView, ListView } from "std-widgets.slint";
-import { PowerSettingRow } from "./app_types.slint";
+import { ScrollView, ListView, Palette } from "std-widgets.slint";
+import { PowerSettingRow, RemoteZipEntryRow } from "./app_types.slint";
 import { ZipPreviewOverlay } from "./zip_preview.slint";
 import { Theme } from "./tokens.slint";
 import {
@@ -592,9 +592,14 @@ export component MainWindow inherits Window {
     in property <string> zip-preview-source: "";
     in property <string> zip-preview-status: "";
     in property <bool> zip-preview-failed: false;
-    in property <[PowerSettingRow]> zip-preview-entries: [];
+    in property <[RemoteZipEntryRow]> zip-preview-entries: [];
+    in property <int> zip-preview-selected-count: 0;
+    in property <bool> zip-preview-extracting: false;
+    callback zip-preview-entry-toggled(int, bool);
+    callback zip-preview-extract-clicked();
+    callback zip-preview-close-clicked();
 
-    in property <string> version-label: "4.0.1";
+    in property <string> version-label: "4.0.2";
     // "all" | "active" | "completed" | "queued" | "torrents" | "paused"
     in-out property <string> active-nav: "all";
     in-out property <string> search-query: "";
@@ -707,6 +712,8 @@ export component MainWindow inherits Window {
     in property <string> add-probe-title: "";
     in property <string> add-probe-meta: "";
     in property <bool> add-is-playlist: false;
+    in property <bool> add-can-load-playlist: false;
+    in-out property <int> add-playlist-quality-index: 0;
     in property <int> add-playlist-count: 0;
     in property <int> add-playlist-selected-count: 0;
     in-out property <string> add-playlist-folder-name: "";
@@ -1026,6 +1033,7 @@ export component MainWindow inherits Window {
     callback add-batch-import();
     callback add-cancel-torrent-preview-clicked();
     callback add-probe-clicked();
+    callback add-load-playlist-clicked();
     callback add-browse-torrent-clicked();
     callback torrent-preview-file-toggled(int);
     callback torrent-preview-select-all();
@@ -1093,9 +1101,17 @@ export component MainWindow inherits Window {
     default-font-size: Theme.text-size;
 
     forward-focus: shortcuts;
-    init => { shortcuts.focus(); }
+    function sync-color-scheme() {
+        Theme.is-light = root.theme-light;
+        Palette.color-scheme = root.theme-light ? ColorScheme.light : ColorScheme.dark;
+    }
 
-    changed theme-light => { Theme.is-light = root.theme-light; }
+    init => {
+        shortcuts.focus();
+        root.sync-color-scheme();
+    }
+
+    changed theme-light => { root.sync-color-scheme(); }
     changed theme-mono => { Theme.is-mono = root.theme-mono; }
     changed remove-confirm-open => {
         if (!root.remove-confirm-open) { shortcuts.focus(); }
@@ -1124,7 +1140,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
-                if (root.zip-preview-open) { root.zip-preview-open = false; return accept; }
+                if (root.zip-preview-open) { root.zip-preview-close-clicked(); return accept; }
                 if (root.create-torrent-open) { root.create-torrent-close-requested(); return accept; }
                 if (root.context-menu-open) { root.context-menu-open = false; return accept; }
                 if (root.palette-open) { root.palette-open = false; return accept; }
@@ -1217,7 +1233,8 @@ export component MainWindow inherits Window {
                         ScrollView {
                             vertical-stretch: 1;
                             content-width: self.visible-width;
-                            VerticalLayout {
+                            content-height: Math.max(self.visible-height, sidebar-content.min-height);
+                            sidebar-content := VerticalLayout {
                             alignment: start;
                             padding-top: 10px; padding-right: 10px; padding-bottom: 10px; padding-left: 10px;
                             spacing: 2px;
@@ -1835,7 +1852,8 @@ export component MainWindow inherits Window {
                                     width: parent.width;
                                     height: parent.height - self.y;
                                     content-width: Math.max(self.visible-width, 638px);
-                                    VerticalLayout {
+                                    content-height: Math.max(self.visible-height, table-content.min-height);
+                                    table-content := VerticalLayout {
                                         width: table-scroll.content-width;
                                         alignment: start;
                                         for item in root.transfer-rows : TransferTableRow {
@@ -1855,8 +1873,8 @@ export component MainWindow inherits Window {
                                 width: 100%;
                                 height: parent.height - self.y;
                                 content-width: self.visible-width;
-
-                                VerticalLayout {
+                                content-height: Math.max(self.visible-height, transfer-content.min-height);
+                                transfer-content := VerticalLayout {
                                     alignment: start;
                                     padding-top: 18px; padding-right: 22px; padding-bottom: 20px; padding-left: 22px;
                                     spacing: 16px;
@@ -2205,7 +2223,9 @@ export component MainWindow inherits Window {
                                 if root.inspector-tab == 0 : ScrollView {
                                     vertical-stretch: 1;
                                     content-width: self.visible-width;
-                                    VerticalLayout {
+                                    content-height: Math.max(self.visible-height, overview-content.min-height);
+                                    overview-content := VerticalLayout {
+                                        padding-right: 10px;
                                         alignment: start;
                                         spacing: 10px;
                                         HorizontalLayout {
@@ -2434,7 +2454,9 @@ export component MainWindow inherits Window {
                                     if root.inspector.torrent-files.length > 0 : ScrollView {
                                         vertical-stretch: 1;
                                         content-width: self.visible-width;
-                                        VerticalLayout {
+                                        content-height: Math.max(self.visible-height, torrent-files-content.min-height);
+                                        torrent-files-content := VerticalLayout {
+                                            padding-right: 10px;
                                             alignment: start;
                                             spacing: 3px;
                                             for file in root.inspector.torrent-files : VerticalLayout {
@@ -2500,7 +2522,9 @@ export component MainWindow inherits Window {
                                         vertical-stretch: 1;
                                         min-height: 48px;
                                         content-width: self.visible-width;
-                                        VerticalLayout {
+                                        content-height: Math.max(self.visible-height, torrent-trackers-content.min-height);
+                                        torrent-trackers-content := VerticalLayout {
+                                            padding-right: 10px;
                                             alignment: start;
                                             Text {
                                                 vertical-alignment: center;
@@ -2517,7 +2541,9 @@ export component MainWindow inherits Window {
                                 if root.inspector-tab == 3 : ScrollView {
                                     vertical-stretch: 1;
                                     content-width: self.visible-width;
-                                    VerticalLayout {
+                                    content-height: Math.max(self.visible-height, segment-content.min-height);
+                                    segment-content := VerticalLayout {
+                                        padding-right: 10px;
                                         alignment: start;
                                         spacing: 8px;
                                         if root.inspector.segments.length == 0 : Text {
@@ -2950,6 +2976,8 @@ export component MainWindow inherits Window {
                 probe-title: root.add-probe-title;
                 probe-meta: root.add-probe-meta;
                 is-playlist: root.add-is-playlist;
+                can-load-playlist: root.add-can-load-playlist;
+                playlist-quality-index <=> root.add-playlist-quality-index;
                 playlist-count: root.add-playlist-count;
                 playlist-selected-count: root.add-playlist-selected-count;
                 playlist-folder-name <=> root.add-playlist-folder-name;
@@ -3002,6 +3030,7 @@ export component MainWindow inherits Window {
                 close-requested => { root.add-close-requested(); }
                 source-edited(val) => { root.add-source-edited(val); }
                 probe-clicked => { root.add-probe-clicked(); }
+                load-playlist-clicked => { root.add-load-playlist-clicked(); }
                 cancel-torrent-preview-clicked => { root.add-cancel-torrent-preview-clicked(); }
                 browse-torrent-clicked => { root.add-browse-torrent-clicked(); }
                 browse-save-dir-clicked => { root.add-browse-save-dir-clicked(); }
@@ -3117,7 +3146,11 @@ export component MainWindow inherits Window {
         status: root.zip-preview-status;
         failed: root.zip-preview-failed;
         entries: root.zip-preview-entries;
-        close-clicked => { root.zip-preview-open = false; }
+        selected-count: root.zip-preview-selected-count;
+        extracting: root.zip-preview-extracting;
+        entry-toggled(index, selected) => { root.zip-preview-entry-toggled(index, selected); }
+        extract-clicked => { root.zip-preview-extract-clicked(); }
+        close-clicked => { root.zip-preview-close-clicked(); }
     }
 
     if !root.is-maximized : ResizeGrip {

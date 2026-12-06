@@ -393,6 +393,77 @@ async fn aria_websocket_requires_authentication_on_each_message_and_closes_on_sh
 }
 
 #[tokio::test]
+async fn remote_plaintext_rejects_non_loopback_binds() {
+    for address in [
+        "0.0.0.0",
+        "192.168.14.2",
+        "::",
+        "fd00::1",
+        "::ffff:127.0.0.1",
+    ] {
+        let config = RemoteControlConfig {
+            enabled: true,
+            bind_address: address.parse().unwrap(),
+            port: 0,
+            ..Default::default()
+        };
+        let result =
+            RemoteListener::bind(&config, DeviceRegistry::default(), Backend::default()).await;
+        let Err(error) = result else {
+            panic!("accepted {address}")
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("encrypted tunnel"));
+    }
+}
+
+#[tokio::test]
+async fn remote_status_rejects_expired_token_on_loopback() {
+    let devices = DeviceRegistry::default();
+    let config = RemoteControlConfig {
+        enabled: true,
+        port: 0,
+        ..Default::default()
+    };
+    let listener = RemoteListener::bind(&config, devices.clone(), Backend::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let home = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(listener.run(async {
+        let _ = stopped.await;
+    }));
+    let client = client();
+    let device: PairedDevice = client
+        .post(format!("{home}/api/pair"))
+        .json(&json!({"code": devices.begin_pairing()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let status = || {
+        client
+            .get(format!("{home}/api/status"))
+            .bearer_auth(&device.token)
+    };
+    assert_eq!(status().send().await.unwrap().status(), StatusCode::OK);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+    tokio::time::resume();
+    assert_eq!(
+        status().send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn remote_dashboard_pairing_auth_mutations_revocation_and_rate_limit() {
     let devices = DeviceRegistry::default();
     let backend = Backend::default();

@@ -527,7 +527,7 @@ async fn process(
     if !public_domains(&links).await {
         return (400, "Blocked download host");
     }
-    if !state.settings().click_n_load_enabled {
+    if !state.settings().click_n_load_active() {
         return (403, "Permission declined");
     }
     state.receive_grabber_links(links);
@@ -834,5 +834,109 @@ mod tests {
             assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_handoff_reaches_link_grabber_with_nested_setting_enabled() {
+        use crate::{DaemonOptions, OpenPickerEvent, UiBridge};
+        use slipstream_protocol::{AppSettings, CnlConfig, TelemetryBatch, TorrentNetworkSettings};
+        use std::pin::Pin;
+
+        struct ApprovingUi;
+
+        impl UiBridge for ApprovingUi {
+            fn show_main_window(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn emit_telemetry(&self, _batch: &TelemetryBatch) -> Result<(), String> {
+                Ok(())
+            }
+            fn emit_open_picker(&self, _event: &OpenPickerEvent) -> Result<(), String> {
+                Ok(())
+            }
+            fn prompt_cnl(
+                &self,
+                origin: Option<String>,
+                count: usize,
+            ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
+                assert_eq!(origin.as_deref(), Some("https://example.org"));
+                assert_eq!(count, 1);
+                Box::pin(async { Decision::Allow })
+            }
+            fn has_main_window(&self) -> bool {
+                false
+            }
+            fn request_quit(&self) {}
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            default_download_dir: directory.path().join("Downloads").display().to_string(),
+            cnl: CnlConfig { enabled: true },
+            torrent_network: TorrentNetworkSettings {
+                listen_port_start: 0,
+                listen_port_end: 0,
+                enable_dht: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        std::fs::write(
+            directory.path().join(crate::settings::SETTINGS_FILE),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let state = AppState::start(
+            directory.path().to_owned(),
+            Arc::new(ApprovingUi),
+            DaemonOptions {
+                pipe_name: Some(format!(
+                    r"\\.\pipe\SlipStream.CnlTest.{}",
+                    uuid::Uuid::new_v4()
+                )),
+                allow_loopback: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let state_ref = Arc::downgrade(&state);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle(stream, &Session::default(), &Semaphore::new(1), &state_ref).await
+        });
+        let form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("key", "00112233445566778899aabbccddeeff")
+            .append_pair(
+                "crypted",
+                "kLMQ+ElSaaVIPLRM/S6y02FW2A+4XA5p6BL6mTHPOtyE/oTMR7bfmsOViDndB1V7",
+            )
+            .finish();
+        let request = format!(
+            "POST /flash/addcrypted2 HTTP/1.1\r\nHost: 127.0.0.1:9666\r\nOrigin: https://example.org\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+            form.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap().unwrap();
+        let rows = state.grabber_rows();
+        state.shutdown().await.unwrap();
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 success\r\n"),
+            "{response}"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, "https://1.1.1.1/slipstream-cnl-fixture.zip");
     }
 }

@@ -90,6 +90,11 @@ export function createMediaPill(
   menu.className = "menu";
   menu.setAttribute("aria-label", "Download options");
   menu.hidden = true;
+  const loading = document.createElement("div");
+  loading.className = "loading";
+  loading.setAttribute("role", "status");
+  loading.textContent = "Loading qualities…";
+  loading.hidden = true;
   const feedback = document.createElement("div");
   feedback.className = "feedback";
   feedback.setAttribute("role", "status");
@@ -105,6 +110,7 @@ export function createMediaPill(
   let suppressClickUntil = 0;
   const pressed = new Set<number>();
   let pendingFormats: { formats: readonly PillFormat[]; playlist: boolean } | undefined;
+  let pendingLoading: boolean | undefined;
 
   const locked = () => hovered || !menu.hidden || !!drag || pressed.size > 0;
   const pointerActive = () => !!drag || pressed.size > 0;
@@ -169,6 +175,9 @@ export function createMediaPill(
     if (!pointerActive() && pendingFormats) {
       const { formats, playlist } = pendingFormats;
       updateFormats(formats, playlist);
+    }
+    if (!pointerActive() && pendingLoading !== undefined) {
+      setLoading(pendingLoading);
     }
     if (locked()) return;
     if (pendingHide) requestHide();
@@ -291,7 +300,10 @@ export function createMediaPill(
     const button = document.createElement("button");
     button.type = "button";
     button.dataset.action = id;
-    button.textContent = label;
+    const name = document.createElement("span");
+    name.className = "label";
+    name.textContent = label;
+    button.append(name);
     if (sub) {
       const detail = document.createElement("span");
       detail.className = "detail";
@@ -327,6 +339,15 @@ export function createMediaPill(
 
   let menuSignature = "";
   let isPlaylist = !!options.isPlaylist;
+  function setLoading(value: boolean): void {
+    if (pointerActive()) {
+      pendingLoading = value;
+      return;
+    }
+    pendingLoading = undefined;
+    loading.hidden = !value;
+  }
+
   function updateFormats(formats: readonly PillFormat[], playlist = isPlaylist): void {
     isPlaylist = playlist;
     if (pointerActive()) {
@@ -350,7 +371,7 @@ export function createMediaPill(
       group.append(...items.map(menuButton));
       return group;
     });
-    menu.replaceChildren(...groups);
+    menu.replaceChildren(loading, ...groups);
     if (focusedAction && !menu.hidden) {
       const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>("button"));
       const match = buttons.find((button) => button.dataset.action === focusedAction) ?? buttons[0];
@@ -365,6 +386,7 @@ export function createMediaPill(
   return {
     host,
     updateFormats,
+    setLoading,
     isLocked: locked,
     isVisible: () => host.style.display !== "none",
     appearance: (state: Pick<BridgeState, "theme" | "accent">, dark: boolean) => applyAppearance(surface, state, dark),

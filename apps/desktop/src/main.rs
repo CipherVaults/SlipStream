@@ -2,18 +2,36 @@
 
 use slipstream_desktop_lib::{
     desktop_version, local_picker_pipe_name, set_initial_picker_source, set_start_minimized, shell,
-    DaemonOptions, LOCAL_PICKER_TOKEN_FILE,
+    shutdown::request_shutdown, DaemonOptions, LOCAL_PICKER_TOKEN_FILE,
 };
 use slipstream_native_host::{pipe::PipeClient, security::default_pipe_name, token::SessionToken};
 use slipstream_protocol::{NativeBridgeRequest, NativeBridgeResponse};
-use std::{path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    io,
+    os::windows::io::AsRawHandle,
+    path::Path,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::WAIT_OBJECT_0,
+    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+};
 
 const HANDOFF_ATTEMPT: Duration = Duration::from_millis(250);
 const HANDOFF_STARTUP: Duration = Duration::from_millis(2_500);
 const HANDOFF_BACKOFF: Duration = Duration::from_millis(50);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.as_slice() == [OsStr::new("--shutdown")] {
+        std::process::exit(if shutdown_running_instance().is_ok() {
+            0
+        } else {
+            1
+        });
+    }
     if args
         .iter()
         .filter_map(|arg| arg.to_str())
@@ -72,6 +90,36 @@ fn main() {
         tracing::error!(error = %err, "SlipStream exited with an error");
         std::process::exit(1);
     }
+}
+
+fn shutdown_running_instance() -> io::Result<()> {
+    let started = Instant::now();
+    let pipe_name = default_pipe_name()?;
+    let exe = std::env::current_exe()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let process = runtime.block_on(async {
+        tokio::time::timeout(
+            SHUTDOWN_TIMEOUT,
+            request_shutdown(&pipe_name, &shell::default_data_dir(), &exe),
+        )
+        .await?
+    })?;
+    let millis = SHUTDOWN_TIMEOUT
+        .saturating_sub(started.elapsed())
+        .as_millis() as u32;
+    let mut exit_code = 1;
+    // The client holds the verified server process handle across the exit wait.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } != WAIT_OBJECT_0
+        || unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0
+        || exit_code != 0
+    {
+        return Err(io::Error::other(
+            "SlipStream did not shut down cleanly in time",
+        ));
+    }
+    Ok(())
 }
 
 fn is_magnet_source(source: &str) -> bool {

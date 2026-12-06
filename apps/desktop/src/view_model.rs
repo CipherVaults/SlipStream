@@ -809,6 +809,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             active_peers: 42,
             protocol_label: "BitTorrent v2".into(),
             format_tags: vec!["ISO".into(), "42 peers".into()],
+            media_phase: None,
             ui_segments: [
                 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.92, 0.78, 0.44, 0.19, 0.0,
             ],
@@ -853,6 +854,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             active_peers: 0,
             protocol_label: "DASH + FFmpeg".into(),
             format_tags: vec!["2160p".into(), "H.265".into()],
+            media_phase: None,
             ui_segments: [
                 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.72, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             ],
@@ -895,6 +897,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             active_peers: 0,
             protocol_label: "HTTP/2 Range".into(),
             format_tags: vec!["7Z".into()],
+            media_phase: None,
             ui_segments: [
                 1.0, 1.0, 1.0, 1.0, 1.0, 0.44, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             ],
@@ -939,6 +942,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             active_peers: 0,
             protocol_label: "HTTPS".into(),
             format_tags: vec!["EXE".into()],
+            media_phase: None,
             ui_segments: [1.0; UI_SEGMENT_COUNT],
             segments: Vec::new(),
             sha256_verified: Some(true),
@@ -980,6 +984,7 @@ pub fn demo_telemetry_batch() -> TelemetryBatch {
             active_peers: 0,
             protocol_label: "HTTP/2".into(),
             format_tags: vec!["EXE".into()],
+            media_phase: None,
             ui_segments: [1.0; UI_SEGMENT_COUNT],
             segments: Vec::new(),
             sha256_verified: None,

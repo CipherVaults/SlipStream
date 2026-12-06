@@ -13,6 +13,7 @@ pub(crate) const PENDING_UNAVAILABLE: &str = "Pending download expired or was cl
 pub(crate) struct PendingHttpEntry {
     pub request: AddHttpDownloadRequest,
     pub preview: PendingDownloadPreview,
+    pub transfer_id: Option<uuid::Uuid>,
 }
 
 impl Drop for PendingHttpEntry {
@@ -47,6 +48,19 @@ fn scrub_http_request(request: &mut AddHttpDownloadRequest) {
         scrub(referrer);
     }
     scrub(std::mem::take(&mut request.url));
+    for cookie in request.browser.cookies.drain(..) {
+        scrub(cookie.url);
+        scrub(cookie.value);
+    }
+    for field in [
+        request.browser.final_url.take(),
+        request.browser.form_body.take(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scrub(field);
+    }
 }
 
 #[derive(Default)]
@@ -146,6 +160,7 @@ mod tests {
 
     fn entry(id: &str) -> PendingHttpEntry {
         PendingHttpEntry {
+            transfer_id: None,
             request: AddHttpDownloadRequest {
                 url: "https://example.com/file?token=secret".into(),
                 filename: None,

@@ -6,7 +6,9 @@ use crate::{
     },
     token::SessionToken,
 };
-use slipstream_protocol::{AppSettings, NativeBridgeRequest, NativeBridgeResponse, TelemetryBatch};
+use slipstream_protocol::{
+    AppSettings, ControlAdminReply, NativeBridgeRequest, NativeBridgeResponse, TelemetryBatch,
+};
 use std::{
     future::Future,
     io,
@@ -107,6 +109,8 @@ pub trait PipeRequestHandler: Send + Sync + 'static {
         &self,
         request: NativeBridgeRequest,
     ) -> impl Future<Output = NativeBridgeResponse> + Send;
+
+    fn after_reply(&self, _reply: &NativeBridgeResponse) {}
 }
 
 pub struct DefaultPipeHandler;
@@ -312,7 +316,19 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
         match timeout(timeouts.write, write_frame_async(&mut stream, &response)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                if matches!(
+                    response,
+                    NativeBridgeResponse::ControlAdmin {
+                        reply: ControlAdminReply::ShutdownAccepted,
+                    }
+                ) {
+                    // Give the requester time to read the reply and close its end before draining.
+                    let _ = timeout(timeouts.write, stream.read(&mut [0])).await;
+                    handler.after_reply(&response);
+                    return;
+                }
+            }
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
                 let response = error_response(
                     "response_too_large",
@@ -340,11 +356,16 @@ async fn reject<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, response: Nati
     .await;
 }
 
-fn verify_server_user(stream: &NamedPipeClient) -> io::Result<()> {
+fn server_process_id(stream: &NamedPipeClient) -> io::Result<u32> {
     let mut pid = 0;
     if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(pid)
+}
+
+fn verify_server_user(stream: &NamedPipeClient) -> io::Result<()> {
+    let pid = server_process_id(stream)?;
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return Err(io::Error::last_os_error());
@@ -362,6 +383,10 @@ fn verify_server_user(stream: &NamedPipeClient) -> io::Result<()> {
 pub struct PipeClient(NamedPipeClient);
 
 impl PipeClient {
+    pub fn server_process_id(&self) -> io::Result<u32> {
+        server_process_id(&self.0)
+    }
+
     pub async fn connect(name: &str, token: &SessionToken, client_id: &str) -> io::Result<Self> {
         validate_local_pipe(name)?;
         let mut stream = timeout(AUTH_TIMEOUT, async {

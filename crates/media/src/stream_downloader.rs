@@ -101,7 +101,17 @@ pub(crate) fn direct_streams(info: &Value, source_url: &str) -> Option<Vec<Strea
         info["id"]
             .as_str()
             .filter(|id| id.len() <= 256)
-            .unwrap_or(source_url)
+            .map_or_else(
+                || {
+                    let mut url = Url::parse(source_url).ok();
+                    if let Some(url) = &mut url {
+                        url.set_query(None);
+                        url.set_fragment(None);
+                    }
+                    url.map_or_else(String::new, |url| url.to_string())
+                },
+                str::to_owned
+            )
     );
     let sources: Vec<_> = formats
         .iter()
@@ -306,6 +316,65 @@ struct Checkpoint {
     identity: String,
     format_id: String,
     representation: Representation,
+}
+
+// Startup checks directory shape and saved range lengths. The downloader checks
+// origin identity, representation, and overlap before it reuses any bytes.
+pub fn has_valid_checkpoint(root: &Path) -> bool {
+    fn validate(root: &Path) -> Option<bool> {
+        let mut has_bytes = false;
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if !matches!(name.to_str(), Some("stream-0" | "stream-1")) {
+                return None;
+            }
+            let dir = entry.path();
+            let meta = std::fs::symlink_metadata(&dir).ok()?;
+            if !meta.is_dir() || is_reparse_point(&meta) {
+                return None;
+            }
+            let path = dir.join("representation.json");
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || is_reparse_point(&meta) || meta.len() > 16 * 1024 {
+                return None;
+            }
+            let checkpoint: Checkpoint = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            if checkpoint.identity.is_empty()
+                || validate_format_id(&checkpoint.format_id).is_err()
+                || checkpoint.representation.total == 0
+            {
+                return None;
+            }
+            for range in std::fs::read_dir(dir).ok()? {
+                let range = range.ok()?;
+                let name = range.file_name();
+                if name == "representation.json" {
+                    continue;
+                }
+                let index: u64 = name.to_str()?.strip_suffix(".range")?.parse().ok()?;
+                if index >= MAX_RANGES || name != format!("{index}.range").as_str() {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(range.path()).ok()?;
+                let fits = [DEFAULT_RANGE_BYTES, YOUTUBE_RANGE_BYTES]
+                    .iter()
+                    .any(|width| {
+                        let remaining = checkpoint
+                            .representation
+                            .total
+                            .saturating_sub(index * width);
+                        remaining > 0 && meta.len() <= remaining.min(*width)
+                    });
+                if !meta.is_file() || is_reparse_point(&meta) || !fits {
+                    return None;
+                }
+                has_bytes |= meta.len() > 0;
+            }
+        }
+        Some(has_bytes)
+    }
+    validate(root).unwrap_or(false)
 }
 
 enum ResponseMode {

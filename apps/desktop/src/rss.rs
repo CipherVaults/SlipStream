@@ -1,4 +1,4 @@
-use crate::settings::{read_json, write_json_atomically};
+use crate::settings::{load_recoverable_json, write_recoverable_json};
 use futures_util::{stream, StreamExt};
 use quick_xml::{
     events::{BytesStart, Event},
@@ -51,17 +51,23 @@ pub struct RssSeenStore {
 }
 
 impl RssSeenStore {
+    #[cfg(test)]
     pub fn load(data_dir: &Path) -> io::Result<Self> {
-        let entries: Vec<(String, String)> = read_json(&data_dir.join("rss_seen.json"))?;
+        Self::load_with_recovery(data_dir).map(|(store, _)| store)
+    }
+
+    pub fn load_with_recovery(data_dir: &Path) -> io::Result<(Self, Option<String>)> {
+        let (entries, notice) =
+            load_recoverable_json::<VecDeque<(String, String)>>(&data_dir.join("rss_seen.json"))?;
         let mut store = Self::default();
         for (feed_id, key) in entries {
             store.mark_seen(&feed_id, &key);
         }
-        Ok(store)
+        Ok((store, notice))
     }
 
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
-        write_json_atomically(&data_dir.join("rss_seen.json"), &self.order)
+        write_recoverable_json(&data_dir.join("rss_seen.json"), &self.order)
     }
 
     pub fn contains(&self, feed_id: &str, item_key: &str) -> bool {

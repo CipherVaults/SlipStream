@@ -1,4 +1,4 @@
-//! Opt-in LAN HTTP dashboard and device authentication.
+//! Opt-in loopback HTTP dashboard and device authentication.
 
 use crate::http_guard::{single_header, HeaderGuard};
 use axum::{
@@ -32,6 +32,9 @@ const MAX_ATTEMPTS: usize = 5;
 const MAX_DEVICES: usize = 128;
 const MINUTE: Duration = Duration::from_secs(60);
 const PAIRING_LIFETIME: Duration = Duration::from_secs(300);
+const DEVICE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+pub const REMOTE_BIND_ERROR: &str =
+    "Remote control uses loopback HTTP only. Enter 127.0.0.1 or ::1 and use an encrypted tunnel for remote access.";
 
 pub trait RemoteBackend: Send + Sync + 'static {
     fn request(
@@ -47,7 +50,12 @@ pub struct DeviceRegistry(Arc<Mutex<Devices>>);
 struct Devices {
     pairing: Option<([u8; 32], Instant)>,
     attempts: VecDeque<Instant>,
-    hashes: HashMap<[u8; 32], Uuid>,
+    hashes: HashMap<[u8; 32], Device>,
+}
+
+struct Device {
+    id: Uuid,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,7 +89,10 @@ impl DeviceRegistry {
     }
 
     pub fn device_ids(&self) -> Vec<Uuid> {
-        self.0.lock().unwrap().hashes.values().copied().collect()
+        let mut devices = self.0.lock().unwrap();
+        let now = Instant::now();
+        devices.hashes.retain(|_, device| now < device.expires_at);
+        devices.hashes.values().map(|device| device.id).collect()
     }
 
     pub fn revoke(&self, id: Uuid) -> bool {
@@ -89,7 +100,7 @@ impl DeviceRegistry {
         let digest = devices
             .hashes
             .iter()
-            .find_map(|(hash, &device)| (device == id).then_some(*hash));
+            .find_map(|(hash, device)| (device.id == id).then_some(*hash));
         digest.is_some_and(|hash| devices.hashes.remove(&hash).is_some())
     }
 
@@ -118,6 +129,7 @@ impl DeviceRegistry {
         }) {
             return Err(PairError::Invalid);
         }
+        devices.hashes.retain(|_, device| now < device.expires_at);
         if devices.hashes.len() >= MAX_DEVICES {
             return Err(PairError::Full);
         }
@@ -126,12 +138,25 @@ impl DeviceRegistry {
         OsRng.fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         let device_id = Uuid::new_v4();
-        devices.hashes.insert(hash(&token), device_id);
+        devices.hashes.insert(
+            hash(&token),
+            Device {
+                id: device_id,
+                expires_at: now + DEVICE_LIFETIME,
+            },
+        );
         Ok(PairedDevice { device_id, token })
     }
 
     fn authorized(&self, token: &str) -> bool {
-        token.len() == 64 && self.0.lock().unwrap().hashes.contains_key(&hash(token))
+        token.len() == 64
+            && self
+                .0
+                .lock()
+                .unwrap()
+                .hashes
+                .get(&hash(token))
+                .is_some_and(|device| Instant::now() < device.expires_at)
     }
 }
 
@@ -159,10 +184,10 @@ impl<B: RemoteBackend> RemoteListener<B> {
         if !config.enabled {
             return Ok(None);
         }
-        if !is_lan_address(config.bind_address) {
+        if !is_remote_loopback(config.bind_address) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Remote control requires a specific LAN or loopback address",
+                REMOTE_BIND_ERROR,
             ));
         }
         let listener = TcpListener::bind((config.bind_address, config.port)).await?;
@@ -172,9 +197,7 @@ impl<B: RemoteBackend> RemoteListener<B> {
             IpAddr::V4(ip) => ip.to_string(),
             IpAddr::V6(ip) => format!("[{ip}]"),
         });
-        if address.ip().is_loopback() {
-            hosts.push("localhost".into());
-        }
+        hosts.push("localhost".into());
         let guard = HeaderGuard::new(hosts, config.allowed_origins.clone(), address.port());
         Ok(Some(Self {
             listener,
@@ -218,14 +241,8 @@ impl<B: RemoteBackend> RemoteListener<B> {
     }
 }
 
-pub fn is_lan_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
-            || ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-            |ip| is_lan_address(ip.into()),
-        ),
-    }
+pub fn is_remote_loopback(address: IpAddr) -> bool {
+    address == std::net::Ipv4Addr::LOCALHOST || address == std::net::Ipv6Addr::LOCALHOST
 }
 
 async fn guard<B: RemoteBackend>(
@@ -236,7 +253,7 @@ async fn guard<B: RemoteBackend>(
 ) -> Response {
     let path = request.uri().path();
     let pair = path == "/api/pair" && request.method() == axum::http::Method::POST;
-    let mut response = if !is_lan_address(peer.ip()) || !server.guard.allows(request.headers()) {
+    let mut response = if !peer.ip().is_loopback() || !server.guard.allows(request.headers()) {
         api_error(StatusCode::FORBIDDEN, "Host or origin is not allowed")
     } else if path.starts_with("/api/") && !pair && !authorized(&server.devices, request.headers())
     {
@@ -423,8 +440,11 @@ mod tests {
         {
             let devices = registry.0.lock().unwrap();
             assert_eq!(
-                devices.hashes.get(&hash(&device.token)),
-                Some(&device.device_id)
+                devices
+                    .hashes
+                    .get(&hash(&device.token))
+                    .map(|entry| entry.id),
+                Some(device.device_id)
             );
             assert!(devices.pairing.is_none());
         }
@@ -434,5 +454,16 @@ mod tests {
         assert!(matches!(registry.pair(&code), Err(PairError::Invalid)));
         assert!(registry.revoke(device.device_id));
         assert!(!registry.authorized(&device.token));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_expires_device_at_ttl_and_prunes_it() {
+        let registry = DeviceRegistry::default();
+        let device = registry.pair(&registry.begin_pairing()).ok().unwrap();
+        tokio::time::advance(DEVICE_LIFETIME - Duration::from_secs(1)).await;
+        assert!(registry.authorized(&device.token));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!registry.authorized(&device.token));
+        assert!(registry.device_ids().is_empty());
     }
 }

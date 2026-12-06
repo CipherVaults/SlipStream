@@ -47,6 +47,9 @@ async fn local_command(backend: &DaemonBackend, args: &[std::ffi::OsString]) -> 
         }
         ControlAdminReply::Revoked(true) => println!("Device revoked"),
         ControlAdminReply::Revoked(false) => return Err("Device not found".into()),
+        ControlAdminReply::ShutdownAccepted => {
+            return Err("Unexpected shutdown acknowledgement for MCP command".into())
+        }
     }
     Ok(())
 }

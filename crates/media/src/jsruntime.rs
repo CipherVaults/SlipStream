@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     env,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 
 use semver::Version;
@@ -17,7 +19,7 @@ pub const NODE_MINIMUM: Version = Version::new(22, 0, 0);
 pub const YOUTUBE_RUNTIME_DIAGNOSTIC: &str =
     "YouTube needs a JavaScript runtime for full format support. Install Deno or Node.js LTS (22 or newer), or select a supported runtime executable.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeKind {
     Deno,
     Node,
@@ -26,7 +28,9 @@ pub enum RuntimeKind {
 }
 
 impl RuntimeKind {
-    const PRIORITY: [Self; 4] = [Self::Deno, Self::Node, Self::QuickJs, Self::Bun];
+    const PRIORITY: [Self; 4] = [Self::Deno, Self::QuickJs, Self::Node, Self::Bun];
+    pub(crate) const FAST: [Self; 2] = [Self::Deno, Self::QuickJs];
+    pub(crate) const FALLBACK: [Self; 2] = [Self::Node, Self::Bun];
 
     pub fn ytdlp_name(self) -> &'static str {
         match self {
@@ -124,7 +128,7 @@ pub fn parse_runtime_version(kind: RuntimeKind, output: &str) -> Option<Version>
     (supported && version.pre.is_empty()).then_some(version)
 }
 
-async fn read_runtime(path: &Path, expected: Option<RuntimeKind>) -> Option<JsRuntime> {
+pub(crate) async fn read_runtime(path: &Path, expected: Option<RuntimeKind>) -> Option<JsRuntime> {
     let path = canonical_binary("JavaScript runtime", path).await.ok()?;
     let mut cmd = command(&path, "JavaScript runtime");
     cmd.arg("--version");
@@ -165,7 +169,79 @@ async fn read_runtime(path: &Path, expected: Option<RuntimeKind>) -> Option<JsRu
     None
 }
 
-fn runtime_directories() -> Vec<PathBuf> {
+const HEALTH_TTL: Duration = Duration::from_secs(300);
+type RuntimeIdentity = (PathBuf, RuntimeKind, Option<SystemTime>, u64);
+type RuntimeHealth = (Instant, Option<JsRuntime>);
+static RUNTIME_HEALTH: LazyLock<Mutex<HashMap<RuntimeIdentity, RuntimeHealth>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn runtime_identity(path: &Path, kind: RuntimeKind) -> Option<RuntimeIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        path.to_owned(),
+        kind,
+        metadata.modified().ok(),
+        metadata.len(),
+    ))
+}
+
+fn cache_health(key: RuntimeIdentity, runtime: Option<JsRuntime>) {
+    let mut cache = RUNTIME_HEALTH.lock().unwrap();
+    cache.retain(|_, (checked, _)| checked.elapsed() < HEALTH_TTL);
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, (Instant::now(), runtime));
+}
+
+pub(crate) fn record_automatic_failure(runtime: &JsRuntime, error: &MediaError) {
+    if matches!(error, MediaError::Timeout { .. }) || is_runtime_error(error) {
+        if let Some(key) = runtime_identity(runtime.path(), runtime.kind()) {
+            cache_health(key, None);
+        }
+    }
+}
+
+pub(crate) fn is_runtime_error(error: &MediaError) -> bool {
+    let MediaError::ToolFailed {
+        tool: "yt-dlp",
+        stderr,
+        ..
+    } = error
+    else {
+        return false;
+    };
+    let stderr = stderr.to_ascii_lowercase();
+    [
+        "javascript runtime",
+        "js runtime",
+        "js challenge",
+        "n challenge",
+        "n-challenge",
+        "nsig extraction",
+        "signature extraction",
+        "extract signature",
+        "yt_dlp_ejs",
+        "only images are available",
+    ]
+    .iter()
+    .any(|message| stderr.contains(message))
+}
+
+async fn read_automatic(path: &Path, kind: RuntimeKind) -> Option<JsRuntime> {
+    let path = canonical_binary("JavaScript runtime", path).await.ok()?;
+    let key = runtime_identity(&path, kind)?;
+    if let Some((checked, runtime)) = RUNTIME_HEALTH.lock().unwrap().get(&key) {
+        if checked.elapsed() < HEALTH_TTL {
+            return runtime.clone();
+        }
+    }
+    let runtime = read_runtime(&path, Some(kind)).await;
+    cache_health(key, runtime.clone());
+    runtime
+}
+
+pub(crate) fn runtime_directories() -> Vec<PathBuf> {
     let mut directories: Vec<_> = env::var_os("PATH")
         .iter()
         .flat_map(env::split_paths)
@@ -218,21 +294,26 @@ fn runtime_directories() -> Vec<PathBuf> {
 }
 
 pub async fn discover(custom: Option<&Path>, managed_node: Option<&Path>) -> Option<JsRuntime> {
-    let managed = managed_node.map(|path| (RuntimeKind::Node, path.to_owned()));
-    discover_with_managed(custom, managed.as_slice()).await
-}
-
-pub(crate) async fn discover_with_managed(
-    custom: Option<&Path>,
-    managed: &[(RuntimeKind, PathBuf)],
-) -> Option<JsRuntime> {
     if let Some(path) = custom.filter(|path| path.is_absolute()) {
         if let Some(runtime) = read_runtime(path, None).await {
             return Some(runtime);
         }
     }
-    let directories = runtime_directories();
-    for kind in RuntimeKind::PRIORITY {
+    let managed = managed_node.map(|path| (RuntimeKind::Node, path.to_owned()));
+    discover_with_managed(
+        &RuntimeKind::PRIORITY,
+        managed.as_slice(),
+        &runtime_directories(),
+    )
+    .await
+}
+
+pub(crate) async fn discover_with_managed(
+    kinds: &[RuntimeKind],
+    managed: &[(RuntimeKind, PathBuf)],
+    directories: &[PathBuf],
+) -> Option<JsRuntime> {
+    for &kind in kinds {
         let mut paths = Vec::new();
         paths.extend(
             managed
@@ -244,7 +325,7 @@ pub(crate) async fn discover_with_managed(
         let mut seen = std::collections::HashSet::new();
         for path in paths {
             if seen.insert(path.clone()) && path.is_file() {
-                if let Some(runtime) = read_runtime(&path, Some(kind)).await {
+                if let Some(runtime) = read_automatic(&path, kind).await {
                     return Some(runtime);
                 }
             }

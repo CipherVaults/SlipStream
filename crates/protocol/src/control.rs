@@ -45,6 +45,7 @@ pub enum ControlReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ControlAdminRequest {
+    Shutdown,
     BeginPairing,
     ListDevices,
     RevokeDevice { device_id: String },
@@ -54,6 +55,7 @@ pub enum ControlAdminRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ControlAdminReply {
+    ShutdownAccepted,
     PairingCode(String),
     Devices(Vec<String>),
     Revoked(bool),

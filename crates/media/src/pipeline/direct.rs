@@ -23,6 +23,7 @@ pub(super) struct DirectJob<'a> {
     pub probe_options: &'a ProbeOptions,
     pub binary: &'a ResolvedBinary,
     pub runtime: Option<&'a JsRuntime>,
+    pub extract_timeout: Duration,
     pub stage: &'a Stage,
     pub preset: Option<AudioPreset>,
     pub clip: Option<(f64, f64)>,
@@ -36,7 +37,9 @@ impl DirectJob<'_> {
         &self,
         pipeline: &MediaPipeline,
     ) -> Result<Option<DownloadOutcome>, MediaError> {
-        let downloader = StreamDownloader::new(self.options.stream_control.as_ref())?;
+        let Ok(downloader) = StreamDownloader::new(self.options.stream_control.as_ref()) else {
+            return Ok(None);
+        };
         self.run_with_downloader(pipeline, &downloader).await
     }
 
@@ -45,21 +48,19 @@ impl DirectJob<'_> {
         pipeline: &MediaPipeline,
         downloader: &StreamDownloader,
     ) -> Result<Option<DownloadOutcome>, MediaError> {
+        emit(
+            self.progress,
+            MediaProgressEvent::Phase(MediaPhase::Connecting),
+        )
+        .await;
         let selection = select_format(
             probe_builder(&self.request.url, self.probe_options, self.runtime)?,
             self.request,
             false,
             self.preset,
         )?;
-        let info = match self.extract(selection).await {
-            Ok(info) => info,
-            Err(error)
-                if !crate::autoupdate::stale_error(&error)
-                    || is_format_unavailable_error(&error) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(error),
+        let Ok(info) = self.extract(selection).await else {
+            return Ok(None);
         };
         let Some(sources) = direct_streams(&info, &self.request.url) else {
             return Ok(None);
@@ -70,6 +71,16 @@ impl DirectJob<'_> {
             .stream_resume_dir
             .as_deref()
             .unwrap_or(&scratch.path);
+        let has_saved_data = if resume != scratch.path {
+            let root = resume.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::stream_downloader::has_valid_checkpoint(&root)
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         let mut inputs = Vec::new();
         let mut transferred = 0u64;
         for (index, source) in sources.iter().enumerate() {
@@ -102,15 +113,21 @@ impl DirectJob<'_> {
                     source.clone(),
                     &checkpoint,
                     &path,
-                    |id| async move { self.refresh(&id).await },
+                    |id| async move {
+                        emit(
+                            self.progress,
+                            MediaProgressEvent::Phase(MediaPhase::RefreshingLink),
+                        )
+                        .await;
+                        self.refresh(&id).await
+                    },
                     report,
                 )
                 .await;
             match result {
                 Ok(bytes) => transferred = transferred.saturating_add(bytes),
-                Err(MediaError::Stream(_))
-                    if index == 0 && observed.load(Ordering::Relaxed) == 0 =>
-                {
+                Err(error) if has_saved_data => return Err(error),
+                Err(_) if transferred == 0 && observed.load(Ordering::Relaxed) == 0 => {
                     return Ok(None)
                 }
                 Err(error) => return Err(error),
@@ -256,9 +273,17 @@ impl DirectJob<'_> {
         );
         let name = download_filename(self.filename, &title, &extension(&staged), None)?;
         let destination = destination(&self.stage.root, &name).await?;
+        emit(
+            self.progress,
+            MediaProgressEvent::Phase(MediaPhase::Verifying),
+        )
+        .await;
         let paths = self
             .stage
-            .publish(&[(staged, destination)], Some(&self.request.url))
+            .publish(
+                &[(staged, destination)],
+                (!self.options.skip_download_mark).then_some(self.request.url.as_str()),
+            )
             .await?;
         Ok(Some(DownloadOutcome {
             paths,
@@ -267,7 +292,13 @@ impl DirectJob<'_> {
     }
 
     async fn extract(&self, selection: BuildYtDlpArgs) -> Result<Value, MediaError> {
-        let bytes = run_probe(self.binary, selection, &self.request.url).await?;
+        let bytes = run_probe(
+            self.binary,
+            selection,
+            &self.request.url,
+            self.extract_timeout,
+        )
+        .await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 

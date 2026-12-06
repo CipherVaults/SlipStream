@@ -69,7 +69,7 @@ slipstream-native-host [--stdio | --install-hosts | --uninstall-hosts | --print-
         let token = token.map_or_else(default_token_path, Ok)?;
         stdio::forward(
             &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
+            &mut io::stdout(),
             &pipe,
             &token,
             client,

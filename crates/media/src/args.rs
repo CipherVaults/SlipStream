@@ -446,11 +446,10 @@ impl BuildYtDlpArgs {
         let selector = match format {
             Some(id) if !id.contains('/') => {
                 validate_format_id(id)?;
-                let video = id.split_once('+').map_or(id, |(video, _)| video);
-                if audio_only {
-                    format!("{id}{filter}/{audio}")
+                if audio_only || id.contains('+') {
+                    format!("{id}{filter}")
                 } else {
-                    format!("{video}{filter}/{video}[acodec=none]+{audio}/bestvideo{height}+{audio}/best{height}{filter}")
+                    format!("{id}{filter}/{id}[acodec=none]+{audio}")
                 }
             }
             Some(id) => return Err(MediaError::argument("format ID with audio language", id)),
@@ -489,6 +488,10 @@ impl BuildYtDlpArgs {
             DOWNLOAD_PROGRESS_TEMPLATE.to_owned()
         };
         builder.option("--progress-template", progress_template);
+        builder.option(
+            "--progress-template",
+            "postprocess:SLIPSTREAM_POSTPROCESS:%(progress.status)s",
+        );
         if playlist {
             builder.flag("--ignore-errors");
             builder.option("-o", PLAYLIST_TEMPLATE);

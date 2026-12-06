@@ -62,6 +62,7 @@ export interface PillFormatsMessage {
   requestId?: number;
   formats: PillFormat[];
   isPlaylist: boolean;
+  loading?: boolean;
 }
 export type PopupAction =
   | { type: "pause_transfer" | "resume_transfer"; transfer_id: string }
@@ -78,6 +79,7 @@ export type BrowserMessage =
   | { kind: "media"; action: MediaAction; url: string; links?: string[]; embedded?: boolean }
   | { kind: "desktop"; request: PopupAction }
   | { kind: "save-settings"; settings: InterceptionSettings }
+  | { kind: "share-cookies"; enabled: boolean }
   | { kind: "refresh"; id: string; transferId: string };
 
 export function toolbarBadge(state: BridgeState, interceptionEnabled: boolean): { text: string; color: string } {

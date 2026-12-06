@@ -13,6 +13,8 @@ pub mod grabber;
 #[cfg(windows)]
 mod media_jobs;
 #[cfg(windows)]
+mod media_store;
+#[cfg(windows)]
 pub mod metalink;
 #[cfg(windows)]
 mod paths;
@@ -24,6 +26,8 @@ pub mod rss;
 mod settings;
 #[cfg(windows)]
 pub mod shell;
+#[cfg(windows)]
+pub mod shutdown;
 #[cfg(windows)]
 mod tools;
 pub mod updater;

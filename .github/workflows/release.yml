@@ -18,6 +18,9 @@ concurrency:
 permissions: {}
 
 env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  VITEST_MAX_WORKERS: '1'
   YTDLP_VERSION: '2026.10.26'
   YTDLP_EXE_SHA256: f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d
   YTDLP_SOURCE_SHA256: 21f942d258d25cc4e60b4982a25c423460f0bebb835f38e6dfd1fcb140087f95
@@ -26,7 +29,8 @@ env:
 
 jobs:
   verify-media-tools:
-    permissions: {}
+    permissions:
+      contents: read
     runs-on: windows-latest
     steps:
       - &download_media_tools
@@ -64,15 +68,20 @@ jobs:
   release-windows:
     needs: [verify-media-tools]
     permissions:
-      contents: write
+      contents: read
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      artifact: ${{ steps.meta.outputs.artifact }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
 
       - name: Resolve release metadata
         id: meta
@@ -88,6 +97,15 @@ jobs:
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($head -cne $tagCommit) { throw "The checkout does not match $tag." }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $eventCommit = git rev-parse --verify "$env:GITHUB_SHA^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $eventCommit -cne $head) {
+              throw "The tag no longer resolves to the commit from the push event."
+            }
+          }
+          $date = git show -s --format=%cI HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $date = ([DateTimeOffset]$date).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
           $workspaceToml = Get-Content -LiteralPath Cargo.toml -Raw
           $verMatch = [regex]::Match($workspaceToml, '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
           if (-not $verMatch.Success) { throw "Could not find workspace version in Cargo.toml." }
@@ -97,6 +115,9 @@ jobs:
           if ($ipcPkg.version -cne $version) { throw "packages/ipc-types version $($ipcPkg.version) does not match $tag." }
           Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Output "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Output "commit=$head" >> $env:GITHUB_OUTPUT
+          Write-Output "commit_date=$date" >> $env:GITHUB_OUTPUT
+          Write-Output "artifact=verified-release-assets-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -128,7 +149,7 @@ jobs:
         run: |
           pnpm.cmd -r typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm.cmd -r test
+          pnpm.cmd test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm.cmd build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -141,6 +162,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test the exact tagged Rust workspace
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: cargo test --workspace --locked -- --test-threads=2
+
+      - name: Test installer ownership and process filtering
+        shell: powershell
+        run: ./apps/desktop/installer/installer-maintenance.test.ps1
 
       - name: Build desktop, native host and signer
         env:
@@ -264,6 +294,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.meta.outputs.commit }}
+          RELEASE_COMMIT_DATE: ${{ steps.meta.outputs.commit_date }}
           REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -330,15 +362,15 @@ jobs:
           $firefoxZip = Join-Path $out "slipstream-extension-$env:RELEASE_VERSION-firefox.zip"
           Compress-Archive -Path "$stage/extensions/firefox/*" -DestinationPath $firefoxZip -CompressionLevel Optimal -Force
 
-          # Tauri v2 updater latest.json manifest
+          # The native Minisign updater's latest.json manifest
           $changelog = Get-Content -Raw -LiteralPath "CHANGELOG.md"
-          $heading = [regex]::Escape("## [$env:RELEASE_VERSION]")
-          $entry = [regex]::Match($changelog, "(?ms)^$heading(?:[ \t]+[^\r\n]*)?\r?\n(.*?)(?=^## |\z)")
+          $releaseVersionPattern = [regex]::Escape($env:RELEASE_VERSION)
+          $entry = [regex]::Match($changelog, "(?ms)^## \[$releaseVersionPattern\](?:[ \t]+[^\r\n]*)?\r?\n(.*?)(?=^## |\z)")
           if (-not $entry.Success) { throw "Missing changelog entry for $env:RELEASE_TAG." }
           $manifest = @{
             version = $env:RELEASE_VERSION
             notes = $entry.Groups[1].Value.Trim()
-            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            pub_date = $env:RELEASE_COMMIT_DATE
             platforms = @{
               "windows-x86_64" = @{
                 signature = $sigContent
@@ -359,6 +391,13 @@ jobs:
           & "target/release/slipstream-sign.exe" --verify --file "$($setup.FullName)" --version "$($latest.version)" --sig "$($platform.signature)"
           if ($LASTEXITCODE -ne 0) { throw "Updater signature failed verification against embedded desktop public key." }
 
+          $provenance = [ordered]@{
+            tag = $env:RELEASE_TAG
+            commit = $env:RELEASE_COMMIT
+            github_sha = $env:GITHUB_SHA
+          } | ConvertTo-Json
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $out) "provenance.json"), $provenance + "`n")
+
           # Checksums
           $files = Get-ChildItem -LiteralPath $out -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
           $lines = foreach ($f in $files) {
@@ -369,50 +408,149 @@ jobs:
 
           Get-ChildItem -LiteralPath $out | Format-Table Name, Length
 
-      - name: Extract changelog notes and publish GitHub Release
+      - name: Smoke-test the packaged portable ZIP and NSIS installer
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: ./apps/desktop/installer/release-smoke.ps1 -Version $env:RELEASE_VERSION
+
+      - name: Upload verified assets for the publisher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish-release:
+    needs: [release-windows]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the verified assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.release-windows.outputs.artifact }}
+          path: release-assets
+
+      - name: Verify provenance and publish new assets
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-windows.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release-windows.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.release-windows.outputs.commit }}
           REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
-          $setupName = "SlipStream_${env:RELEASE_VERSION}_x64-setup.exe"
-          $template = @'
-          # SlipStream __TAG__
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:RELEASE_TAG
+          $repo = $env:REPO
 
-          High-speed Windows 10/11 download manager built cleanly with **Pure Rust**, **Slint**, and a **Manifest V3** browser extension.
+          function Assert-TaggedCommit {
+            $object = gh api "repos/$repo/git/ref/tags/$tag" --jq '.object' | ConvertFrom-Json
+            for ($depth = 0; $object.type -eq 'tag' -and $depth -lt 8; $depth++) {
+              $object = gh api "repos/$repo/git/tags/$($object.sha)" --jq '.object' | ConvertFrom-Json
+            }
+            if ($object.type -ne 'commit' -or $object.sha -cne $env:RELEASE_COMMIT) {
+              throw "The remote tag does not point to the verified commit."
+            }
+          }
 
-          ## Downloads
-          - **Installer (Recommended, Signed Auto-Update):** `__SETUP__`
-          - **Portable:** `SlipStream-__VER__-windows-x64-portable.zip`
-          - **Browser Extension (Chrome / Edge / Brave):** `slipstream-extension-__VER__-chrome-edge-brave.zip`
-          - **Browser Extension (Firefox):** `slipstream-extension-__VER__-firefox.zip`
-          - **Bundled yt-dlp source:** `yt-dlp-__YTDLP__-source.tar.gz`
-          - **Updater & Verification:** `latest.json`, `__SETUP__.sig`, `SHA256SUMS.txt`
+          $provenance = Get-Content -Raw -LiteralPath 'release-assets/provenance.json' | ConvertFrom-Json
+          if ($provenance.tag -cne $tag -or $provenance.commit -cne $env:RELEASE_COMMIT -or
+              $provenance.github_sha -cne $env:GITHUB_SHA) {
+            throw "Build provenance does not match this release run."
+          }
+          Assert-TaggedCommit
 
-          The installer and portable ZIP include the native messaging host, yt-dlp, FFmpeg, ffprobe, and both browser extension builds.
-          [Third-party licenses and source](https://github.com/__REPO__/blob/__TAG__/THIRD_PARTY_NOTICES.md)
+          $checksums = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+          foreach ($line in Get-Content -LiteralPath 'release-assets/SHA256SUMS.txt') {
+            if ($line -cnotmatch '^([a-f0-9]{64}) \*([A-Za-z0-9_.-]+)$') {
+              throw "Invalid release checksum entry."
+            }
+            $checksums.Add($Matches[2], $Matches[1])
+          }
+          $local = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+          foreach ($file in Get-ChildItem -LiteralPath 'release-assets' -File) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($file.Name -cne 'SHA256SUMS.txt' -and
+                (-not $checksums.ContainsKey($file.Name) -or $checksums[$file.Name] -cne $hash)) {
+              throw "Verified bundle digest mismatch for $($file.Name)."
+            }
+            $local.Add($file.Name, @{ file = $file.FullName; hash = $hash })
+          }
+          if ($local.Count -ne $checksums.Count + 1) { throw "The verified bundle is incomplete." }
+
+          $setup = "SlipStream_${env:RELEASE_VERSION}_x64-setup.exe"
+          $manifest = Get-Content -Raw -LiteralPath 'release-assets/latest.json' | ConvertFrom-Json
+          $notes = @"
+          # SlipStream $tag
+
+          Windows 10/11 desktop app built with Rust and Slint with a Manifest V3 browser extension.
+
+          - Installer: $setup
+          - Portable: SlipStream-$env:RELEASE_VERSION-windows-x64-portable.zip
+          - Browser extensions: separate Chromium and Firefox ZIPs
+          - Updater and verification: latest.json, installer signature, SHA256SUMS.txt and provenance.json
+
+          Tested and packaged commit: $env:RELEASE_COMMIT
+          Workflow GITHUB_SHA: $env:GITHUB_SHA
 
           ## What's New
-          '@
-          $notes = $template.Replace("__TAG__", $env:RELEASE_TAG).Replace("__VER__", $env:RELEASE_VERSION).Replace("__SETUP__", $setupName).Replace("__YTDLP__", $env:YTDLP_VERSION).Replace("__REPO__", $env:REPO)
-          $manifest = Get-Content -Raw -LiteralPath "release-assets/latest.json" | ConvertFrom-Json
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "RELEASE_NOTES.md"), $notes + "`n`n" + $manifest.notes, [System.Text.UTF8Encoding]::new($false))
 
-          $assets = @(Get-ChildItem -LiteralPath "release-assets" -File | ForEach-Object { $_.FullName })
-          $ErrorActionPreference = "Continue"
-          gh release view $env:RELEASE_TAG -R $env:REPO 2>$null | Out-Null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = "Stop"
+          $($manifest.notes)
+          "@
+          $notesPath = Join-Path $env:RUNNER_TEMP 'slipstream-release-notes.md'
+          [IO.File]::WriteAllText($notesPath, $notes)
 
-          if ($exists) {
-            gh release upload $env:RELEASE_TAG @assets --clobber -R $env:REPO
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $env:RELEASE_TAG --title "SlipStream $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md -R $env:REPO
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            gh release create $env:RELEASE_TAG @assets --verify-tag --title "SlipStream $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md -R $env:REPO
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Get all matching releases including drafts. API failures stop publication.
+          $releases = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' |
+            ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag
+          if (@($releases).Count -gt 1) { throw "Multiple releases use $tag." }
+          $release = $releases
+          if (-not $release) {
+            Assert-TaggedCommit
+            gh release create $tag --repo $repo --draft --verify-tag --title "SlipStream $tag" --notes-file $notesPath
+            $release = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' |
+              ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag
+            if (@($release).Count -ne 1 -or -not $release.draft) { throw "Could not resolve the new draft." }
           }
+
+          function Get-MissingVerifiedAssets {
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $remote = gh api --paginate "repos/$repo/releases/$($release.id)/assets?per_page=100" --jq '.[]'
+            foreach ($row in $remote) {
+              $asset = $row | ConvertFrom-Json
+              if (-not $local.ContainsKey($asset.name) -or -not $seen.Add($asset.name) -or $asset.state -ne 'uploaded') {
+                throw "Unexpected existing release asset $($asset.name)."
+              }
+              $digest = $asset.digest
+              if ([string]::IsNullOrWhiteSpace($digest)) {
+                # Older assets can lack an API digest. Hash the actual bytes.
+                $dir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+                [IO.Directory]::CreateDirectory($dir) | Out-Null
+                gh release download $tag --repo $repo --pattern $asset.name --dir $dir
+                $hash = (Get-FileHash -LiteralPath (Join-Path $dir $asset.name) -Algorithm SHA256).Hash.ToLowerInvariant()
+                $digest = "sha256:$hash"
+              }
+              if ($digest -cne "sha256:$($local[$asset.name].hash)") {
+                throw "Existing asset digest differs for $($asset.name)."
+              }
+            }
+            foreach ($name in $local.Keys) {
+              if (-not $seen.Contains($name)) { $local[$name].file }
+            }
+          }
+
+          $missing = @(Get-MissingVerifiedAssets)
+          if (-not $release.draft) {
+            if ($missing.Count) { throw "The published release is missing verified assets." }
+            Write-Host "The published release already has the identical verified assets."
+            return
+          }
+          if ($missing.Count) { gh release upload $tag @missing --repo $repo }
+          if (@(Get-MissingVerifiedAssets).Count) { throw "The draft is missing verified assets after upload." }
+          Assert-TaggedCommit
+          gh release edit $tag --repo $repo --draft=false --title "SlipStream $tag" --notes-file $notesPath

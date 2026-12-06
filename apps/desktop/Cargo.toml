@@ -41,6 +41,7 @@ png = "0.18"
 quick-xml = "0.41"
 raw-window-handle = "0.6"
 reqwest.workspace = true
+rusqlite.workspace = true
 regex = "1"
 semver = "1"
 serde.workspace = true
@@ -86,6 +87,9 @@ flate2 = "1.1"
 tar = "0.4"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sevenz-rust = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+i-slint-core = { version = "=1.19.1", default-features = false }
 
 [build-dependencies]
 slint-build = "=1.19.1"

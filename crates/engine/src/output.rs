@@ -1,4 +1,4 @@
-use crate::storage::Record;
+use crate::storage::{DurableBoundary, Record};
 use crate::{EngineError, Result};
 use md5::Md5;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,46 @@ pub(crate) fn regular_file_length(path: &Path) -> Result<Option<u64>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn available_disk_space(path: &Path) -> std::io::Result<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    // The UTF-16 directory is NUL terminated and available is an initialized out parameter.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn available_disk_space(path: &Path) -> std::io::Result<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = MaybeUninit::uninit();
+    // statvfs initializes the output on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((u128::from(stats.f_bavail) * u128::from(stats.f_frsize)).min(u128::from(u64::MAX)) as u64)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn available_disk_space(_path: &Path) -> std::io::Result<u64> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
@@ -42,14 +82,29 @@ pub(crate) fn reset_part(path: &Path, total: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn sync_part(path: &Path) -> Result<()> {
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .await?
-        .sync_all()
+pub(crate) const BOUNDARY_BYTES: u64 = 4096;
+
+pub(crate) async fn checkpoint_boundary(
+    file: &mut tokio::fs::File,
+    start: u64,
+    cursor: u64,
+) -> Result<DurableBoundary> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let size = (cursor - start).min(BOUNDARY_BYTES) as usize;
+    let mut buffer = [0; BOUNDARY_BYTES as usize];
+    let bytes = &mut buffer[..size];
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    file.read_exact(bytes).await?;
+    let first = Sha256::digest(&*bytes).into();
+    file.seek(std::io::SeekFrom::Start(cursor - size as u64))
         .await?;
-    Ok(())
+    file.read_exact(bytes).await?;
+    let last = Sha256::digest(bytes).into();
+    Ok(DurableBoundary {
+        cursor,
+        first,
+        last,
+    })
 }
 
 pub(crate) struct Verification {
@@ -111,7 +166,13 @@ pub(crate) fn prepare_commit(
     if mismatch.is_none() {
         check()?;
         if mark {
-            mark_of_the_web(&part, &record.source_url, record.referrer.as_deref())?;
+            let source = crate::storage::redact_request_url(&record.source_url);
+            let referrer = record
+                .referrer
+                .as_deref()
+                .filter(|_| !record.private_window)
+                .map(crate::storage::redact_request_url);
+            mark_of_the_web(&part, &source, referrer.as_deref())?;
         }
     }
     Ok(Verification {

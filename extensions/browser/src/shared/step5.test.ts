@@ -80,14 +80,14 @@ describe("browser replay", () => {
     expect(await scopedCookie(getAll, initial, { strict: true })).toBeUndefined();
   });
 
-  it("requires an explicit private store and carries its isolation flag", async () => {
+  it("never reads cookies from a private window, even with an explicit store", async () => {
     const getAll = vi.fn(async () => [cookie("ordinary"), cookie("private", "no_restriction", "private")]);
     let result = await browserHandoff(initial, initial, undefined, page, { privateWindow: true }, getAll);
     expect(result).toMatchObject({ private_window: true, cookies: [] });
     expect(getAll).not.toHaveBeenCalled();
     result = await browserHandoff(initial, initial, undefined, page, { privateWindow: true, storeId: "private" }, getAll);
-    expect(result.cookies).toEqual([{ url: initial.href, value: "private=fixture" }]);
-    expect(getAll).toHaveBeenCalledWith({ url: initial.href, storeId: "private" });
+    expect(result).toMatchObject({ private_window: true, cookies: [] });
+    expect(getAll).not.toHaveBeenCalled();
   });
 
   it("preserves encoded bytes, skips file requests, and withholds an unattributed POST body", () => {

@@ -1,4 +1,6 @@
 mod power_settings;
+mod progress_view;
+mod remote_zip;
 use crate::{
     expand_wildcard_urls, install_browser_hosts_into, next_numbered_filename, resolve_category_dir,
     tools::{
@@ -26,6 +28,8 @@ use i_slint_backend_winit::{
     EventResult, WinitWindowAccessor,
 };
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use progress_view::connection_detail;
+pub use progress_view::{populate_complete_window, populate_progress_window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -58,6 +62,7 @@ use std::{
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const MAX_SPEED_SAMPLES: usize = 7_200;
+const MAX_PENDING_PICKER_REQUESTS: usize = 16;
 const SPARKLINE_SAMPLES: usize = 28;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
@@ -135,8 +140,12 @@ struct PendingTelemetry {
     speeds: VecDeque<SpeedSample>,
 }
 
+type UiTask = Box<dyn FnOnce() + Send>;
+type UiScheduler = dyn Fn(UiTask) -> Result<(), String> + Send + Sync;
+
 pub struct NativeUi {
     slots: Arc<SharedBridgeSlots>,
+    schedule: Arc<UiScheduler>,
     quitting: AtomicBool,
 }
 
@@ -144,57 +153,89 @@ impl NativeUi {
     fn new(slots: Arc<SharedBridgeSlots>) -> Self {
         Self {
             slots,
+            schedule: Arc::new(|task| {
+                slint::invoke_from_event_loop(task).map_err(|error| error.to_string())
+            }),
             quitting: AtomicBool::new(false),
+        }
+    }
+
+    fn dispatch(&self, task: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        (self.schedule)(Box::new(task))
+    }
+
+    fn dispatch_logged(&self, task: impl FnOnce() + Send + 'static) {
+        if let Err(error) = self.dispatch(task) {
+            tracing::debug!(%error, "could not dispatch UI update");
         }
     }
 }
 
 impl UiBridge for NativeUi {
     fn show_main_window(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(async {
-            let _ = slint::invoke_from_event_loop(|| {
-                with_controller(|ctrl| ctrl.show_main_window());
-            });
-            Ok(())
-        })
+        Box::pin(async { self.dispatch(|| with_controller(|ctrl| ctrl.show_main_window())) })
     }
 
     fn emit_telemetry(&self, batch: &TelemetryBatch) -> Result<(), String> {
-        {
-            // Keep every speed sample even when the event loop coalesces snapshots.
-            let mut pending = self.slots.pending_telemetry.lock().unwrap();
-            push_speed_sample(&mut pending.speeds, speed_sample(batch));
-            pending.batch = Some(batch.clone());
+        // Keep samples with increasing timestamps when the event loop coalesces snapshots.
+        let mut pending = self.slots.pending_telemetry.lock().unwrap();
+        push_speed_sample(&mut pending.speeds, speed_sample(batch));
+        pending.batch = Some(batch.clone());
+        if self.slots.telemetry_scheduled.swap(true, Ordering::AcqRel) {
+            return Ok(());
         }
-        if !self.slots.telemetry_scheduled.swap(true, Ordering::AcqRel) {
-            let slots = self.slots.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+        let slots = self.slots.clone();
+        let queued = self.dispatch(move || {
+            let pending = {
+                let mut pending = slots.pending_telemetry.lock().unwrap();
+                let snapshot = std::mem::take(&mut *pending);
                 slots.telemetry_scheduled.store(false, Ordering::Release);
-                let pending = std::mem::take(&mut *slots.pending_telemetry.lock().unwrap());
-                if let Some(latest) = pending.batch {
-                    with_controller(|ctrl| {
-                        for sample in pending.speeds {
-                            push_speed_sample(&mut ctrl.speed_history, sample);
-                        }
-                        ctrl.refresh_speed_graph();
-                        ctrl.apply_telemetry(latest);
-                    });
-                }
-            });
+                snapshot
+            };
+            if let Some(latest) = pending.batch {
+                with_controller(|ctrl| {
+                    for sample in pending.speeds {
+                        push_speed_sample(&mut ctrl.speed_history, sample);
+                    }
+                    ctrl.refresh_speed_graph();
+                    ctrl.apply_telemetry(latest);
+                });
+            }
+        });
+        if queued.is_err() {
+            self.slots
+                .telemetry_scheduled
+                .store(false, Ordering::Release);
         }
-        Ok(())
+        queued
     }
 
     fn emit_open_picker(&self, event: &OpenPickerEvent) -> Result<(), String> {
         let event = event.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.open_add_dialog_with_seed(event));
-        });
-        Ok(())
+        self.dispatch(move || with_controller(|ctrl| ctrl.open_add_dialog_with_seed(event)))
+    }
+
+    fn defer_picker_delivery(&self, generation: u64) -> Option<Result<(), String>> {
+        let slots = self.slots.clone();
+        Some(self.dispatch(move || {
+            let app = slots.app.lock().unwrap().clone();
+            if let Some(app) = app {
+                app.deliver_picker(generation, |event| {
+                    let mut accepted = false;
+                    with_controller(|ctrl| {
+                        if ctrl.pending_picker_requests.len() < MAX_PENDING_PICKER_REQUESTS {
+                            ctrl.open_add_dialog_with_seed(event.clone());
+                            accepted = true;
+                        }
+                    });
+                    accepted
+                });
+            }
+        }))
     }
 
     fn emit_grabber_changed(&self) {
-        let _ = slint::invoke_from_event_loop(|| {
+        self.dispatch_logged(|| {
             with_controller(|ctrl| {
                 if ctrl.main.get_grabber_open() {
                     ctrl.refresh_grabber_rows();
@@ -213,22 +254,21 @@ impl UiBridge for NativeUi {
     ) -> Pin<Box<dyn Future<Output = crate::cnl::Decision> + Send + '_>> {
         Box::pin(async move {
             let (reply, response) = tokio::sync::oneshot::channel();
-            let _ = slint::invoke_from_event_loop(move || {
-                if reply.is_closed() {
-                    return;
+            self.dispatch_logged(move || {
+                if !reply.is_closed() {
+                    with_controller(|ctrl| {
+                        let owner = hwnd_of(ctrl.main.window());
+                        let _ =
+                            reply.send(crate::cnl::prompt_window(owner, origin.as_deref(), count));
+                    });
                 }
-                let mut owner = 0;
-                with_controller(|ctrl| owner = hwnd_of(ctrl.main.window()));
-                let _ = reply.send(crate::cnl::prompt_window(owner, origin.as_deref(), count));
             });
             response.await.unwrap_or(crate::cnl::Decision::NotNow)
         })
     }
 
     fn emit_settings_changed(&self) {
-        let _ = slint::invoke_from_event_loop(|| {
-            with_controller(|ctrl| ctrl.refresh_theme_from_settings());
-        });
+        self.dispatch_logged(|| with_controller(|ctrl| ctrl.refresh_theme_from_settings()));
     }
 
     fn has_main_window(&self) -> bool {
@@ -241,53 +281,49 @@ impl UiBridge for NativeUi {
 
     fn open_confirm_dialog(&self, id: &str) -> Result<(), String> {
         let id = id.to_owned();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.open_confirm_dialog(&id));
-        });
-        Ok(())
+        self.dispatch(move || with_controller(|ctrl| ctrl.open_confirm_dialog(&id)))
     }
 
     fn close_confirm_dialog(&self, id: &str) {
         let id = id.to_owned();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.close_confirm_dialog(&id));
-        });
+        self.dispatch_logged(move || with_controller(|ctrl| ctrl.close_confirm_dialog(&id)));
     }
 
     fn open_progress_dialog(&self, id: &str) -> Result<(), String> {
         let id = id.to_owned();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.open_progress_dialog(&id));
-        });
-        Ok(())
+        self.dispatch(move || with_controller(|ctrl| ctrl.open_progress_dialog(&id)))
     }
 
     fn close_progress_dialog(&self, id: &str) {
         let id = id.to_owned();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.close_progress_dialog(&id));
-        });
+        self.dispatch_logged(move || with_controller(|ctrl| ctrl.close_progress_dialog(&id)));
     }
 
     fn open_complete_dialog(&self, id: &str) -> Result<(), String> {
         let id = id.to_owned();
-        let _ = slint::invoke_from_event_loop(move || {
-            with_controller(|ctrl| ctrl.open_complete_dialog(&id));
-        });
-        Ok(())
+        self.dispatch(move || with_controller(|ctrl| ctrl.open_complete_dialog(&id)))
     }
 
-    fn trigger_ready_check(&self) {
-        if let Some(app) = self.slots.app.lock().unwrap().clone() {
-            let gen = app.window_generation();
-            let _ = app.window_ready(gen);
+    fn trigger_ready_check(&self, generation: u64) -> Result<(), String> {
+        let app = self.slots.app.lock().unwrap().clone();
+        if let Some(app) = app {
+            return self.dispatch(move || {
+                with_controller(|_| {
+                    if let Err(error) = app.window_ready(generation) {
+                        tracing::debug!(%error, "could not deliver queued download dialogs");
+                    }
+                });
+            });
         }
+        Err("The download dialog is still starting.".into())
     }
 
     fn request_quit(&self) {
         self.quitting.store(true, Ordering::Release);
-        let _ = slint::invoke_from_event_loop(|| {
-            let _ = slint::quit_event_loop();
+        self.dispatch_logged(|| {
+            if let Err(error) = slint::quit_event_loop() {
+                tracing::debug!(%error, "could not quit the UI event loop");
+            }
         });
     }
 }
@@ -383,6 +419,7 @@ struct AddDialogRuntime {
     generation: u64,
     source: String,
     probe: Option<MediaProbeResult>,
+    media_probe_cancel: Option<CancellationToken>,
     seeded_headers: HashMap<String, String>,
     seeded_origin: Option<String>,
     selected_format_id: Option<String>,
@@ -524,6 +561,8 @@ struct ControllerState {
     draft_queues: Vec<DownloadQueueSpec>,
     draft_watch_folders: Vec<WatchFolderRule>,
     zip_preview_revision: u64,
+    zip_preview: Option<Arc<slipstream_engine::RemoteZipPreview>>,
+    zip_extract_cancel: Option<slipstream_engine::remotezip::CancellationToken>,
     settings_session_id: u64,
     create_torrent_session_id: u64,
     settings_initial_alt_speed: bool,
@@ -756,6 +795,7 @@ fn build_tray_icon() -> Option<(TrayIcon, TrayMenuIds)> {
     let tray = TrayIconBuilder::new()
         .with_tooltip("SlipStream")
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_icon(icon)
         .build()
         .ok()?;
@@ -904,6 +944,40 @@ fn should_auto_probe(source: &str) -> bool {
         && wildcard_batch(source).is_none()
 }
 
+fn can_load_full_playlist(source: &str) -> bool {
+    let Ok(url) = slipstream_protocol::validate_http_url(source.trim()) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host == "youtube.com"
+            || host.ends_with(".youtube.com")
+            || matches!(host, "youtu.be" | "www.youtu.be")
+    }) && url
+        .query_pairs()
+        .any(|(key, value)| key == "list" && !value.is_empty())
+        && !crate::daemon::is_pure_playlist_url(&url)
+}
+
+fn playlist_max_height(index: i32) -> Option<u32> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| {
+            [
+                None,
+                Some(2160),
+                Some(1440),
+                Some(1080),
+                Some(720),
+                Some(480),
+                Some(360),
+            ]
+            .get(index)
+        })
+        .copied()
+        .flatten()
+}
+
 fn should_auto_preview(source: &str) -> bool {
     let source = source.trim();
     if source.to_ascii_lowercase().starts_with("magnet:") {
@@ -929,6 +1003,17 @@ fn can_stop(transfer: &TransferSnapshot) -> bool {
             | TransferStatus::Probing
             | TransferStatus::Remuxing
             | TransferStatus::Seeding
+    )
+}
+
+fn restores_main_window(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
     )
 }
 
@@ -1200,7 +1285,12 @@ impl DesktopModels {
             can_pause_resume: !is_completed && t.status != TransferStatus::Canceled,
             can_stop: can_stop(t),
             can_verify: t.kind == TransferKind::Http && is_completed,
-            can_refresh_url: t.kind == TransferKind::Http && !is_completed,
+            can_refresh_url: (t.kind == TransferKind::Http && !is_completed)
+                || (t.kind == TransferKind::Media
+                    && matches!(
+                        t.status,
+                        TransferStatus::Queued | TransferStatus::Paused | TransferStatus::Failed
+                    )),
             speed_text: if t.download_speed_bps > 0 {
                 format_speed(t.download_speed_bps)
             } else {
@@ -1428,6 +1518,10 @@ impl DesktopModels {
                     .iter()
                     .filter(|t| t.status == TransferStatus::Completed)
                     .count();
+                let failed_cnt = items
+                    .iter()
+                    .filter(|t| t.status == TransferStatus::Failed)
+                    .count();
                 let active_cnt = items
                     .iter()
                     .filter(|t| {
@@ -1441,6 +1535,8 @@ impl DesktopModels {
                     .count();
                 let speed_sum: u64 = items.iter().map(|t| t.download_speed_bps).sum();
                 let any_paused = items.iter().any(|t| t.status == TransferStatus::Paused);
+                let is_paused = items.iter().any(|t| t.playlist_paused == Some(true))
+                    || (any_paused && active_cnt == 0);
                 let has_pause_items = items.iter().any(|t| {
                     matches!(
                         t.status,
@@ -1451,6 +1547,12 @@ impl DesktopModels {
                     )
                 });
                 let mut summary_parts = vec![format!("{done_cnt}/{total} completed")];
+                if failed_cnt > 0 {
+                    summary_parts.push(format!("{failed_cnt} failed"));
+                }
+                if is_paused {
+                    summary_parts.push("Paused".into());
+                }
                 if active_cnt > 0 {
                     summary_parts.push(format!("{active_cnt} active"));
                 }
@@ -1480,9 +1582,9 @@ impl DesktopModels {
                     expanded: expanded_playlists.contains(pid),
                     summary_line: summary_parts.join(" • ").into(),
                     overall_percent: pct_avg,
-                    is_paused: any_paused && !has_pause_items,
-                    has_pause_items,
-                    has_resume_items: any_paused,
+                    is_paused,
+                    has_pause_items: !is_paused && has_pause_items,
+                    has_resume_items: is_paused && (any_paused || has_pause_items),
                     first_transfer_id: items
                         .first()
                         .map(|t| t.id.clone())
@@ -1635,193 +1737,6 @@ pub fn populate_confirm_preview(
     win.set_save_dir(display_save_dir.clone().into());
     win.set_resolved_dir_hint(display_save_dir.into());
     win.set_filename(filename.into());
-}
-
-fn connection_detail(transfer: &TransferSnapshot) -> String {
-    use slipstream_protocol::ObservedConnection;
-    use slipstream_services::geo::{ConnectionHints, GeoDatabase};
-    static OFFLINE_GEO: std::sync::LazyLock<GeoDatabase> = std::sync::LazyLock::new(|| {
-        let data_dir = default_data_dir();
-        let resource_dir = default_resource_dir();
-        std::iter::once(data_dir)
-            .chain(resource_dir)
-            .find_map(|dir| {
-                ["geoip.bin", "geoip.csv.gz", "geoip.csv"]
-                    .into_iter()
-                    .find_map(|name| GeoDatabase::load(dir.join(name)).ok())
-            })
-            .unwrap_or_default()
-    });
-    let rtt = transfer
-        .connect_rtt_ms
-        .map(|ms| Duration::from_millis(u64::from(ms)));
-    let (address, through_proxy) = match transfer.connection {
-        Some(ObservedConnection::Direct(address)) => (Some(address), false),
-        Some(ObservedConnection::Proxy) => (None, true),
-        None => (None, false),
-    };
-    if address.is_none() && !through_proxy && rtt.is_none() {
-        return String::new();
-    }
-    OFFLINE_GEO
-        .describe(ConnectionHints {
-            address,
-            through_proxy,
-            rtt,
-            ..Default::default()
-        })
-        .to_string()
-}
-
-pub fn populate_progress_window(
-    models: &ProgressModels,
-    win: &DownloadProgressWindow,
-    t: &TransferSnapshot,
-    update_speed_fields: bool,
-) {
-    let (pct, _) = format_transfer_percent(t);
-    win.set_title_bar_text(if t.total_bytes.is_some() {
-        format!("{pct:.0}% {}", t.filename).into()
-    } else {
-        t.filename.as_str().into()
-    });
-    win.set_url(t.source_url.clone().into());
-    let status_text = match t.status {
-        TransferStatus::Active => "Receiving data...",
-        TransferStatus::Probing => {
-            if t.kind == TransferKind::Torrent {
-                if t.total_bytes.is_some() {
-                    "Initializing torrent..."
-                } else {
-                    "Finding peers & metadata..."
-                }
-            } else {
-                "Probing stream..."
-            }
-        }
-        TransferStatus::Remuxing => "Muxing media tracks...",
-        TransferStatus::Paused => "Paused",
-        TransferStatus::Queued => "Queued",
-        TransferStatus::Completed => "Completed",
-        TransferStatus::Failed => "Failed",
-        TransferStatus::Seeding => "Seeding",
-        TransferStatus::Canceled => "Canceled",
-    };
-    win.set_status_text(status_text.into());
-    win.set_size_text(
-        t.total_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "Unknown".into())
-            .into(),
-    );
-    let downloaded_str = if let Some(total) = t.total_bytes.filter(|&v| v > 0) {
-        format!(
-            "{} ({:.2} %)",
-            format_bytes(t.downloaded_bytes),
-            (t.downloaded_bytes as f64 / total as f64) * 100.0
-        )
-    } else {
-        format_bytes(t.downloaded_bytes)
-    };
-    win.set_downloaded_text(downloaded_str.into());
-    win.set_speed_text(format_speed(t.download_speed_bps).into());
-    win.set_eta_text(
-        t.eta_seconds
-            .map_or_else(|| "—".into(), |seconds| format_eta(Some(seconds)))
-            .into(),
-    );
-    win.set_resume_text(if t.resumable { "Yes" } else { "No" }.into());
-    let domain = t.source_domain.trim();
-    let location = connection_detail(t);
-    let server_line = [domain, t.protocol_label.trim(), location.as_str()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    win.set_server_text(server_line.into());
-    win.set_error_text(t.error_message.clone().unwrap_or_default().into());
-    win.set_is_paused(t.status == TransferStatus::Paused);
-    win.set_is_completed(t.status == TransferStatus::Completed);
-    win.set_can_pause_resume(
-        t.status != TransferStatus::Completed && t.status != TransferStatus::Canceled,
-    );
-    win.set_can_keep_stream(
-        t.kind == TransferKind::Http
-            && t.status == TransferStatus::Active
-            && t.total_bytes.is_none()
-            && t.downloaded_bytes > 0,
-    );
-    win.set_can_stop(can_stop(t));
-    win.set_is_torrent(t.kind == TransferKind::Torrent);
-    win.set_upload_speed_text(format_speed(t.upload_speed_bps).into());
-    sync_vec_model_by(
-        &models.segments_model,
-        t.ui_segments.to_vec(),
-        PartialEq::eq,
-    );
-    win.set_segment_tone(if t.status == TransferStatus::Paused {
-        2
-    } else if t.kind == TransferKind::Torrent {
-        1
-    } else {
-        0
-    });
-
-    let conn_rows: Vec<ConnectionRowModel> = t
-        .segments
-        .iter()
-        .map(|s| {
-            let info = match s.state {
-                SegmentState::Active => {
-                    if s.speed_bps > 0 {
-                        format!("Receiving data ({})", format_speed(s.speed_bps))
-                    } else {
-                        "Receiving data...".into()
-                    }
-                }
-                SegmentState::Completed => "Done".into(),
-                SegmentState::Paused => "Paused".into(),
-                SegmentState::Split => "Split segment".into(),
-                SegmentState::Error => "Error".into(),
-                SegmentState::Pending => "Pending".into(),
-            };
-            ConnectionRowModel {
-                num_text: (s.index as usize + 1).to_string().into(),
-                downloaded_text: format_bytes(s.downloaded_bytes).into(),
-                info_text: info.into(),
-            }
-        })
-        .collect();
-    sync_vec_model_by(&models.connections_model, conn_rows, PartialEq::eq);
-
-    if update_speed_fields {
-        if let Some(limit) = t.speed_limit_bps {
-            win.set_speed_limiter_enabled(true);
-            if limit >= 1_048_576 && limit % 1_048_576 == 0 {
-                win.set_speed_limit_value((limit / 1_048_576).to_string().into());
-                win.set_speed_limit_unit(1);
-            } else {
-                win.set_speed_limit_value((limit / 1024).max(1).to_string().into());
-                win.set_speed_limit_unit(0);
-            }
-        } else {
-            win.set_speed_limiter_enabled(false);
-        }
-    }
-}
-
-pub fn populate_complete_window(win: &DownloadCompleteWindow, t: &TransferSnapshot) -> PathBuf {
-    let full_path = Path::new(&t.save_dir).join(&t.filename);
-    win.set_filename(t.filename.clone().into());
-    win.set_url(t.source_url.clone().into());
-    win.set_size_text(format_bytes(t.total_bytes.unwrap_or(t.downloaded_bytes)).into());
-    win.set_save_path(display_path(&full_path.to_string_lossy()).into());
-    win.set_sha_verified(match t.sha256_verified {
-        Some(true) => 1,
-        Some(false) => 2,
-        None => 0,
-    });
-    full_path
 }
 
 fn speed_sample(batch: &TelemetryBatch) -> SpeedSample {
@@ -2714,6 +2629,11 @@ impl ControllerState {
             Some(PickerRequest::BatchText(text)) => self.open_batch_text(text),
             None => {}
         }
+        if let Some(app) = &self.app {
+            if let Err(error) = app.flush_picker() {
+                tracing::debug!(%error, "could not deliver queued download dialogs");
+            }
+        }
     }
 
     fn import_metalink(&self) {
@@ -3024,7 +2944,6 @@ impl ControllerState {
     }
 
     fn queue_picker_request(&mut self, request: PickerRequest) {
-        const MAX_PENDING_PICKER_REQUESTS: usize = 16;
         if self.pending_picker_requests.len() < MAX_PENDING_PICKER_REQUESTS {
             self.pending_picker_requests.push_back(request);
             let waiting = self.pending_picker_requests.len();
@@ -3260,12 +3179,15 @@ impl ControllerState {
         if is_torrent_input(&source) {
             self.trigger_torrent_preview();
         } else if should_auto_probe(&source) {
-            self.trigger_probe();
+            self.trigger_probe(None);
         }
     }
 
     fn clear_add_probe_ui(&mut self) {
         self.cancel_torrent_preview();
+        if let Some(cancel) = self.add_state.media_probe_cancel.take() {
+            cancel.cancel();
+        }
         self.add_state.torrent_preview = None;
         self.add_state.torrent_preview_token = None;
         self.add_state.checked_preview_files.clear();
@@ -3280,6 +3202,8 @@ impl ControllerState {
         self.main.set_add_error_text("".into());
         self.main.set_add_has_probe(false);
         self.main.set_add_is_playlist(false);
+        self.main.set_add_playlist_quality_index(0);
+        self.main.set_add_playlist_filter("".into());
         self.main
             .set_add_audio_languages(ModelRc::from(Rc::new(VecModel::from(vec![
                 SharedString::from("Default audio"),
@@ -3308,6 +3232,8 @@ impl ControllerState {
     }
 
     fn update_add_source_classification(&mut self, source: &str) {
+        self.main
+            .set_add_can_load_playlist(can_load_full_playlist(source));
         self.main
             .set_add_can_preview_zip(view_model::is_remote_zip(source));
         let torrent = is_torrent_input(source);
@@ -3795,7 +3721,7 @@ impl ControllerState {
                 let paused = ctrl
                     .progress_windows
                     .get(&tid_toggle)
-                    .is_some_and(|e| e.window.get_is_paused());
+                    .is_some_and(|e| e.window.get_is_paused() || e.window.get_is_failed());
                 ctrl.toggle_transfer_pause(&tid_toggle, paused);
             });
         });
@@ -4400,7 +4326,14 @@ impl ControllerState {
         let Some(transfer) = self.transfer(id) else {
             return;
         };
-        match win32::copy_to_clipboard(&transfer.source_url) {
+        let http = self
+            .app
+            .as_ref()
+            .and_then(|app| app.engine.snapshot(id).ok());
+        let source = http
+            .as_ref()
+            .map_or(transfer.source_url.as_str(), |item| &item.source_url);
+        match win32::copy_to_clipboard(source) {
             Ok(()) => {
                 self.last_clipboard_seq = win32::clipboard_sequence_number();
                 self.show_toast("Link copied to clipboard", false);
@@ -4581,7 +4514,7 @@ impl ControllerState {
         self.refresh_torrent_preview();
     }
 
-    fn trigger_probe(&mut self) {
+    fn trigger_probe(&mut self, playlist: Option<bool>) {
         let Some(app) = &self.app else { return };
         let source = self.main.get_add_source_text().to_string();
         let trimmed = source.trim().to_owned();
@@ -4606,71 +4539,16 @@ impl ControllerState {
         self.main.set_add_error_text("".into());
         let headers = self.add_state.seeded_headers.clone();
         let app_c = app.clone();
+        let cancel = CancellationToken::new();
+        self.add_state.media_probe_cancel = Some(cancel.clone());
         self.runtime.spawn(async move {
-            let res = app_c
-                .probe_media_with_headers(&trimmed, None, &headers)
-                .await;
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = app_c.probe_media_with_headers(&trimmed, playlist, &headers) => result,
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|ctrl| ctrl.apply_probe_result(expected_gen, res));
-            });
-        });
-    }
-
-    fn preview_remote_zip(&mut self, source: String) {
-        let Some(app) = self.app.clone() else { return };
-        if !view_model::is_remote_zip(&source) {
-            return;
-        }
-        self.show_main_window();
-        self.zip_preview_revision = self.zip_preview_revision.wrapping_add(1);
-        let revision = self.zip_preview_revision;
-        self.main
-            .set_zip_preview_source(view_model::redact_url(&source).into());
-        self.main.set_zip_preview_entries(ModelRc::default());
-        self.main.set_zip_preview_failed(false);
-        self.main
-            .set_zip_preview_status("Reading the ZIP directory…".into());
-        self.main.set_zip_preview_open(true);
-        self.runtime.spawn(async move {
-            let result = app.engine.probe_remote_zip(&source).await.map(|preview| {
-                preview
-                    .entries()
-                    .map(|entry| crate::PowerSettingRow {
-                        title: entry.name.as_str().into(),
-                        detail: format_bytes(entry.uncompressed_size).into(),
-                        ..Default::default()
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|ctrl| {
-                    if ctrl.zip_preview_revision != revision || !ctrl.main.get_zip_preview_open() {
-                        return;
-                    }
-                    match result {
-                        Ok(entries) => {
-                            let status = match entries.len() {
-                                0 => "This ZIP archive contains no previewable entries.".to_owned(),
-                                1 => "1 entry".to_owned(),
-                                count => format!("{count} entries"),
-                            };
-                            ctrl.main.set_zip_preview_status(status.into());
-                            ctrl.main.set_zip_preview_entries(ModelRc::from(Rc::new(
-                                VecModel::from(entries),
-                            )));
-                        }
-                        Err(error) => {
-                            ctrl.main.set_zip_preview_failed(true);
-                            ctrl.main.set_zip_preview_status(
-                                format!(
-                                    "Could not preview this ZIP. {}",
-                                    view_model::display_message(&error.to_string())
-                                )
-                                .into(),
-                            );
-                        }
-                    }
-                })
             });
         });
     }
@@ -4679,6 +4557,7 @@ impl ControllerState {
         if expected_gen != self.add_state.generation || !self.main.get_add_open() {
             return;
         }
+        self.add_state.media_probe_cancel = None;
         self.main.set_add_probing(false);
         match res {
             Ok(probe) => {
@@ -4796,6 +4675,9 @@ impl ControllerState {
         }
         if self.main.get_add_tab() == 4 {
             self.submit_batch_urls();
+            return;
+        }
+        if self.main.get_add_probing() {
             return;
         }
         let Some(app) = &self.app else { return };
@@ -4982,7 +4864,7 @@ impl ControllerState {
                 );
                 return;
             }
-            let format_id = if tab == 0 {
+            let format_id = if tab == 0 && !self.main.get_add_is_playlist() {
                 self.add_state.probe.as_ref().and_then(|probe| {
                     let sel = self.add_state.selected_format_id.as_deref()?;
                     let opt = probe.formats.iter().find(|f| f.format_id == sel)?;
@@ -5059,7 +4941,11 @@ impl ControllerState {
                 filename,
                 playlist_items: None,
                 download_playlist,
-                max_height: None,
+                max_height: if tab == 0 && download_playlist {
+                    playlist_max_height(self.main.get_add_playlist_quality_index())
+                } else {
+                    None
+                },
                 selected_entries,
                 playlist_folder_name,
                 headers,
@@ -6849,14 +6735,19 @@ fn wire_main_callbacks(main: &MainWindow) {
             ctrl.preview_remote_zip(ctrl.main.get_add_source_text().trim().to_owned());
         })
     });
+    remote_zip::wire_callbacks(main);
     main.on_add_probe_clicked(|| {
         with_controller(|ctrl| {
             if ctrl.main.get_add_is_torrent_input() {
                 ctrl.trigger_torrent_preview();
             } else {
-                ctrl.trigger_probe();
+                ctrl.trigger_probe(None);
             }
         });
+    });
+
+    main.on_add_load_playlist_clicked(|| {
+        with_controller(|ctrl| ctrl.trigger_probe(Some(true)));
     });
 
     main.on_add_cancel_torrent_preview_clicked(|| {
@@ -7635,8 +7526,7 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
 
         let settings = app_state.settings();
         let (light, mono) = resolve_theme_flags(&settings);
-        let gen = app_state.window_loading();
-        let _ = app_state.window_ready(gen);
+        app_state.window_loading();
         (Some(app_state), light, mono)
     };
 
@@ -7669,6 +7559,8 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
         draft_queues: Vec::new(),
         draft_watch_folders: Vec::new(),
         zip_preview_revision: 0,
+        zip_preview: None,
+        zip_extract_cancel: None,
         settings_session_id: 0,
         create_torrent_session_id: 0,
         settings_initial_alt_speed: false,
@@ -7742,10 +7634,13 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
             ctrl.apply_telemetry(initial);
             ctrl.check_updates(true);
 
-            // Clean up any prior staged updater installers & auto-register native messaging hosts
+            // Portable copies register browser hosts only through explicit browser setup.
             let app_bg = app_state.clone();
             runtime.spawn_blocking(move || {
                 updater::cleanup_stale_update_dirs(app_bg.data_dir());
+                if slipstream_native_host::token::portable_data_directory().is_some() {
+                    return;
+                }
                 if let Ok(exe) = native_host_executable(app_bg.resource_dir()) {
                     let manifests = app_bg.data_dir().join("native-host");
                     if let Err(err) = install_browser_hosts_into(
@@ -7764,6 +7659,9 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
     }
 
     if let Some(app) = &app {
+        if let Err(error) = app.window_ready(app.window_generation()) {
+            tracing::warn!(%error, "could not deliver startup download dialogs");
+        }
         let mut alerts = app.subscribe_completion_alerts();
         runtime.spawn(async move {
             loop {
@@ -7801,12 +7699,7 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
     if !demo_mode {
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(80), || {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                {
+                if restores_main_window(&ev) {
                     with_controller(|ctrl| ctrl.show_main_window());
                 }
             }
@@ -7909,7 +7802,7 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
         });
     }
 
-    let _res = slint::run_event_loop_until_quit();
+    let event_loop_result = slint::run_event_loop_until_quit();
 
     tray_timer.stop();
     clip_timer.stop();
@@ -7917,10 +7810,11 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
     with_controller(ControllerState::cancel_torrent_preview);
     if let Some(app_state) = app {
         if !app_state.is_quitting() {
-            let _ = runtime.block_on(app_state.shutdown());
+            runtime.block_on(app_state.shutdown())?;
         }
+        app_state.shutdown_result()?;
     }
-    Ok(())
+    event_loop_result.map_err(|error| format!("SlipStream's window event loop failed: {error}"))
 }
 
 fn with_runtime() -> Option<tokio::runtime::Handle> {
@@ -7930,6 +7824,324 @@ fn with_runtime() -> Option<tokio::runtime::Handle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_ui_reports_scheduler_failure_for_window_picker_and_prompt() {
+        let mut ui = NativeUi::new(Arc::default());
+        ui.schedule = Arc::new(|_| Err("fixture event loop unavailable".into()));
+        let error = "fixture event loop unavailable";
+        assert_eq!(ui.show_main_window().await.unwrap_err(), error);
+        let event = OpenPickerEvent {
+            url: None,
+            headers: HashMap::new(),
+        };
+        assert_eq!(ui.emit_open_picker(&event).unwrap_err(), error);
+        assert_eq!(ui.defer_picker_delivery(1).unwrap().unwrap_err(), error);
+        assert!(matches!(
+            ui.prompt_cnl(None, 0).await,
+            crate::cnl::Decision::NotNow
+        ));
+    }
+
+    #[test]
+    fn telemetry_scheduling_failure_resets_the_flag_and_recovers() {
+        let slots = Arc::new(SharedBridgeSlots::default());
+        let mut ui = NativeUi::new(slots.clone());
+        let mut batch = demo_telemetry_batch();
+        ui.schedule = Arc::new(|_| Err("fixture event loop unavailable".into()));
+        assert!(ui.emit_telemetry(&batch).is_err());
+        assert!(!slots.telemetry_scheduled.load(Ordering::Acquire));
+        let accepted = Arc::new(Mutex::new(Vec::<UiTask>::new()));
+        let tasks = accepted.clone();
+        ui.schedule = Arc::new(move |task| {
+            tasks.lock().unwrap().push(task);
+            Ok(())
+        });
+        batch.timestamp += chrono::Duration::milliseconds(1);
+        ui.emit_telemetry(&batch).unwrap();
+        assert!(slots.telemetry_scheduled.load(Ordering::Acquire));
+        assert_eq!(slots.pending_telemetry.lock().unwrap().speeds.len(), 2);
+        let task = accepted.lock().unwrap().pop().unwrap();
+        task();
+        assert!(!slots.telemetry_scheduled.load(Ordering::Acquire));
+        assert!(slots.pending_telemetry.lock().unwrap().batch.is_none());
+    }
+
+    #[test]
+    fn concurrent_telemetry_coalesces_to_one_task_and_deduplicates_timestamps() {
+        let slots = Arc::new(SharedBridgeSlots::default());
+        let mut ui = NativeUi::new(slots.clone());
+        let accepted = Arc::new(Mutex::new(Vec::<UiTask>::new()));
+        let tasks = accepted.clone();
+        ui.schedule = Arc::new(move |task| {
+            tasks.lock().unwrap().push(task);
+            Ok(())
+        });
+        let barrier = std::sync::Barrier::new(4);
+        let batch = demo_telemetry_batch();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let (ui, barrier, batch) = (&ui, &barrier, &batch);
+                scope.spawn(move || {
+                    barrier.wait();
+                    ui.emit_telemetry(batch).unwrap();
+                });
+            }
+        });
+        assert_eq!(accepted.lock().unwrap().len(), 1);
+        {
+            let pending = slots.pending_telemetry.lock().unwrap();
+            assert_eq!(pending.speeds.len(), 1);
+            assert_eq!(pending.speeds.front(), Some(&speed_sample(&batch)));
+            assert!(pending.batch.is_some());
+        }
+        let task = accepted.lock().unwrap().pop().unwrap();
+        task();
+        assert!(!slots.telemetry_scheduled.load(Ordering::Acquire));
+    }
+
+    pub(super) fn use_headless_slint() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, PlatformError, WindowAdapter,
+        };
+
+        struct HeadlessPlatform;
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        assert!(slint::platform::set_platform(Box::new(HeadlessPlatform)).is_ok());
+    }
+
+    #[test]
+    fn reports_a_failed_window_event_loop_after_cleanup() {
+        use_headless_slint();
+
+        let error = run_app(true).unwrap_err();
+
+        assert!(error.contains("window event loop failed"), "{error}");
+        assert!(error.contains(&slint::PlatformError::NoEventLoopProvider.to_string()));
+    }
+
+    #[test]
+    fn standard_widgets_follow_the_main_window_theme() {
+        use_headless_slint();
+        let main = MainWindow::new().unwrap();
+        let palette = main.global::<crate::Palette<'_>>();
+        let dark = palette.get_color_scheme();
+        assert!(palette.get_foreground().color().red() > 150);
+
+        main.set_theme_light(true);
+        slint::platform::update_timers_and_animations();
+        assert_ne!(palette.get_color_scheme(), dark);
+        assert!(palette.get_foreground().color().red() < 110);
+
+        main.set_theme_light(false);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(palette.get_color_scheme(), dark);
+    }
+
+    #[test]
+    fn add_and_settings_dialogs_size_scroll_content_to_overflowing_rows() {
+        use i_slint_core::{item_tree::ItemRc, items::Flickable, window::WindowInner};
+        use std::ops::ControlFlow;
+
+        fn widest_scroll(window: &slint::Window) -> (f32, f32, f32) {
+            let mut biggest = None;
+            let root = ItemRc::new_root(WindowInner::from_pub(window).component());
+            let _ = root.visit_descendants::<()>(|item| {
+                if let Some(flick) = item.downcast::<Flickable>() {
+                    let area = item.geometry();
+                    if biggest.is_none_or(|(width, _, _)| area.size.width > width) {
+                        biggest = Some((
+                            area.size.width,
+                            area.size.height,
+                            Flickable::FIELD_OFFSETS
+                                .content_height()
+                                .apply_pin(flick.as_pin_ref())
+                                .get()
+                                .0,
+                        ));
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            biggest.expect("dialog scroll view")
+        }
+
+        use_headless_slint();
+        let main = MainWindow::new().unwrap();
+        main.window()
+            .set_size(slint::LogicalSize::new(1024.0, 640.0));
+        main.show().unwrap();
+        main.set_add_open(true);
+        main.set_add_has_probe(true);
+        main.set_add_format_options(ModelRc::from(Rc::new(VecModel::from(vec![
+            FormatOptionModel {
+                title: "2160p60".into(),
+                format_id: "313".into(),
+                ..Default::default()
+            };
+            40
+        ]))));
+        let (width, viewport, content) = widest_scroll(main.window());
+        assert!(
+            width > 550.0 && viewport > 0.0 && content > viewport,
+            "Add Download: {width}, {viewport}, {content}"
+        );
+
+        main.set_add_tab(4);
+        let (_, viewport, content) = widest_scroll(main.window());
+        assert!(
+            viewport > 0.0 && (content - viewport).abs() < 1.0,
+            "Batch URLs: {viewport}, {content}"
+        );
+
+        main.set_add_open(false);
+        main.set_settings_open(true);
+        for tab in [0, 1, 2, 3, 4] {
+            main.set_set_settings_tab(tab);
+            let (width, viewport, content) = widest_scroll(main.window());
+            assert!(
+                width > 550.0 && viewport > 0.0 && content >= viewport,
+                "Settings tab {tab}: {width}, {viewport}, {content}"
+            );
+            if tab == 0 {
+                assert!(content > viewport, "Network settings should overflow");
+            }
+        }
+    }
+
+    #[test]
+    fn playlist_group_can_resume_with_queued_siblings_and_progress_shows_entry_errors() {
+        use crate::media_jobs::{MediaJob, PlaylistJobMeta};
+
+        use_headless_slint();
+        let main = MainWindow::new().unwrap();
+        main.set_compact_table_view(false);
+        let mut models = DesktopModels::default();
+        models.attach(&main);
+        let snapshot = |index, status| {
+            let mut snapshot = MediaJob::new(
+                AddMediaDownloadRequest {
+                    url: "https://example.com/video".into(),
+                    ..Default::default()
+                },
+                PathBuf::new(),
+                Some(PlaylistJobMeta {
+                    id: "playlist".into(),
+                    title: "Playlist".into(),
+                    index: Some(index),
+                    total: Some(2),
+                }),
+            )
+            .unwrap()
+            .snapshot();
+            snapshot.status = status;
+            snapshot.playlist_paused = Some(true);
+            snapshot
+        };
+        let mut batch = TelemetryBatch {
+            transfers: vec![
+                snapshot(1, TransferStatus::Paused),
+                snapshot(2, TransferStatus::Queued),
+            ],
+            aggregate_down_bps: 0,
+            aggregate_up_bps: 0,
+            active_count: 0,
+            active_threads: 0,
+            speed_limit_bps: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let mut selection = TransferSelection::default();
+        models.apply_telemetry_snapshot(&main, &batch, &[], &HashSet::new(), &mut selection, &[]);
+        let group = main.get_playlist_groups().row_data(0).unwrap();
+        assert!(group.is_paused && group.has_resume_items && !group.has_pause_items);
+
+        let progress = DownloadProgressWindow::new().unwrap();
+        let progress_models = ProgressModels::default();
+        progress_models.attach(&progress);
+        populate_progress_window(&progress_models, &progress, &batch.transfers[0], true);
+        assert!(progress.get_is_paused() && progress.get_can_pause_resume());
+        assert_eq!(
+            progress.get_playlist_position().as_str(),
+            "Playlist item 1 of 2"
+        );
+
+        batch.transfers[0].status = TransferStatus::Failed;
+        batch.transfers[0].error_message = Some("The video is unavailable.".into());
+        batch.transfers[1].status = TransferStatus::Completed;
+        for transfer in &mut batch.transfers {
+            transfer.playlist_paused = Some(false);
+        }
+        models.apply_telemetry_snapshot(&main, &batch, &[], &HashSet::new(), &mut selection, &[]);
+        let group = main.get_playlist_groups().row_data(0).unwrap();
+        assert!(
+            group.summary_line.contains("1/2 completed") && group.summary_line.contains("1 failed")
+        );
+        assert!(!group.has_pause_items && !group.has_resume_items);
+        populate_progress_window(&progress_models, &progress, &batch.transfers[0], true);
+        assert!(
+            progress.get_is_failed() && progress.get_can_pause_resume() && !progress.get_can_stop()
+        );
+        assert_eq!(
+            progress.get_error_text().as_str(),
+            "The video is unavailable."
+        );
+    }
+
+    #[test]
+    fn playlist_shortcut_and_quality_follow_the_selected_video() {
+        for source in [
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL_fixture",
+            "https://youtu.be/jNQXAC9IVRw?list=PL_fixture",
+        ] {
+            assert!(can_load_full_playlist(source), "{source}");
+        }
+        for source in [
+            "https://www.youtube.com/playlist?list=PL_fixture",
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=",
+            "https://youtube.com.example.com/watch?v=fixture&list=PL_fixture",
+        ] {
+            assert!(!can_load_full_playlist(source), "{source}");
+        }
+        assert_eq!(
+            (0..7).map(playlist_max_height).collect::<Vec<_>>(),
+            [
+                None,
+                Some(2160),
+                Some(1440),
+                Some(1080),
+                Some(720),
+                Some(480),
+                Some(360)
+            ]
+        );
+        assert_eq!(playlist_max_height(-1), None);
+        assert_eq!(playlist_max_height(7), None);
+    }
+
+    #[test]
+    fn tray_restores_the_main_window_only_on_left_button_release() {
+        for (button, state, restore) in [
+            (MouseButton::Left, MouseButtonState::Up, true),
+            (MouseButton::Left, MouseButtonState::Down, false),
+            (MouseButton::Right, MouseButtonState::Up, false),
+            (MouseButton::Right, MouseButtonState::Down, false),
+            (MouseButton::Middle, MouseButtonState::Up, false),
+        ] {
+            let event = TrayIconEvent::Click {
+                id: tray_icon::TrayIconId::new("slipstream-tray-test"),
+                position: tray_icon::dpi::PhysicalPosition::new(100.0, 100.0),
+                rect: tray_icon::Rect::default(),
+                button,
+                button_state: state,
+            };
+            assert_eq!(restores_main_window(&event), restore);
+        }
+    }
 
     #[test]
     fn sync_vec_model_by_preserves_unchanged_rows_and_updates_the_tail() {

@@ -1,12 +1,12 @@
 use crate::{
     automation::{compute_effective_decision, scan_watch_folders, WatchFolderTracker},
     extractor::{extract_archive_after_open, is_supported_archive},
-    media_jobs::{MediaJob, MediaJobEvent, MediaJobRunOptions, PlaylistJobMeta, ScanRequest},
+    media_jobs::{MediaJob, MediaJobEvent, MediaJobRunOptions, ScanRequest},
     paths::{
         build_defender_scan_args, canonical_directory, confined_target, decode_sha256,
-        delete_files, ensure_playlist_subfolder, ensure_safe_directory, ensure_safe_tree,
-        hash_file, local_drive_path, media_title_stem, open_local_file, reparse, reveal_action,
-        validate_existing_ancestors, with_completed_file, write_zone_identifier, RevealAction,
+        delete_files, ensure_safe_directory, ensure_safe_tree, hash_file, local_drive_path,
+        open_local_file, reparse, reveal_action, validate_existing_ancestors, with_completed_file,
+        write_zone_identifier, RevealAction,
     },
     pending_downloads::{
         PendingConfirmation, PendingDownloads, PendingHttpEntry, ScrubbedRequest,
@@ -14,9 +14,10 @@ use crate::{
     },
     rss::{self, RssSeenStore},
     settings::{
-        category_id, host_pattern_matches, match_category_for_filename, normalize,
-        normalize_blocklist_path, normalize_categories, normalize_rate, read_json,
-        resolve_category_dir, torrent_rate, write_atomically, write_json_atomically, SETTINGS_FILE,
+        category_id, host_pattern_matches, load_recoverable_json, load_settings_with_recovery,
+        match_category_for_filename, normalize, normalize_categories, normalize_rate,
+        resolve_category_dir, torrent_rate, write_atomically, write_json_atomically,
+        write_recoverable_json, SETTINGS_FILE,
     },
     tools::{
         defender_executable, discover_ytdlp_for_probe, explorer_executable, toolchain_status,
@@ -35,7 +36,6 @@ use slipstream_engine::{
 use slipstream_media::{
     args::{canonical_media_headers, validate_playlist_items},
     probe::probe_url_with_helpers,
-    probe::{MAX_PLAYLIST_PREVIEW_ENTRIES, MAX_PLAYLIST_TITLE_CHARS},
     DownloadOptions, ProbeOptions,
 };
 use slipstream_native_host::{
@@ -43,6 +43,11 @@ use slipstream_native_host::{
     registry::DEFAULT_BASE_KEY,
     security::default_pipe_name,
 };
+#[path = "browser_handoff.rs"]
+mod browser_handoff;
+mod playlist;
+pub(crate) use playlist::is_pure_playlist_url;
+pub(crate) use playlist::PlaylistCoordinator;
 #[path = "power_services.rs"]
 pub(crate) mod power_services;
 use slipstream_protocol::{
@@ -105,7 +110,6 @@ const DEFENDER_SCAN_QUEUE_CAPACITY: usize = 128;
 const DEFENDER_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const PROBE_CACHE_CAPACITY: usize = 128;
-const MAX_SELECTED_ENTRIES: usize = 512;
 const MAX_BATCH_URLS: usize = 512;
 const MAX_CONCURRENT_PROBES: usize = 4;
 const VPN_TRAFFIC_BLOCKED: &str =
@@ -122,6 +126,9 @@ pub trait UiBridge: Send + Sync + 'static {
     fn show_main_window(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
     fn emit_telemetry(&self, batch: &TelemetryBatch) -> Result<()>;
     fn emit_open_picker(&self, event: &OpenPickerEvent) -> Result<()>;
+    fn defer_picker_delivery(&self, _generation: u64) -> Option<Result<()>> {
+        None
+    }
     fn emit_settings_changed(&self) {}
     fn emit_grabber_changed(&self) {}
     fn prompt_cnl(
@@ -149,7 +156,9 @@ pub trait UiBridge: Send + Sync + 'static {
     fn open_complete_dialog(&self, _id: &str) -> Result<()> {
         Ok(())
     }
-    fn trigger_ready_check(&self) {}
+    fn trigger_ready_check(&self, _generation: u64) -> Result<()> {
+        Ok(())
+    }
     fn request_quit(&self);
 }
 
@@ -215,7 +224,31 @@ struct TorrentSession {
 struct Picker {
     generation: u64,
     ready: bool,
-    pending: VecDeque<OpenPickerEvent>,
+    scheduled: bool,
+    next_request: u64,
+    pending: VecDeque<(u64, OpenPickerEvent)>,
+}
+
+impl Picker {
+    fn push(&mut self, event: OpenPickerEvent) -> u64 {
+        let id = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        self.pending.push_back((id, event));
+        id
+    }
+
+    fn deliver(&mut self, generation: u64, mut accept: impl FnMut(&OpenPickerEvent) -> bool) {
+        if !self.ready || self.generation != generation {
+            return;
+        }
+        self.scheduled = false;
+        while let Some((_, event)) = self.pending.front() {
+            if !accept(event) {
+                break;
+            }
+            self.pending.pop_front();
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -297,18 +330,6 @@ impl ProbeCache {
     }
 }
 
-struct PlaylistCoordinator {
-    title: String,
-    directory: PathBuf,
-    job_ids: Vec<String>,
-    paused: bool,
-}
-
-struct PlaylistSelection {
-    entries: Vec<SelectedPlaylistEntry>,
-    probe: Option<Arc<MediaProbeResult>>,
-}
-
 type PendingMediaJob = (Arc<MediaJob>, Option<Arc<MediaProbeResult>>);
 
 pub struct AppState {
@@ -326,6 +347,7 @@ pub struct AppState {
     torrent: AsyncRwLock<TorrentSession>,
     torrent_config: TorrentManagerConfig,
     media: RwLock<HashMap<String, Arc<MediaJob>>>,
+    media_store: Arc<crate::media_store::MediaStore>,
     toolchain_cache: Arc<ToolchainCache>,
     probe_cache: Arc<Mutex<ProbeCache>>,
     probe_permits: Arc<Semaphore>,
@@ -333,6 +355,7 @@ pub struct AppState {
     playlists: Mutex<HashMap<String, PlaylistCoordinator>>,
     media_finished: mpsc::UnboundedSender<MediaJobEvent>,
     pending_downloads: Mutex<PendingDownloads>,
+    handoffs: Mutex<browser_handoff::Handoffs>,
     pending_changed: Notify,
     completion_options: Mutex<HashMap<String, TransferCompletionOptions>>,
     completion_alerts: broadcast::Sender<CompletionAlert>,
@@ -353,6 +376,7 @@ pub struct AppState {
     scans: mpsc::Sender<ScanRequest>,
     stop: watch::Sender<bool>,
     tasks: AsyncMutex<Option<Vec<JoinHandle<()>>>>,
+    shutdown_error: Mutex<Option<String>>,
     startup_update_checked: AtomicBool,
     quitting: AtomicBool,
     automation_status: RwLock<AutomationStatus>,
@@ -581,31 +605,21 @@ impl AppState {
                 .is_some_and(|production| {
                     canonical_directory(&data_dir).is_ok_and(|dir| dir == production)
                 });
-        let mut settings: AppSettings =
-            read_json(&data_dir.join(SETTINGS_FILE)).map_err(message)?;
-        if let Err(error) =
-            normalize_blocklist_path(settings.torrent_network.blocklist_path.as_deref())
-        {
-            tracing::warn!(%error, "ignoring invalid torrent blocklist path at startup");
-            settings.torrent_network.blocklist_path = None;
-        }
-        normalize(&mut settings, &data_dir).map_err(message)?;
-        let vault = SecretVault::load(&data_dir).unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not load local secret vault");
-            SecretVault::default()
-        });
+        let (mut settings, settings_notice) =
+            load_settings_with_recovery(&data_dir).map_err(message)?;
+        let (vault, vault_notice) = SecretVault::load_with_recovery(&data_dir).map_err(message)?;
         sync_secret_flags(&mut settings, &vault);
         let proxy = http_proxy_config(&vault, &settings)?;
         let rss_client = rss::feed_http_client(options.allow_loopback)?;
-        let rss_seen = RssSeenStore::load(&data_dir).unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not load RSS history");
-            RssSeenStore::default()
-        });
-        let dismissed_http: HashSet<String> =
-            read_json(&data_dir.join(DISMISSED_FILE)).map_err(message)?;
+        let (rss_seen, rss_notice) =
+            RssSeenStore::load_with_recovery(&data_dir).map_err(message)?;
+        let (dismissed_http, dismissed_notice) =
+            load_recoverable_json::<HashSet<String>>(&data_dir.join(DISMISSED_FILE))
+                .map_err(message)?;
         let meta_path = data_dir.join(TRANSFER_META_FILE);
-        let mut transfer_meta: HashMap<String, TransferMetadata> =
-            read_json(&meta_path).map_err(message)?;
+        let (mut transfer_meta, metadata_notice) =
+            load_recoverable_json::<HashMap<String, TransferMetadata>>(&meta_path)
+                .map_err(message)?;
         let pipe_name = options
             .pipe_name
             .map_or_else(default_pipe_name, Ok)
@@ -666,6 +680,32 @@ impl AppState {
                 return Err(message(error));
             }
         };
+        let db_path = data_dir.join("slipstream.sqlite");
+        let recovered = tokio::task::spawn_blocking(move || {
+            let store = Arc::new(crate::media_store::MediaStore::open(&db_path)?);
+            let (jobs, playlists) = store.load()?;
+            let jobs = jobs
+                .into_iter()
+                .map(|job| {
+                    let id = job.state.snapshot.id.clone();
+                    (id, Arc::new(MediaJob::restore(job, store.clone())))
+                })
+                .collect::<HashMap<_, _>>();
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((store, jobs, playlists))
+        })
+        .await
+        .map_err(message)
+        .and_then(|loaded| loaded.map_err(message));
+        let (media_store, media, playlists) = match recovered {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                stop.send_replace(true);
+                let _ = local_picker_task.await;
+                torrent.manager.shutdown().await;
+                let _ = engine.shutdown().await;
+                return Err(error);
+            }
+        };
         engine.set_mark_downloads(crate::settings::mark_downloads(&settings));
         let http_events = engine.subscribe_events();
         let http_snapshots = engine.snapshots();
@@ -680,6 +720,7 @@ impl AppState {
                 .filter(|snapshot| !dismissed_http.contains(&snapshot.id))
                 .chain(torrent.manager.list_snapshots())
                 .map(|snapshot| snapshot.id)
+                .chain(media.keys().cloned())
                 .collect();
             let count = transfer_meta.len();
             transfer_meta.retain(|id, meta| {
@@ -687,7 +728,7 @@ impl AppState {
                 live_ids.contains(id)
             });
             if count != transfer_meta.len() {
-                if let Err(error) = write_json_atomically(&meta_path, &transfer_meta) {
+                if let Err(error) = write_recoverable_json(&meta_path, &transfer_meta) {
                     tracing::warn!(%error, "could not prune transfer metadata");
                 }
             }
@@ -709,12 +750,13 @@ impl AppState {
             engine,
             torrent: AsyncRwLock::new(torrent),
             torrent_config: options.torrent,
-            media: RwLock::default(),
+            media: RwLock::new(media),
+            media_store,
             toolchain_cache: Arc::default(),
             probe_cache: Arc::default(),
             probe_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
             media_queue: Mutex::default(),
-            playlists: Mutex::default(),
+            playlists: Mutex::new(playlists),
             media_finished,
             pending_downloads: Mutex::default(),
             pending_changed: Notify::new(),
@@ -729,6 +771,7 @@ impl AppState {
             dismissed_http: RwLock::new(dismissed_http),
             verified: RwLock::default(),
             operations: AsyncMutex::new(()),
+            handoffs: Mutex::default(),
             picker: Mutex::new(Picker {
                 ready,
                 ..Picker::default()
@@ -743,6 +786,7 @@ impl AppState {
             scans,
             stop,
             tasks: AsyncMutex::new(Some(Vec::new())),
+            shutdown_error: Mutex::default(),
             startup_update_checked: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             automation_status: RwLock::default(),
@@ -762,6 +806,18 @@ impl AppState {
             rss_seen: AsyncMutex::new(rss_seen),
             rss_client,
         });
+        for notice in [
+            settings_notice,
+            vault_notice,
+            rss_notice,
+            dismissed_notice,
+            metadata_notice,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            state.log_event("warn", "startup", notice);
+        }
         let weak = Arc::downgrade(&state);
         state
             .engine
@@ -826,8 +882,11 @@ impl AppState {
         ];
         *state.tasks.lock().await = Some(tasks);
         if let Some(source) = crate::take_initial_picker_source() {
-            if let Err(error) = state.open_picker_local_source(source).await {
-                tracing::warn!(%error, "could not open the initial torrent source");
+            match local_picker_event(&source) {
+                Ok(event) => {
+                    state.picker.lock().unwrap().push(event);
+                }
+                Err(error) => tracing::warn!(%error, "could not open the initial torrent source"),
             }
         }
         let has_pending = {
@@ -839,9 +898,11 @@ impl AppState {
             let LocalPickerTarget::Starting(events) = starting else {
                 unreachable!("picker target is published once");
             };
-            let has_pending = !events.is_empty();
-            state.picker.lock().unwrap().pending.extend(events);
-            has_pending
+            let mut picker = state.picker.lock().unwrap();
+            for event in events {
+                picker.push(event);
+            }
+            !picker.pending.is_empty()
         };
         if has_pending {
             if let Err(error) = state.show_queued_picker().await {
@@ -1298,7 +1359,10 @@ impl AppState {
         let previous = self.settings();
         write_json_atomically(&path, settings).map_err(message)?;
         if let Err(error) = self.sync_queues_to_engine(&settings.queues) {
-            return match write_json_atomically(&path, &previous) {
+            return match serde_json::to_vec_pretty(&previous)
+                .map_err(std::io::Error::from)
+                .and_then(|bytes| write_atomically(&path, &bytes))
+            {
                 Ok(()) => Err(error),
                 Err(rollback) => Err(format!(
                     "{error}. Could not restore the previous settings file: {rollback}"
@@ -2191,6 +2255,7 @@ impl AppState {
         request: AddHttpDownloadRequest,
         filename: String,
         settings: &AppSettings,
+        transfer_id: Option<Uuid>,
     ) -> Result<()> {
         let category = match_category_for_filename(settings, &filename);
         let directory = resolve_category_dir(settings, &category.id);
@@ -2204,7 +2269,7 @@ impl AppState {
                     .unwrap()
                     .contains(&found.transfer_id)
             });
-        let id = Uuid::new_v4().to_string();
+        let id = transfer_id.unwrap_or_else(Uuid::new_v4).to_string();
         let preview = PendingDownloadPreview {
             pending_id: id.clone(),
             source_domain: validate_http_url(&request.url)
@@ -2223,7 +2288,11 @@ impl AppState {
         self.pending_downloads
             .lock()
             .unwrap()
-            .insert(PendingHttpEntry { request, preview })?;
+            .insert(PendingHttpEntry {
+                request,
+                preview,
+                transfer_id,
+            })?;
         self.pending_changed.notify_one();
         if let Err(error) = self.ui.open_confirm_dialog(&id) {
             self.discard_pending_download(&id);
@@ -2259,6 +2328,7 @@ impl AppState {
 
     pub fn cancel_pending_download(&self, id: &str) {
         if self.discard_pending_download(id) {
+            self.resolve_handoff_confirmation(id, browser_handoff::Outcome::Canceled);
             self.ui.close_confirm_dialog(id);
         }
     }
@@ -2266,6 +2336,7 @@ impl AppState {
     fn expire_pending_entries(&self) {
         let expired = self.pending_downloads.lock().unwrap().expire();
         for id in expired {
+            self.resolve_handoff_confirmation(&id, browser_handoff::Outcome::Expired);
             self.ui.close_confirm_dialog(&id);
         }
     }
@@ -2300,15 +2371,14 @@ impl AppState {
         .await
         .map_err(message)?
         .map_err(message)?;
-        let mut scrubbed = ScrubbedRequest(Some(
-            self.pending_downloads
-                .lock()
-                .unwrap()
-                .get(pending_id)
-                .ok_or(PENDING_UNAVAILABLE)?
-                .request
-                .clone(),
-        ));
+        let (mut scrubbed, transfer_id) = {
+            let downloads = self.pending_downloads.lock().unwrap();
+            let entry = downloads.get(pending_id).ok_or(PENDING_UNAVAILABLE)?;
+            (
+                ScrubbedRequest(Some(entry.request.clone())),
+                entry.transfer_id,
+            )
+        };
         let request = scrubbed.0.as_mut().expect("pending HTTP request");
         request.filename = Some(filename);
         request.save_dir = Some(directory.clone());
@@ -2320,11 +2390,13 @@ impl AppState {
                 &settings,
                 ExtendedHttpOptions {
                     description: confirmation.description,
+                    transfer_id,
                     ..ExtendedHttpOptions::default()
                 },
             )
             .await?;
         drop(self.take_pending_download(pending_id)?);
+        self.resolve_handoff_confirmation(pending_id, browser_handoff::Outcome::Created);
         self.ui.close_confirm_dialog(pending_id);
         if let Err(error) = self.update_transfer_meta(std::slice::from_ref(&id), |meta| {
             meta.category_id = Some(confirmation.category_id.clone());
@@ -2360,6 +2432,7 @@ impl AppState {
             })
             .ok_or_else(|| "The duplicate transfer is unavailable.".to_owned())?;
         drop(self.take_pending_download(pending_id)?);
+        self.resolve_handoff_confirmation(pending_id, browser_handoff::Outcome::Created);
         self.pending_changed.notify_one();
         self.ui.close_confirm_dialog(pending_id);
         if snapshot.status == TransferStatus::Completed {
@@ -2435,7 +2508,7 @@ impl AppState {
             }
         }
         if next != *current {
-            write_json_atomically(&self.data_dir.join(TRANSFER_META_FILE), &next)
+            write_recoverable_json(&self.data_dir.join(TRANSFER_META_FILE), &next)
                 .map_err(message)?;
             *current = next;
         }
@@ -2625,8 +2698,14 @@ impl AppState {
 
     pub async fn refresh_download_url(&self, request: RefreshDownloadUrlRequest) -> Result<()> {
         let _operation = self.operation().await?;
+        if let Some(job) = self.media_job(&request.transfer_id) {
+            let url = validate_media_url(&request.new_url, self.allow_loopback)?;
+            ensure_public_media_host(&url, self.allow_loopback).await?;
+            let headers = canonical_media_headers(&request.headers).map_err(message)?;
+            return job.refresh_link(url, headers.into_iter().collect());
+        }
         if self.http_snapshot(&request.transfer_id).is_none() {
-            return Err("HTTP transfer not found".into());
+            return Err("Transfer not found".into());
         }
         self.engine
             .refresh_download_address(request)
@@ -2668,7 +2747,11 @@ impl AppState {
             if let Some(probe) = cache.get(&key) {
                 return Ok(probe);
             }
-            if let Some(running) = cache.in_flight.get(&key) {
+            if let Some(running) = cache
+                .in_flight
+                .get(&key)
+                .filter(|sender| sender.receiver_count() > 0)
+            {
                 running.subscribe()
             } else {
                 let (sender, receiver) = watch::channel(None);
@@ -2682,23 +2765,26 @@ impl AppState {
                 let vault = self.vault.lock().unwrap().clone();
                 let cache_dir = self.ytdlp_cache_path();
                 let allow_loopback = self.allow_loopback;
-                // Own the probe independently of the first caller's lifetime.
+                // Coalesced probes run only while at least one caller is waiting.
                 tokio::spawn(async move {
                     push_log(&logs, "info", "media", "Media probe started".into());
                     let result = tokio::select! {
                         biased;
                         _ = stopped_signal(stopped) => Err("SlipStream is shutting down".into()),
+                        _ = sender.closed() => Err("Media probe canceled".into()),
                         result = async {
-                            let _permit = probe_permits.acquire().await.map_err(message)?;
+                            let _permit = timeout(Duration::from_secs(60), probe_permits.acquire())
+                                .await.map_err(|_| "The media probe queue is busy. Try again.".to_owned())?
+                                .map_err(message)?;
                             let url = validate_media_url(&key.url, allow_loopback)?;
                             let (proxy, cookies_from_browser) = media_network_options(&settings, &vault, &url)?;
-                            run_media_probe(&toolchain_cache, settings, resource_dir, url, allow_loopback, ProbeOptions {
+                            timeout(Duration::from_secs(45), run_media_probe(&toolchain_cache, settings, resource_dir, url, allow_loopback, ProbeOptions {
                                 playlist: key.playlist,
                                 cache_dir: Some(cache_dir),
                                 headers: key.headers.iter().cloned().collect(),
                                 proxy,
                                 cookies_from_browser,
-                            }).await
+                            })).await.map_err(|_| "Media probe timed out. Try again or refresh the link.".to_owned())?
                         } => result.map(Arc::new),
                     };
                     if result.is_err() {
@@ -2770,10 +2856,17 @@ impl AppState {
             self.open_progress_if_enabled(&id, &settings);
             return Ok(id);
         }
-        let job = Arc::new(MediaJob::new(request, directory, None)?);
+        let job =
+            Arc::new(MediaJob::new(request, directory, None)?.with_store(self.media_store.clone()));
         let id = job.snapshot().id;
+        self.media_store
+            .insert([job.record()], None)
+            .map_err(message)?;
         self.media.write().unwrap().insert(id.clone(), job.clone());
         if let Err(error) = self.start_media_job(&job, None).await {
+            self.media_store
+                .remove(std::slice::from_ref(&id), None)
+                .map_err(message)?;
             self.media.write().unwrap().remove(&id);
             self.log_event("error", "media", format!("Download failed to start ({id})"));
             return Err(error);
@@ -2781,229 +2874,6 @@ impl AppState {
         self.log_event("info", "media", format!("Download added ({id})"));
         self.open_progress_if_enabled(&id, &settings);
         Ok(id)
-    }
-
-    async fn select_playlist_entries(
-        &self,
-        key: ProbeKey,
-        explicit_entries: Option<Vec<SelectedPlaylistEntry>>,
-        request: &AddMediaDownloadRequest,
-    ) -> Result<PlaylistSelection> {
-        if let Some(mut selected) = explicit_entries {
-            if !(1..=MAX_SELECTED_ENTRIES).contains(&selected.len()) {
-                return Err("select between 1 and 512 playlist entries".into());
-            }
-            let mut indices = HashSet::new();
-            for entry in &mut selected {
-                if entry.index == 0 {
-                    return Err("playlist entry indices must be positive".into());
-                }
-                if !indices.insert(entry.index) {
-                    return Err("playlist entry indices must be unique".into());
-                }
-                if let Some(url) = &mut entry.url {
-                    *url = validate_media_url(url, self.allow_loopback)?.into();
-                }
-            }
-            return Ok(PlaylistSelection {
-                entries: selected,
-                probe: self.probe_cache.lock().unwrap().get(&key),
-            });
-        }
-        let probe = self.probe_media_shared(key).await?;
-        let incomplete = probe.playlist_count.unwrap_or(0) as usize > probe.playlist_items.len();
-        let entries = if let Some(items) = &request.playlist_items {
-            let mut indices = std::collections::BTreeSet::new();
-            for index in playlist_ranges(items)?.into_iter().flatten() {
-                indices.insert(index);
-                if indices.len() > MAX_SELECTED_ENTRIES {
-                    // Keep the full selector on one playlist job when expanding it
-                    // would exceed the coordinator's child limit.
-                    return Ok(PlaylistSelection {
-                        entries: Vec::new(),
-                        probe: Some(probe),
-                    });
-                }
-            }
-            if indices.is_empty() {
-                return Err("the playlist selection contains no video indices".into());
-            }
-            indices
-                .into_iter()
-                .map(|index| {
-                    let item = probe.playlist_items.iter().find(|item| item.index == index);
-                    SelectedPlaylistEntry {
-                        index,
-                        title: item
-                            .map(|item| item.title.clone())
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or_else(|| format!("Video {index}")),
-                        url: item
-                            .and_then(|item| item.url.as_deref())
-                            .and_then(|url| validate_media_url(url, self.allow_loopback).ok())
-                            .map(Into::into),
-                    }
-                })
-                .collect()
-        } else if incomplete
-            || probe.playlist_count.unwrap_or(0) as usize > MAX_PLAYLIST_PREVIEW_ENTRIES
-            || probe.playlist_items.iter().all(|item| item.url.is_none())
-        {
-            Vec::new()
-        } else {
-            probe
-                .playlist_items
-                .iter()
-                .map(|item| SelectedPlaylistEntry {
-                    index: item.index,
-                    title: item.title.clone(),
-                    url: item
-                        .url
-                        .as_deref()
-                        .and_then(|url| validate_media_url(url, self.allow_loopback).ok())
-                        .map(Into::into),
-                })
-                .collect()
-        };
-        Ok(PlaylistSelection {
-            entries,
-            probe: Some(probe),
-        })
-    }
-
-    async fn enqueue_playlist(
-        &self,
-        mut request: AddMediaDownloadRequest,
-        directory: PathBuf,
-        PlaylistSelection {
-            mut entries,
-            probe: playlist_probe,
-        }: PlaylistSelection,
-    ) -> Result<String> {
-        let title = request
-            .playlist_folder_name
-            .take()
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| {
-                playlist_probe
-                    .as_ref()
-                    .map(|probe| probe.title.clone())
-                    .filter(|title| !title.eq_ignore_ascii_case("download"))
-            })
-            .unwrap_or_else(|| "Playlist".into());
-        let directory = tokio::task::spawn_blocking({
-            let title = title.clone();
-            move || ensure_playlist_subfolder(&directory, &title)
-        })
-        .await
-        .map_err(message)?
-        .map_err(message)?;
-        let playlist_id = Uuid::new_v4().to_string();
-        let mut playlist = PlaylistCoordinator {
-            title: title
-                .trim()
-                .chars()
-                .take(MAX_PLAYLIST_TITLE_CHARS)
-                .collect(),
-            directory,
-            job_ids: Vec::new(),
-            paused: false,
-        };
-        let meta = |index, total| {
-            Some(PlaylistJobMeta {
-                id: playlist_id.clone(),
-                title: playlist.title.clone(),
-                index,
-                total,
-            })
-        };
-        if request.audio_only_preset.is_some() {
-            request.format_id = None;
-        }
-        if request.audio_only_preset.is_some() || request.format_id.is_some() {
-            request.max_height = None;
-        }
-        let jobs = if entries.is_empty() {
-            request.download_playlist = true;
-            let total = playlist_probe
-                .as_ref()
-                .and_then(|probe| probe.playlist_count)
-                .filter(|_| request.playlist_items.is_none());
-            vec![Arc::new(MediaJob::new(
-                request,
-                playlist.directory.clone(),
-                meta(None, total),
-            )?)]
-        } else {
-            entries.sort_by_key(|entry| entry.index);
-            let total = entries.len() as u32;
-            let width = entries.last().unwrap().index.to_string().len().max(2);
-            let parent_url = Url::parse(&request.url).map_err(message)?;
-            entries
-                .into_iter()
-                .enumerate()
-                .map(|(position, entry)| {
-                    let title = media_title_stem(&entry.title, "Video");
-                    let mut child = AddMediaDownloadRequest {
-                        filename: Some(format!("{:0width$} - {title}", entry.index)),
-                        ..request.clone()
-                    };
-                    child.download_playlist = entry.url.is_none();
-                    child.playlist_items = child.download_playlist.then(|| entry.index.to_string());
-                    if let Some(url) = entry.url {
-                        let entry_url = Url::parse(&url).map_err(message)?;
-                        if entry_url.origin() != parent_url.origin() {
-                            child.headers.retain(|name, _| {
-                                !name.eq_ignore_ascii_case("Referer")
-                                    && !name.eq_ignore_ascii_case("Origin")
-                            });
-                        }
-                        child.url = url;
-                    }
-                    MediaJob::new(
-                        child,
-                        playlist.directory.clone(),
-                        meta(Some(position as u32 + 1), Some(total)),
-                    )
-                    .map(Arc::new)
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        {
-            let mut media = self.media.write().unwrap();
-            for job in &jobs {
-                let id = job.snapshot().id;
-                playlist.job_ids.push(id.clone());
-                media.insert(id, job.clone());
-            }
-        }
-        let first_id = playlist.job_ids[0].clone();
-        self.playlists
-            .lock()
-            .unwrap()
-            .insert(playlist_id.clone(), playlist);
-        let pre_probe = playlist_probe.filter(|_| jobs[0].request().download_playlist);
-        if let Err(error) = self.start_media_job(&jobs[0], pre_probe).await {
-            let playlist = self.playlists.lock().unwrap().remove(&playlist_id).unwrap();
-            let mut media = self.media.write().unwrap();
-            for id in playlist.job_ids {
-                media.remove(&id);
-            }
-            self.log_event(
-                "error",
-                "media",
-                format!("Playlist failed to start ({playlist_id})"),
-            );
-            return Err(error);
-        }
-        for job in &jobs {
-            self.log_event(
-                "info",
-                "media",
-                format!("Download added ({})", job.snapshot().id),
-            );
-        }
-        Ok(first_id)
     }
 
     fn media_slot_available(&self) -> bool {
@@ -3029,6 +2899,7 @@ impl AppState {
         job: &Arc<MediaJob>,
         pre_probe: Option<Arc<MediaProbeResult>>,
     ) -> Result<()> {
+        job.ensure_link_ready()?;
         {
             let mut queue = self.media_queue.lock().unwrap();
             if queue.iter().any(|(queued, _)| Arc::ptr_eq(queued, job)) {
@@ -3072,10 +2943,10 @@ impl AppState {
         pre_probe: Option<Arc<MediaProbeResult>>,
     ) -> Result<()> {
         let request = job.request();
-        let playlist = request.download_playlist;
-        let key = ProbeKey::new(&request.url, playlist, &request.headers)?;
-        let pre_probe = pre_probe.or_else(|| self.probe_cache.lock().unwrap().get(&key));
         let url = validate_media_url(&request.url, self.allow_loopback)?;
+        let playlist = request.download_playlist || request.playlist_items.is_some();
+        let key = ProbeKey::new(url.as_str(), playlist, &request.headers)?;
+        let pre_probe = pre_probe.or_else(|| self.probe_cache.lock().unwrap().get(&key));
         ensure_public_media_host(&url, self.allow_loopback).await?;
         let settings = self.settings();
         let (proxy, cookies_from_browser) =
@@ -3756,96 +3627,6 @@ impl AppState {
         }
     }
 
-    // All scheduling and playlist control methods use the daemon operation lock.
-    fn playlist_jobs(&self, id: &str) -> Result<(bool, Vec<Arc<MediaJob>>)> {
-        let playlists = self.playlists.lock().unwrap();
-        let playlist = playlists.get(id).ok_or("playlist was not found")?;
-        let media = self.media.read().unwrap();
-        let jobs = playlist
-            .job_ids
-            .iter()
-            .filter_map(|id| media.get(id).cloned())
-            .collect();
-        Ok((playlist.paused, jobs))
-    }
-
-    async fn advance_playlist(&self, id: &str, resume_paused: bool) -> Result<()> {
-        let (paused, jobs) = self.playlist_jobs(id)?;
-        let has_pending_job = self
-            .media_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(queued, _)| jobs.iter().any(|job| Arc::ptr_eq(job, queued)));
-        if paused || has_pending_job || jobs.iter().any(|job| active(job.status())) {
-            return Ok(());
-        }
-        let paused_job = jobs
-            .iter()
-            .find(|job| job.snapshot().status == TransferStatus::Paused);
-        if paused_job.is_some() && !resume_paused {
-            return Ok(());
-        }
-        let next = paused_job.or_else(|| {
-            jobs.iter()
-                .find(|job| job.snapshot().status == TransferStatus::Queued)
-        });
-        if let Some(job) = next {
-            self.start_media_job(job, None).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn pause_playlist(&self, playlist_id: &str) -> Result<()> {
-        let _operation = self.operation().await?;
-        let (_, jobs) = self.playlist_jobs(playlist_id)?;
-        self.playlists
-            .lock()
-            .unwrap()
-            .get_mut(playlist_id)
-            .unwrap()
-            .paused = true;
-        for job in &jobs {
-            self.clear_automation_pause(&job.snapshot().id);
-            self.remove_queued_media_job(job);
-        }
-        if let Some(job) = jobs.iter().find(|job| active(job.status())) {
-            if let Err(error) = job.stop(TransferStatus::Paused).await {
-                if job.snapshot().status != TransferStatus::Completed {
-                    return Err(error);
-                }
-            }
-        }
-        let _ = self.media_finished.send(MediaJobEvent::QueueChanged(None));
-        self.log_event("info", "media", format!("Playlist paused ({playlist_id})"));
-        Ok(())
-    }
-
-    pub async fn resume_playlist(&self, playlist_id: &str) -> Result<()> {
-        let _operation = self.operation().await?;
-        self.playlists
-            .lock()
-            .unwrap()
-            .get_mut(playlist_id)
-            .ok_or("playlist was not found")?
-            .paused = false;
-        self.advance_playlist(playlist_id, true).await?;
-        self.log_event("info", "media", format!("Playlist resumed ({playlist_id})"));
-        Ok(())
-    }
-
-    pub fn reveal_playlist_folder(&self, playlist_id: &str) -> Result<()> {
-        let directory = self
-            .playlists
-            .lock()
-            .unwrap()
-            .get(playlist_id)
-            .ok_or("playlist was not found")?
-            .directory
-            .clone();
-        open_reveal_action(reveal_action(&directory, None).map_err(message)?)
-    }
-
     pub async fn cancel_transfer(&self, id: &str, remove_files: bool) -> Result<()> {
         let _operation = self.operation().await?;
         if let Some(mut snapshot) = self.http_snapshot(id) {
@@ -3883,7 +3664,7 @@ impl AppState {
             }
             let mut dismissed = self.dismissed_http.read().unwrap().clone();
             dismissed.insert(id.into());
-            write_json_atomically(&self.data_dir.join(DISMISSED_FILE), &dismissed)
+            write_recoverable_json(&self.data_dir.join(DISMISSED_FILE), &dismissed)
                 .map_err(message)?;
             *self.dismissed_http.write().unwrap() = dismissed;
         } else if let Some(job) = self.media_job(id) {
@@ -3896,16 +3677,7 @@ impl AppState {
             if remove_files {
                 remove_outputs(snapshot.save_dir.into(), job.outputs()).await?;
             }
-            self.media.write().unwrap().remove(id);
-            if let Some(playlist_id) = snapshot.playlist_id {
-                let mut playlists = self.playlists.lock().unwrap();
-                if let Some(playlist) = playlists.get_mut(&playlist_id) {
-                    playlist.job_ids.retain(|job_id| job_id != id);
-                    if playlist.job_ids.is_empty() {
-                        playlists.remove(&playlist_id);
-                    }
-                }
-            }
+            self.remove_media_job(id, snapshot.playlist_id.as_deref())?;
         } else {
             let skipped = self
                 .torrent
@@ -3933,7 +3705,7 @@ impl AppState {
         let mut metadata = self.transfer_meta.write().unwrap();
         if metadata.remove(id).is_some() {
             if let Err(error) =
-                write_json_atomically(&self.data_dir.join(TRANSFER_META_FILE), &*metadata)
+                write_recoverable_json(&self.data_dir.join(TRANSFER_META_FILE), &*metadata)
             {
                 self.log_event(
                     "warn",
@@ -4101,26 +3873,35 @@ impl AppState {
 
     async fn queue_picker(&self, event: OpenPickerEvent) -> Result<()> {
         self.show_main_window().await?;
-        self.picker.lock().unwrap().pending.push_back(event);
-        self.flush_or_check_picker()
+        let mut picker = self.picker.lock().unwrap();
+        if picker.pending.len() >= LOCAL_PICKER_STARTUP_CAPACITY {
+            return Err("The download dialog queue is full.".into());
+        }
+        let id = picker.push(event);
+        if let Err(error) = Self::flush_or_check_picker(&*self.ui, &mut picker) {
+            picker.pending.retain(|(key, _)| *key != id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn show_queued_picker(&self) -> Result<()> {
         self.show_main_window().await?;
-        self.flush_or_check_picker()
+        Self::flush_or_check_picker(&*self.ui, &mut self.picker.lock().unwrap())
     }
 
-    fn flush_or_check_picker(&self) -> Result<()> {
-        if !self.picker.lock().unwrap().ready {
-            self.ui.trigger_ready_check();
+    fn flush_or_check_picker(ui: &dyn UiBridge, picker: &mut Picker) -> Result<()> {
+        if !picker.ready {
+            return ui.trigger_ready_check(picker.generation);
         }
-        self.flush_picker()
+        Self::flush_locked(ui, picker)
     }
 
     pub fn window_loading(&self) -> u64 {
         let mut picker = self.picker.lock().unwrap();
         picker.generation += 1;
         picker.ready = false;
+        picker.scheduled = false;
         let generation = picker.generation;
         drop(picker);
         self.window_changed.notify_one();
@@ -4141,19 +3922,32 @@ impl AppState {
         Self::flush_locked(&*self.ui, &mut picker)
     }
 
-    fn flush_picker(&self) -> Result<()> {
+    pub(crate) fn flush_picker(&self) -> Result<()> {
         let mut picker = self.picker.lock().unwrap();
         Self::flush_locked(&*self.ui, &mut picker)
     }
 
     fn flush_locked(ui: &dyn UiBridge, picker: &mut Picker) -> Result<()> {
-        if picker.ready && ui.has_main_window() {
-            while let Some(event) = picker.pending.front() {
+        if picker.ready && ui.has_main_window() && !picker.scheduled && !picker.pending.is_empty() {
+            if let Some(result) = ui.defer_picker_delivery(picker.generation) {
+                result?;
+                picker.scheduled = true;
+                return Ok(());
+            }
+            while let Some((_, event)) = picker.pending.front() {
                 ui.emit_open_picker(event)?;
                 picker.pending.pop_front();
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn deliver_picker(
+        &self,
+        generation: u64,
+        accept: impl FnMut(&OpenPickerEvent) -> bool,
+    ) {
+        self.picker.lock().unwrap().deliver(generation, accept);
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -4177,9 +3971,14 @@ impl AppState {
     pub async fn shutdown(&self) -> Result<()> {
         let mut runtime = self.tasks.lock().await;
         let Some(tasks) = runtime.as_mut() else {
-            return Ok(());
+            return self.shutdown_result();
         };
         self.stop.send_replace(true);
+        // Taking all permits waits for the stopped probes to drop their helpers.
+        let _ = self
+            .probe_permits
+            .acquire_many(MAX_CONCURRENT_PROBES as u32)
+            .await;
         let mut error = None;
         while let Some(task) = tasks.last_mut() {
             if let Err(failure) = task.await {
@@ -4204,8 +4003,17 @@ impl AppState {
         if let Err(failure) = self.engine.shutdown().await {
             error = Some(message(failure));
         }
+        *self.shutdown_error.lock().unwrap() = error;
         *runtime = None;
-        error.map_or(Ok(()), Err)
+        self.shutdown_result()
+    }
+
+    pub(crate) fn shutdown_result(&self) -> Result<()> {
+        self.shutdown_error
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), Err)
     }
 
     async fn grab_batch(&self, urls: Vec<String>, referrer: Option<String>) -> Result<()> {
@@ -4227,7 +4035,10 @@ impl AppState {
         Ok(())
     }
 
-    async fn native_request(&self, request: NativeBridgeRequest) -> Result<NativeBridgeResponse> {
+    async fn native_request(
+        self: &Arc<Self>,
+        request: NativeBridgeRequest,
+    ) -> Result<NativeBridgeResponse> {
         use NativeBridgeRequest::*;
         match request {
             Authenticate { .. } => {
@@ -4237,7 +4048,7 @@ impl AppState {
                 ))
             }
             Ping => {}
-            Control { .. } | ControlAdmin { .. } => {
+            Control { .. } | ControlAdmin { .. } | CancelNativeRequest { .. } => {
                 return Ok(error_response(
                     "unsupported_request",
                     "Use the local control pipe",
@@ -4270,7 +4081,7 @@ impl AppState {
                 request.url = url;
                 let settings = self.settings();
                 if settings.show_download_dialog && self.ui.supports_dialogs() {
-                    self.stage_http_download(request, filename, &settings)?;
+                    self.stage_http_download(request, filename, &settings, None)?;
                 } else {
                     return self
                         .enqueue_http(
@@ -4281,6 +4092,31 @@ impl AppState {
                         .await
                         .map(created);
                 }
+            }
+            PrepareHttpHandoff {
+                handoff_id,
+                expires_at_ms,
+                request,
+            } => {
+                return self.prepare_http_handoff(
+                    Uuid::parse_str(&handoff_id).map_err(message)?,
+                    expires_at_ms,
+                    request,
+                );
+            }
+            CommitHttpHandoff { handoff_id } => {
+                return Ok(self
+                    .commit_http_handoff(Uuid::parse_str(&handoff_id).map_err(message)?)
+                    .await);
+            }
+            CancelHttpHandoff {
+                handoff_id,
+                expires_at_ms,
+            } => {
+                return Ok(self.cancel_http_handoff(
+                    Uuid::parse_str(&handoff_id).map_err(message)?,
+                    expires_at_ms,
+                ));
             }
             ProbeMedia {
                 url,
@@ -4713,10 +4549,14 @@ async fn ensure_public_media_host(url: &Url, allow_loopback: bool) -> Result<()>
     let port = url
         .port_or_known_default()
         .ok_or("missing media URL port")?;
-    let mut addrs = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-        .await
-        .map_err(|error| format!("could not resolve media host: {error}"))?
-        .peekable();
+    let mut addrs = timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
+    )
+    .await
+    .map_err(|_| "Resolving the media host timed out".to_owned())?
+    .map_err(|error| format!("could not resolve media host: {error}"))?
+    .peekable();
     if addrs.peek().is_none() {
         return Err("media host resolved to no addresses".into());
     }
@@ -4724,33 +4564,6 @@ async fn ensure_public_media_host(url: &Url, allow_loopback: bool) -> Result<()>
         check_media_ip(addr.ip(), allow_loopback)?;
     }
     Ok(())
-}
-
-fn is_pure_playlist_url(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    let mut path = url.path_segments().into_iter().flatten();
-    let first = path.next();
-    let targets_video = url.query_pairs().any(|(key, _)| key == "v")
-        || (matches!(host, "youtu.be" | "www.youtu.be") && first.is_some_and(|id| !id.is_empty()))
-        || ((host == "youtube.com" || host.ends_with(".youtube.com"))
-            && matches!(first, Some("shorts" | "live" | "embed"))
-            && path.next().is_some_and(|id| !id.is_empty()));
-    !targets_video
-        && (url.path().trim_end_matches('/').ends_with("/playlist")
-            || url
-                .query_pairs()
-                .any(|(key, value)| key == "list" && !value.is_empty()))
-}
-
-fn playlist_ranges(items: &str) -> Result<Vec<std::ops::RangeInclusive<u32>>> {
-    validate_playlist_items(items).map_err(message)?;
-    items
-        .split(',')
-        .map(|part| {
-            let (first, last) = part.split_once('-').unwrap_or((part, part));
-            Ok(first.parse::<u32>().map_err(message)?..=last.parse::<u32>().map_err(message)?)
-        })
-        .collect()
 }
 
 fn sync_secret_flags(settings: &mut AppSettings, vault: &SecretVault) {
@@ -4915,7 +4728,14 @@ async fn expire_pending_downloads(state: Arc<AppState>, stop: watch::Receiver<bo
     let stopped = stopped_signal(stop);
     tokio::pin!(stopped);
     loop {
-        let next = state.pending_downloads.lock().unwrap().next_expiration();
+        let next = state
+            .pending_downloads
+            .lock()
+            .unwrap()
+            .next_expiration()
+            .into_iter()
+            .chain(state.handoffs.lock().unwrap().next_expiration())
+            .min();
         let deadline = async {
             if let Some(next) = next {
                 tokio::time::sleep_until(next).await;
@@ -4927,7 +4747,10 @@ async fn expire_pending_downloads(state: Arc<AppState>, stop: watch::Receiver<bo
             biased;
             _ = &mut stopped => return,
             _ = state.pending_changed.notified() => {},
-            _ = deadline => state.expire_pending_entries(),
+            _ = deadline => {
+                state.expire_pending_entries();
+                state.handoffs.lock().unwrap().expire(Instant::now());
+            },
         }
     }
 }
@@ -5474,7 +5297,9 @@ async fn run_rss_loop(state: Weak<AppState>, stop: watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{playlist::PlaylistSelection, *};
+
+    mod media_recovery;
     use sha2::Digest;
     use slipstream_torrent::TorrentAddOptions;
     use std::os::windows::fs::OpenOptionsExt;
@@ -5632,6 +5457,113 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_commit_survives_lost_reply_and_creates_one_transfer() {
+        let dir = TestDir::new();
+        let state = start_test_daemon(&dir.0).await;
+        let id = Uuid::new_v4();
+        let request = NativeBridgeRequest::PrepareHttpHandoff {
+            handoff_id: id.to_string(),
+            expires_at_ms: (Utc::now().timestamp_millis() + 60_000) as u64,
+            request: AddHttpDownloadRequest {
+                url: "https://example.test/archive.zip".into(),
+                start_paused: true,
+                ..Default::default()
+            },
+        };
+        for request in [request.clone(), request] {
+            assert!(matches!(
+                state.native_request(request).await.unwrap(),
+                NativeBridgeResponse::Ack { ok: true, .. }
+            ));
+        }
+        assert!(state.snapshot().await.transfers.is_empty());
+        let operations = state.operations.lock().await;
+        let mut first_reply = Box::pin(state.commit_http_handoff(id));
+        assert!(futures_util::poll!(first_reply.as_mut()).is_pending());
+        drop(first_reply);
+        drop(operations);
+        let (first, second) =
+            tokio::join!(state.commit_http_handoff(id), state.commit_http_handoff(id));
+        for reply in [first, second, state.commit_http_handoff(id).await] {
+            assert!(
+                matches!(reply, NativeBridgeResponse::TransferCreated { transfer_id } if transfer_id == id.to_string())
+            );
+        }
+        let transfers = state.snapshot().await.transfers;
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].id, id.to_string());
+        assert_eq!(transfers[0].status, TransferStatus::Paused);
+        state.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn picker_reconciles_stale_generation_and_retries_unaccepted_delivery() {
+        let mut picker = Picker {
+            generation: 2,
+            ready: true,
+            scheduled: true,
+            ..Picker::default()
+        };
+        picker.push(OpenPickerEvent {
+            url: Some("https://example.test/first".into()),
+            headers: HashMap::new(),
+        });
+        picker.push(OpenPickerEvent {
+            url: Some("https://example.test/second".into()),
+            headers: HashMap::new(),
+        });
+        picker.deliver(1, |_| panic!("stale generation delivered a picker"));
+        assert!(picker.scheduled);
+        picker.deliver(2, |_| false);
+        assert!(!picker.scheduled);
+        assert_eq!(picker.pending.len(), 2);
+        let mut urls = Vec::new();
+        picker.deliver(2, |event| {
+            urls.push(event.url.clone().unwrap());
+            true
+        });
+        assert_eq!(
+            urls,
+            ["https://example.test/first", "https://example.test/second"]
+        );
+        assert!(picker.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn daemon_recovers_corrupt_metadata_and_records_startup_notices() {
+        let dir = TestDir::new();
+        let files = [
+            DISMISSED_FILE,
+            TRANSFER_META_FILE,
+            "rss_seen.json",
+            "vault.dat",
+        ];
+        for file in files {
+            std::fs::write(dir.0.join(file), b"{").unwrap();
+        }
+        let state = start_test_daemon(&dir.0).await;
+        let notices = state.get_logs();
+        for file in files {
+            assert!(notices
+                .iter()
+                .any(|notice| notice.category == "startup" && notice.message.contains(file)));
+            let quarantines = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{file}.corrupt."))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(quarantines.len(), 1);
+            assert_eq!(std::fs::read(quarantines[0].path()).unwrap(), b"{");
+        }
+        state.shutdown().await.unwrap();
     }
 
     fn test_magnet(digit: char, start_paused: bool) -> AddTorrentRequest {
@@ -6114,7 +6046,7 @@ mod tests {
             .all(|snapshot| snapshot.status == TransferStatus::Paused
                 && Path::new(&snapshot.save_dir) == save_dir));
         assert!(snapshots.iter().any(|snapshot| snapshot.id == file_hash));
-        let stored: AppSettings = read_json(&dir.0.join(SETTINGS_FILE)).unwrap();
+        let stored: AppSettings = crate::settings::read_json(&dir.0.join(SETTINGS_FILE)).unwrap();
         assert!(stored.rss_feeds[0].last_checked_at.is_some());
         assert_eq!(stored.rss_feeds[0].last_error, None);
         assert_eq!(
@@ -6189,6 +6121,167 @@ mod tests {
             "normalize_audio": false
         }))
         .unwrap()
+    }
+
+    async fn use_media_fixture(state: &AppState, directory: &Path) {
+        let extractor = directory.join("yt-dlp.exe");
+        let status = tokio::process::Command::new(
+            std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()),
+        )
+        .args([
+            "--edition=2021",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/media/tests/fixtures/http_retry_tool.rs"
+            ),
+            "-o",
+        ])
+        .arg(&extractor)
+        .status()
+        .await
+        .unwrap();
+        assert!(status.success());
+        let ffmpeg = directory.join("ffmpeg.exe");
+        std::fs::copy(&extractor, &ffmpeg).unwrap();
+        std::fs::copy(&extractor, directory.join("ffprobe.exe")).unwrap();
+        let mut settings = state.settings();
+        settings.ytdlp_path = Some(extractor.to_str().unwrap().into());
+        settings.ffmpeg_path = Some(ffmpeg.to_str().unwrap().into());
+        settings.media_power.auto_update_helpers = false;
+        state.save_settings(settings).await.unwrap();
+    }
+
+    async fn wait_for_media_job(job: &MediaJob) -> TransferSnapshot {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let snapshot = job.snapshot();
+                if matches!(
+                    snapshot.status,
+                    TransferStatus::Completed | TransferStatus::Failed
+                ) {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("media job should reach a terminal state")
+    }
+
+    #[tokio::test]
+    async fn download_reuses_picker_probe_with_normalized_url_and_header_names() {
+        let temp = TestDir::new();
+        let state = start_test_daemon(&temp.0).await;
+        use_media_fixture(&state, &temp.0).await;
+        let url = "http://127.0.0.1:80/daemon-reuse";
+        let probe = state
+            .probe_media_with_headers(
+                url,
+                Some(false),
+                &HashMap::from([
+                    ("referer".into(), "http://127.0.0.1/watch".into()),
+                    ("Cookie".into(), "discarded".into()),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.source_url, "http://127.0.0.1/daemon-reuse");
+        let id = state
+            .add_media_download(AddMediaDownloadRequest {
+                url: probe.source_url,
+                headers: HashMap::from([("Referer".into(), "http://127.0.0.1/watch".into())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let snapshot = wait_for_media_job(&state.media_job(&id).unwrap()).await;
+        assert_eq!(
+            snapshot.status,
+            TransferStatus::Completed,
+            "{:?}",
+            snapshot.error_message
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("daemon-reuse")).unwrap(),
+            "probe\ndownload\n"
+        );
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn playlist_preserves_quality_and_advances_after_start_and_download_failures() {
+        let temp = TestDir::new();
+        let state = start_test_daemon(&temp.0).await;
+        use_media_fixture(&state, &temp.0).await;
+        state.settings.write().unwrap().max_concurrent_downloads = 0;
+        let request = AddMediaDownloadRequest {
+            url: "http://127.0.0.1/playlist".into(),
+            download_playlist: true,
+            max_height: Some(360),
+            ..Default::default()
+        };
+        let entries = [
+            "http://169.254.169.254/unsafe-entry",
+            "http://169.254.169.254/rejected-successor",
+            "http://127.0.0.1/daemon-entry-one",
+            "http://127.0.0.1/daemon-entry-failed",
+            "http://127.0.0.1/daemon-entry-two",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, url)| SelectedPlaylistEntry {
+            index: index as u32 + 1,
+            title: format!("Item {}", index + 1),
+            url: Some(url.into()),
+        })
+        .collect();
+        let first_id = state
+            .enqueue_playlist(
+                request,
+                ensure_safe_directory(&temp.0.join("Downloads")).unwrap(),
+                PlaylistSelection {
+                    entries,
+                    probe: None,
+                },
+            )
+            .await
+            .unwrap();
+        let playlist_id = state
+            .media_job(&first_id)
+            .unwrap()
+            .snapshot()
+            .playlist_id
+            .unwrap();
+        state.pause_playlist(&playlist_id).await.unwrap();
+        assert!(state.playlist_jobs(&playlist_id).unwrap().0);
+        assert!(state.media_queue.lock().unwrap().is_empty());
+        state.resume_playlist(&playlist_id).await.unwrap();
+        assert!(!state.playlist_jobs(&playlist_id).unwrap().0);
+        assert_eq!(state.media_queue.lock().unwrap().len(), 1);
+
+        let mut settings = state.settings();
+        settings.max_concurrent_downloads = 1;
+        state.save_settings(settings).await.unwrap();
+        let (_, jobs) = state.playlist_jobs(&playlist_id).unwrap();
+        assert_eq!(jobs.len(), 5);
+        for (index, (job, expected)) in jobs
+            .iter()
+            .zip([
+                TransferStatus::Failed,
+                TransferStatus::Failed,
+                TransferStatus::Completed,
+                TransferStatus::Failed,
+                TransferStatus::Completed,
+            ])
+            .enumerate()
+        {
+            assert_eq!(job.request().max_height, Some(360));
+            let snapshot = wait_for_media_job(job).await;
+            assert_eq!(snapshot.status, expected, "{:?}", snapshot.error_message);
+            assert_eq!(snapshot.playlist_index, Some(index as u32 + 1));
+            assert_eq!(snapshot.playlist_total, Some(5));
+        }
+        state.shutdown().await.unwrap();
     }
 
     #[tokio::test]

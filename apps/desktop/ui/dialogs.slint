@@ -62,6 +62,8 @@ export component AddDownloadOverlay inherits Rectangle {
     in property <string> probe-title: "";
     in property <string> probe-meta: "";
     in property <bool> is-playlist: false;
+    in property <bool> can-load-playlist: false;
+    in-out property <int> playlist-quality-index: 0;
     in property <int> playlist-count: 0;
     in property <int> playlist-selected-count: 0;
     in-out property <string> playlist-folder-name: "";
@@ -117,6 +119,7 @@ export component AddDownloadOverlay inherits Rectangle {
     callback close-requested();
     callback source-edited(string);
     callback probe-clicked();
+    callback load-playlist-clicked();
     callback cancel-torrent-preview-clicked();
     callback browse-torrent-clicked();
     callback torrent-preview-file-toggled(int);
@@ -207,6 +210,13 @@ export component AddDownloadOverlay inherits Rectangle {
                             enabled: !root.submitting;
                             clicked => { root.preview-zip(); }
                         }
+                        if root.active-tab == 0 && root.can-load-playlist && !root.has-probe : GhostButton {
+                            label: "Load Full Playlist";
+                            porcelain: true;
+                            btn-height: 31px;
+                            enabled: !root.probing && !root.submitting;
+                            clicked => { root.load-playlist-clicked(); }
+                        }
                         GhostButton {
                             label: root.is-torrent-input
                                 ? (root.torrent-preview-loading ? "Cancel inspection" : "Inspect")
@@ -280,15 +290,17 @@ export component AddDownloadOverlay inherits Rectangle {
                         width: 100%;
                         height: 100%;
                         content-width: self.visible-width;
-
-                    VerticalLayout {
+                        content-height: Math.max(self.visible-height, body-content.min-height);
+                        property <int> active-tab: root.active-tab;
+                        changed active-tab => { self.content-y = 0px; }
+                    body-content := VerticalLayout {
+                        padding-right: 12px;
                         alignment: root.active-tab == 4 ? stretch : start;
-                        min-height: root.active-tab == 4 ? body-scroll.visible-height : 0px;
                         spacing: 11px;
-                        padding-right: 4px;
 
                         if root.active-tab == 4 : VerticalLayout {
                             vertical-stretch: 1;
+                            min-height: body-scroll.visible-height;
                             spacing: 10px;
 
                             HorizontalLayout {
@@ -406,6 +418,12 @@ export component AddDownloadOverlay inherits Rectangle {
                                         overflow: elide;
                                     }
                                 }
+                                if root.active-tab == 0 && root.can-load-playlist && !root.is-playlist : GhostButton {
+                                    label: "Load Full Playlist";
+                                    porcelain: true;
+                                    enabled: !root.probing && !root.submitting;
+                                    clicked => { root.load-playlist-clicked(); }
+                                }
                             }
                         }
 
@@ -492,7 +510,10 @@ export component AddDownloadOverlay inherits Rectangle {
 
                                 ScrollView {
                                     vertical-stretch: 1;
-                                    VerticalLayout {
+                                    content-width: self.visible-width;
+                                    content-height: Math.max(self.visible-height, playlist-items-content.min-height);
+                                    playlist-items-content := VerticalLayout {
+                                        padding-right: 10px;
                                         spacing: 2px;
                                         for item in root.playlist-items : Rectangle {
                                             height: 26px;
@@ -647,7 +668,17 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
 
-                            if root.has-probe && root.format-options.length > 0 : VerticalLayout {
+                            if root.is-playlist : DialogField {
+                                label: "Playlist Quality";
+                                StyledSelect {
+                                    porcelain: true;
+                                    options: ["Best available", "2160p (4K)", "1440p", "1080p", "720p", "480p", "360p"];
+                                    current-index <=> root.playlist-quality-index;
+                                    current-value: self.options[root.playlist-quality-index];
+                                }
+                            }
+
+                            if root.has-probe && !root.is-playlist && root.format-options.length > 0 : VerticalLayout {
                                 spacing: 5px;
                                 Text {
                                     vertical-alignment: center;
@@ -875,10 +906,11 @@ export component AddDownloadOverlay inherits Rectangle {
                                         width: 100%;
                                         height: 100%;
                                         content-width: self.visible-width;
-                                        VerticalLayout {
+                                        content-height: Math.max(self.visible-height, torrent-preview-content.min-height);
+                                        torrent-preview-content := VerticalLayout {
+                                            padding-right: 10px;
                                             alignment: start;
                                             spacing: 2px;
-                                            padding-right: 4px;
                                             if root.torrent-preview-files.length == 0 : Text {
                                                 vertical-alignment: center;
                                                 text: "No files match this filter.";
@@ -1094,7 +1126,7 @@ export component AddDownloadOverlay inherits Rectangle {
                         has-icon: true;
                         porcelain: true;
                         enabled: !root.submitting && (root.active-tab == 4 ? root.batch-url-count > 0
-                            : !((root.active-tab == 3 || root.is-torrent-input) && root.torrent-preview-loading));
+                            : !root.probing && !((root.active-tab == 3 || root.is-torrent-input) && root.torrent-preview-loading));
                         clicked => { root.submit-clicked(); }
                     }
                 }
@@ -1223,7 +1255,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <[BrowserCardModel]> browsers: [];
     in property <string> browser-notice: "";
     in property <string> browser-error: "";
-    in property <string> about-version: "4.0.1";
+    in property <string> about-version: "4.0.2";
     in property <bool> update-checking: false;
     in property <bool> update-installing: false;
     in property <bool> update-available: false;
@@ -1403,11 +1435,11 @@ export component SettingsOverlay inherits Rectangle {
                 settings-scroll := ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
-
-                    VerticalLayout {
+                    content-height: Math.max(self.visible-height, settings-content.min-height);
+                    settings-content := VerticalLayout {
+                        padding-right: 12px;
                         alignment: start;
                         spacing: 12px;
-                        padding-right: 6px;
 
                         if root.active-tab == 4 : PowerSettingsPanel {
                             helper-auto <=> root.helper-auto;
@@ -2679,7 +2711,9 @@ export component SiteGrabberOverlay inherits Rectangle {
                     clip: true;
                     ScrollView {
                         content-width: self.visible-width;
-                        VerticalLayout {
+                        content-height: Math.max(self.visible-height, grabber-content.min-height);
+                        grabber-content := VerticalLayout {
+                            padding-right: 12px;
                             alignment: start;
                             padding: 6px;
                             spacing: 4px;
@@ -2792,10 +2826,11 @@ export component CreateTorrentOverlay inherits Rectangle {
                 ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
-                    VerticalLayout {
+                    content-height: Math.max(self.visible-height, create-torrent-content.min-height);
+                    create-torrent-content := VerticalLayout {
+                        padding-right: 12px;
                         alignment: start;
                         spacing: 10px;
-                        padding-right: 6px;
                         DialogField {
                             label: "Source file or folder";
                             HorizontalLayout {
@@ -2842,6 +2877,7 @@ export component CreateTorrentOverlay inherits Rectangle {
                                         color: Theme.text-3;
                                     }
                                     trackers-input := TextInput {
+                                        width: parent.visible-width - 10px;
                                         text <=> root.trackers-text;
                                         read-only: root.creating;
                                         single-line: false;
@@ -2955,7 +2991,10 @@ export component CommandPaletteOverlay inherits Rectangle {
 
                 ScrollView {
                     vertical-stretch: 1;
-                    VerticalLayout {
+                    content-width: self.visible-width;
+                    content-height: Math.max(self.visible-height, palette-content.min-height);
+                    palette-content := VerticalLayout {
+                        padding-right: 10px;
                         spacing: 3px;
                         for act[idx] in root.actions : Rectangle {
                             height: 34px;

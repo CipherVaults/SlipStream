@@ -1284,21 +1284,28 @@ async fn refresh_failed_url_preserves_bytes_and_sends_new_credentials() {
         .unwrap();
     let before = failed(&engine, &id).await;
     assert_eq!(before.downloaded_bytes, 128 * KIB as u64);
-    engine
-        .refresh_download_address(RefreshDownloadUrlRequest {
-            transfer_id: id.clone(),
-            new_url: server.url("/fresh"),
-            headers: [("Authorization".into(), "Bearer updated".into())].into(),
-            referrer: Some("https://example.com/source".into()),
-        })
-        .await
-        .unwrap();
+    let refresh = || RefreshDownloadUrlRequest {
+        transfer_id: id.clone(),
+        new_url: server.url("/fresh"),
+        headers: [("Authorization".into(), "Bearer updated".into())].into(),
+        referrer: Some("https://example.com/source".into()),
+    };
+    engine.refresh_download_address(refresh()).await.unwrap();
     let refreshed = engine.snapshot(&id).unwrap();
     assert_eq!(refreshed.status, TransferStatus::Paused);
     assert_eq!(refreshed.downloaded_bytes, before.downloaded_bytes);
     assert_eq!(refreshed.segments[0].end_byte, before.segments[0].end_byte);
     engine.shutdown().await.unwrap();
     let engine = DownloadEngine::new(config).await.unwrap();
+    if Database::probe_request_protection().is_err() {
+        assert!(engine
+            .resume_transfer(&id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Refresh"));
+        engine.refresh_download_address(refresh()).await.unwrap();
+    }
     engine.resume_transfer(&id).await.unwrap();
     completed(&engine, &id).await;
     for req in server.requests().iter().filter(|req| req.path == "/fresh") {

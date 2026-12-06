@@ -8,6 +8,126 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn falls_back_before_bytes_on_expiry_stream_error_and_extractor_failure() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tool = RetryTool::build().await;
+    let tools = MediaToolchain::discover(ToolchainConfig {
+        ytdlp_path: Some(tool.executable()),
+        ffmpeg_path: Some(tool.executable()),
+        ffprobe_path: Some(tool.executable()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let root = fs::canonicalize(&tool.root).await.unwrap();
+    let pipeline = MediaPipeline::new(tools, root.join("downloads"));
+    for (case, status, hits) in [
+        ("direct-fallback-403", "403 Forbidden", 2),
+        ("direct-fallback-410", "410 Gone", 2),
+        ("direct-fallback-stream", "503 Unavailable", 1),
+        ("direct-fallback-refresh-timeout", "403 Forbidden", 1),
+        ("direct-fallback-extract-timeout", "503 Unavailable", 0),
+        ("direct-fallback-extract-error", "503 Unavailable", 0),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/stream", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                write.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let source = format!("https://example.com/{case}");
+        let info = json!({
+            "id": "video", "title": "Fixture", "format_id": "18", "height": 360,
+            "url": url, "ext": "mp4", "protocol": "http", "vcodec": "avc1", "acodec": "aac",
+        })
+        .to_string();
+        fs::write(root.join("direct-info.json"), &info)
+            .await
+            .unwrap();
+        let probe = parse_ytdlp_probe_json(&info, &source).unwrap();
+        let request = AddMediaDownloadRequest {
+            url: source,
+            ..Default::default()
+        };
+        let stage = Stage::create(&root).await.unwrap();
+        let direct = DirectJob {
+            request: &request,
+            options: &DownloadOptions::default(),
+            probe: &probe,
+            probe_options: &ProbeOptions::default(),
+            binary: pipeline.tools.ytdlp().unwrap(),
+            runtime: None,
+            extract_timeout: Duration::from_secs(2),
+            stage: &stage,
+            preset: None,
+            clip: None,
+            cover_art: false,
+            filename: None,
+            progress: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(6),
+            direct.run_with_downloader(
+                &pipeline,
+                &StreamDownloader::with_loopback(None, true).unwrap(),
+            ),
+        )
+        .await;
+        server.abort();
+        assert!(result.expect(case).expect(case).is_none(), "{case}");
+        assert_eq!(requests.load(Ordering::SeqCst), hits, "{case}");
+    }
+
+    let source = "https://example.com/direct-fallback-pipeline";
+    let info = fs::read_to_string(root.join("direct-info.json"))
+        .await
+        .unwrap();
+    let (progress, mut events) = tokio::sync::mpsc::channel(16);
+    let paths = pipeline
+        .download(
+            &AddMediaDownloadRequest {
+                url: source.into(),
+                ..Default::default()
+            },
+            &DownloadOptions {
+                pre_probe: Some(parse_ytdlp_probe_json(&info, source).unwrap()),
+                skip_download_mark: true,
+                ..Default::default()
+            },
+            Some(&progress),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&paths[0]).await.unwrap(),
+        "fixture output"
+    );
+    assert!(matches!(events.try_recv(), Ok(MediaProgressEvent::Probing)));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(MediaProgressEvent::Probed { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(MediaProgressEvent::Phase(MediaPhase::Connecting))
+    ));
+}
+
+#[tokio::test]
 async fn rust_downloads_then_ffmpeg_muxes_and_trims_with_subtitles_cover_and_chapters() {
     let tool = RetryTool::build().await;
     let tools = match MediaToolchain::discover(ToolchainConfig {
@@ -140,6 +260,7 @@ async fn rust_downloads_then_ffmpeg_muxes_and_trims_with_subtitles_cover_and_cha
         probe_options: &ProbeOptions::default(),
         binary: pipeline.tools.ytdlp().unwrap(),
         runtime: None,
+        extract_timeout: Duration::from_secs(35),
         stage: &stage,
         preset: None,
         clip: Some((0.75, 2.25)),

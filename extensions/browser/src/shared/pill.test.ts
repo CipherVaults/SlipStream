@@ -150,7 +150,8 @@ describe("floating media pill", () => {
     expect(items().map((item) => item.dataset.action)).toEqual([
       "format:313+bestaudio", "mp3_320", "flac", "playlist", "picker", "links", "mute",
     ]);
-    expect(items()[0].querySelector("span")?.textContent).toBe("390 MB");
+    expect(items()[0].querySelector(".label")?.textContent).toBe("1080p60 · H.264 · MP4");
+    expect(items()[0].querySelector(".detail")?.textContent).toBe("390 MB");
     expect(items()[3].textContent).toBe("Download Playlist…");
     for (const item of items()) {
       press(pill, pill.toggle);
@@ -160,6 +161,28 @@ describe("floating media pill", () => {
       expect(pill.menu.hidden).toBe(true);
     }
     expect(pill.send.mock.calls.map(([action]) => action)).toEqual(items().map((item) => item.dataset.action));
+    pill.destroy();
+  });
+
+  it("keeps every classic action accessible while loading and reserves room for file sizes", () => {
+    vi.useFakeTimers();
+    const pill = mount({ isPlaylist: true, onOpen: () => pill.setLoading(true) });
+    const status = pill.menu.querySelector<HTMLElement>('[role="status"]')!;
+    expect(status.hidden).toBe(true);
+    press(pill, pill.toggle);
+    vi.runAllTimers();
+    expect(status.hidden).toBe(false);
+    expect(pill.menu.firstElementChild).toBe(status);
+    expect(status.textContent).toBe("Loading qualities…");
+    expect([...pill.menu.querySelectorAll("button")].map((button) => button.dataset.action))
+      .toEqual(["4k", "1080p", "mp3_320", "flac", "playlist", "picker", "links", "mute"]);
+    pill.updateFormats([{ id: "format:313", label: "2160p60 · VP9 · WebM", sub: "1.02 GB" }], true);
+    pill.setLoading(false);
+    expect(status.hidden).toBe(true);
+    expect(pill.menu.querySelector(".detail")?.textContent).toBe("1.02 GB");
+    expect(pillCss).toContain("max-width: min(340px, var(--menu-width, 340px))");
+    expect(pillCss).toMatch(/\.label\s*\{[^}]*text-overflow: ellipsis/u);
+    expect(pillCss).toMatch(/\.detail\s*\{[^}]*flex: none;[^}]*white-space: nowrap/u);
     pill.destroy();
   });
 

@@ -5,17 +5,18 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
+    time::Duration,
 };
 
 use slipstream_protocol::{
     safe_join_under, sanitize_filename, sanitize_title_to_filename, validate_http_url,
     validate_safe_filename_component, AddMediaDownloadRequest, AudioPreset, MediaContainer,
-    MediaProbeResult, TransferStatus,
+    MediaPhase, MediaProbeResult, TransferStatus,
 };
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt},
-    sync::mpsc::Sender,
+    sync::{mpsc::Sender, Notify},
 };
 use uuid::Uuid;
 
@@ -28,13 +29,14 @@ use crate::{
         validate_subtitle_language, DOWNLOAD_PROGRESS_PREFIX,
     },
     motw::{is_regular_file, is_reparse_point, write_mark_of_the_web},
-    toolchain::{command, spawn_sidecar, ResolvedBinary},
+    toolchain::{command, spawn_sidecar, ExtractionRuntime, ResolvedBinary},
     BuildFfmpegArgs, BuildYtDlpArgs, MediaError, MediaToolchain, ProbeOptions,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaProgressEvent {
     Probing,
+    Phase(MediaPhase),
     Probed {
         title: String,
         is_playlist: bool,
@@ -61,7 +63,12 @@ pub enum MediaProgressEvent {
 impl MediaProgressEvent {
     pub fn transfer_status(&self) -> TransferStatus {
         match self {
-            Self::Probing | Self::Probed { .. } => TransferStatus::Probing,
+            Self::Probing
+            | Self::Probed { .. }
+            | Self::Phase(MediaPhase::Probing | MediaPhase::Connecting) => TransferStatus::Probing,
+            Self::Phase(MediaPhase::Merging | MediaPhase::Verifying) => TransferStatus::Remuxing,
+            Self::Phase(MediaPhase::Completed) => TransferStatus::Completed,
+            Self::Phase(_) => TransferStatus::Active,
             Self::Downloading(_)
             | Self::DirectDownloading(_)
             | Self::PlaylistDownloading { .. } => TransferStatus::Active,
@@ -90,7 +97,7 @@ impl DownloadProgress {
     pub fn percent(&self) -> Option<f32> {
         let total = self.total_bytes.filter(|&bytes| bytes > 0)?;
         let pct = (self.downloaded_bytes as f64 / total as f64) * 100.0;
-        Some(pct.clamp(0.0, 100.0) as f32)
+        Some(pct.clamp(0.0, 99.0) as f32)
     }
 }
 
@@ -157,14 +164,14 @@ pub struct FfmpegProgress {
 impl FfmpegProgress {
     pub fn percent(&self, total_duration_micros: u64) -> Option<f32> {
         if self.finished {
-            return Some(100.0);
+            return Some(99.0);
         }
         if total_duration_micros == 0 {
             return None;
         }
         let elapsed = self.out_time_micros?;
         let pct = (elapsed as f64 / total_duration_micros as f64) * 100.0;
-        Some(pct.clamp(0.0, 100.0) as f32)
+        Some(pct.clamp(0.0, 99.0) as f32)
     }
 }
 
@@ -504,11 +511,6 @@ impl MediaPipeline {
         let binary = self.tools.require_ytdlp()?;
         let preset = download_audio_preset(request)?;
         let youtube = crate::args::is_youtube_url(&request.url);
-        let (runtime, _node) = if youtube {
-            self.tools.js_runtime(true).await
-        } else {
-            (None, None)
-        };
         let filename = prevalidate_download_filename(
             request.filename.as_deref(),
             preset,
@@ -531,9 +533,6 @@ impl MediaPipeline {
                 &request.url,
                 &request.headers,
             ))?;
-        if let Some(runtime) = &runtime {
-            builder = builder.js_runtime(runtime)?;
-        }
         if !playlist {
             builder = builder.track_stream_progress();
         }
@@ -602,11 +601,9 @@ impl MediaPipeline {
         if cover_art {
             builder = builder.write_thumbnail().convert_thumbnail_to_png();
         }
-        let fallback_builder =
-            (!playlist && request.format_id.is_some() && request.audio_language.is_none())
-                .then(|| builder.clone());
+        let fallback_builder = (!playlist && !request.strict_format && request.format_id.is_some())
+            .then(|| builder.clone());
         builder = select_format(builder, request, playlist, preset)?;
-        let args = builder.clone().build(&request.url)?;
 
         let save_dir = request
             .save_dir
@@ -616,6 +613,7 @@ impl MediaPipeline {
         let save_dir = canonical_save_dir(save_dir, self.create_save_dir).await?;
         let stage = Stage::create(&save_dir).await?;
         emit(progress, MediaProgressEvent::Probing).await;
+        let mut runtime = self.tools.extraction_runtime(&request.url).await?;
         let probe_options = ProbeOptions {
             playlist,
             cache_dir: options.cache_dir.clone(),
@@ -629,13 +627,8 @@ impl MediaPipeline {
         }) {
             Some(probe) => probe.clone(),
             None => {
-                crate::probe::probe_with_runtime(
-                    binary,
-                    &request.url,
-                    &probe_options,
-                    runtime.as_ref(),
-                )
-                .await?
+                crate::probe::probe_with_runtime(binary, &request.url, &probe_options, &mut runtime)
+                    .await?
             }
         };
         validate_probe_matches_mode(playlist, &probe, &request.url)?;
@@ -664,7 +657,11 @@ impl MediaPipeline {
                 probe: &probe,
                 probe_options: &probe_options,
                 binary,
-                runtime: runtime.as_ref(),
+                runtime: runtime.selected(),
+                extract_timeout: runtime
+                    .startup_timeout()
+                    .unwrap_or(Duration::from_secs(30))
+                    .min(Duration::from_secs(30)),
                 stage: &stage,
                 preset,
                 clip,
@@ -676,22 +673,46 @@ impl MediaPipeline {
                 return Ok(outcome);
             }
         }
-        emit(
+        emit(progress, MediaProgressEvent::Phase(MediaPhase::Connecting)).await;
+        let mut used_ipv4 = false;
+        let mut download = match run_ytdlp_download(
+            binary,
+            &builder,
+            &request.url,
+            &stage,
             progress,
-            MediaProgressEvent::Downloading(DownloadProgress::default()),
+            &mut runtime,
         )
-        .await;
-        let mut download =
-            match run_streaming(binary, "yt-dlp", &args, Some(&stage.path), progress).await {
-                Err(err) if !playlist && is_http_403_error(&err) => {
-                    stage.clear_failed_attempt().await?;
-                    let args = builder.force_ipv4().build(&request.url)?;
-                    run_streaming(binary, "yt-dlp", &args, Some(&stage.path), progress).await
-                }
-                result => result,
-            };
+        .await
+        {
+            Err(err) if !playlist && is_http_403_error(&err) => {
+                used_ipv4 = true;
+                emit(
+                    progress,
+                    MediaProgressEvent::Phase(MediaPhase::RetryingIpv4),
+                )
+                .await;
+                // Same selector and output template. The sidecar resumes compatible part files.
+                run_ytdlp_download(
+                    binary,
+                    &builder.force_ipv4(),
+                    &request.url,
+                    &stage,
+                    progress,
+                    &mut runtime,
+                )
+                .await
+            }
+            result => result,
+        };
+        let mut fallback_notice = None;
         if let (Err(err), Some(fallback_builder)) = (&download, fallback_builder) {
-            if is_format_unavailable_error(err) || is_http_403_error(err) {
+            if is_format_unavailable_error(err) {
+                emit(
+                    progress,
+                    MediaProgressEvent::Phase(MediaPhase::RetryingFormat),
+                )
+                .await;
                 stage.clear_failed_attempt().await?;
                 let fallback_format = if preset.is_some() {
                     "bestaudio/best"
@@ -700,26 +721,40 @@ impl MediaPipeline {
                 };
                 tracing::warn!(
                     requested_format = ?request.format_id,
-                    fallback_format,
                     "retrying single-video download with fallback format"
                 );
-                let mut fallback_builder = fallback_builder.format(fallback_format)?;
-                if is_http_403_error(err) {
-                    fallback_builder = fallback_builder.force_ipv4();
+                let fallback_builder = if let Some(language) = &request.audio_language {
+                    fallback_builder.audio_language(
+                        language,
+                        None,
+                        preset.is_some(),
+                        request.max_height,
+                    )?
+                } else {
+                    fallback_builder.format(fallback_format)?
+                };
+                let fallback_builder = if used_ipv4 {
+                    fallback_builder.force_ipv4()
+                } else {
+                    fallback_builder
+                };
+                if let Some(id) = &request.format_id {
+                    fallback_notice = Some(format!("Requested format {id} was unavailable. Downloaded fallback quality instead."));
                 }
-                let fallback_args = fallback_builder.build(&request.url)?;
-                download = run_streaming(
+                download = run_ytdlp_download(
                     binary,
-                    "yt-dlp",
-                    &fallback_args,
-                    Some(&stage.path),
+                    &fallback_builder,
+                    &request.url,
+                    &stage,
                     progress,
+                    &mut runtime,
                 )
                 .await;
             }
         }
-        let download = download
-            .map_err(|error| crate::probe::runtime_diagnostic(error, youtube && runtime.is_none()));
+        let download = download.map_err(|error| {
+            crate::probe::runtime_diagnostic(error, youtube && runtime.selected().is_none())
+        });
         let download = match download {
             Err(MediaError::ToolFailed { status, .. })
                 if playlist && matches!(status.code(), Some(1 | 101)) =>
@@ -739,8 +774,11 @@ impl MediaPipeline {
             items => items?,
         };
         let download_failed = download.is_err();
-        if let Err(error) = download {
-            tracing::warn!(%error, items = media.len(), "continuing with downloaded playlist items");
+        if download.is_err() {
+            tracing::warn!(
+                items = media.len(),
+                "continuing with downloaded playlist items"
+            );
         }
         let media_count = media
             .keys()
@@ -856,7 +894,7 @@ impl MediaPipeline {
                         Conversion::Remux(MediaContainer::Mp4 | MediaContainer::Webm)
                     )
                 {
-                    tracing::warn!(error = %result.unwrap_err(), index, "retrying implicit remux as MKV");
+                    tracing::warn!(index, "retrying implicit remux as MKV");
                     output.set_extension("mkv");
                     result = self
                         .convert(
@@ -870,7 +908,7 @@ impl MediaPipeline {
                 }
                 if let Err(error) = result {
                     if playlist && matches!(error, MediaError::ToolFailed { .. }) {
-                        tracing::warn!(%error, index, "skipping playlist item after conversion failure");
+                        tracing::warn!(index, "skipping playlist item after conversion failure");
                         first_processing_error.get_or_insert(error);
                         continue;
                     }
@@ -919,6 +957,7 @@ impl MediaPipeline {
         if ready.is_empty() {
             return Err(first_processing_error.unwrap_or(MediaError::NoMedia));
         }
+        emit(progress, MediaProgressEvent::Phase(MediaPhase::Verifying)).await;
         let paths = stage
             .publish(
                 &ready,
@@ -939,7 +978,7 @@ impl MediaPipeline {
                 missing_subtitles,
             )
         } else {
-            None
+            fallback_notice
         };
         Ok(DownloadOutcome {
             paths,
@@ -1511,6 +1550,17 @@ fn select_format(
     playlist: bool,
     preset: Option<AudioPreset>,
 ) -> Result<BuildYtDlpArgs, MediaError> {
+    if request.strict_format
+        && request
+            .format_id
+            .as_deref()
+            .is_some_and(|id| id.contains('/'))
+    {
+        return Err(MediaError::argument(
+            "strict format ID",
+            "alternate selectors are unsupported",
+        ));
+    }
     if let Some(language) = &request.audio_language {
         builder = builder.audio_language(
             language,
@@ -1667,6 +1717,67 @@ async fn run_streaming(
     cwd: Option<&Path>,
     progress: Option<&Sender<MediaProgressEvent>>,
 ) -> Result<(), MediaError> {
+    run_streaming_with_startup_timeout(binary, tool, args, cwd, progress, None).await
+}
+
+async fn run_ytdlp_download(
+    binary: &ResolvedBinary,
+    builder: &BuildYtDlpArgs,
+    url: &str,
+    stage: &Stage,
+    progress: Option<&Sender<MediaProgressEvent>>,
+    runtime: &mut ExtractionRuntime<'_>,
+) -> Result<(), MediaError> {
+    let run = |runtime: &ExtractionRuntime<'_>| {
+        let builder = builder.clone();
+        let builder = match runtime.selected() {
+            Some(runtime) => builder.js_runtime(runtime),
+            None => Ok(builder),
+        };
+        let startup_timeout = runtime.startup_timeout();
+        async move {
+            let args = builder?.build(url)?;
+            run_streaming_with_startup_timeout(
+                binary,
+                "yt-dlp",
+                &args,
+                Some(&stage.path),
+                progress,
+                startup_timeout,
+            )
+            .await
+        }
+    };
+    let mut result = run(runtime).await;
+    if runtime.needs_fallback()
+        && result
+            .as_ref()
+            .is_err_and(crate::jsruntime::is_runtime_error)
+    {
+        match stage.downloaded_items().await {
+            Ok(_) => {}
+            Err(MediaError::NoMedia) => {
+                if runtime.enable_fallback().await {
+                    result = run(runtime).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Err(error) = &result {
+        runtime.record_failure(error);
+    }
+    result
+}
+
+async fn run_streaming_with_startup_timeout(
+    binary: &ResolvedBinary,
+    tool: &'static str,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    progress: Option<&Sender<MediaProgressEvent>>,
+    startup_timeout: Option<Duration>,
+) -> Result<(), MediaError> {
     let mut cmd = command(&binary.path, tool);
     cmd.args(args);
     if let Some(cwd) = cwd {
@@ -1677,27 +1788,105 @@ async fn run_streaming(
     let stdout = child.child.stdout.take().expect("stdout is piped");
     let stderr = child.child.stderr.take().expect("stderr is piped");
     let mut parser = FfmpegProgressParser::default();
-    let (_, stderr, status) = tokio::try_join!(
-        read_progress(stdout, false, |line| {
-            let event = if tool == "yt-dlp" {
-                parse_ytdlp_progress_event(line)
-            } else {
-                parser.push_line(line).map(MediaProgressEvent::Remuxing)
-            };
-            send_sample(progress, event);
-        }),
-        read_progress(stderr, true, |line| {
-            if tool == "yt-dlp" {
-                send_sample(progress, parse_ytdlp_progress_event(line));
+    let updated = Notify::new();
+    let receiving = std::sync::atomic::AtomicBool::new(false);
+    let merging = std::sync::atomic::AtomicBool::new(tool != "yt-dlp");
+    let last = std::sync::Mutex::new((0u64, 0u64, None));
+    use std::sync::atomic::Ordering::Relaxed;
+    let report = |event| {
+        let mut last = last.lock().unwrap();
+        let (last_bytes, last_time, last_download) = &mut *last;
+        let advanced = match &event {
+            Some(
+                MediaProgressEvent::Downloading(sample)
+                | MediaProgressEvent::PlaylistDownloading {
+                    progress: sample, ..
+                },
+            ) => {
+                let download = match &event {
+                    Some(MediaProgressEvent::PlaylistDownloading {
+                        playlist_index,
+                        format_id,
+                        ..
+                    }) => Some((*playlist_index, format_id.clone())),
+                    _ => None,
+                };
+                if std::mem::replace(last_download, download.clone()) != download {
+                    *last_bytes = 0;
+                }
+                merging.store(false, Relaxed);
+                let bytes = sample.downloaded_bytes;
+                let advanced = bytes > *last_bytes;
+                if advanced {
+                    *last_bytes = bytes;
+                    receiving.store(true, Relaxed);
+                }
+                advanced
             }
-        }),
-        child.wait(),
-    )
-    .map_err(|err| MediaError::io("stream sidecar output", &binary.path, err))?;
+            Some(MediaProgressEvent::Phase(MediaPhase::Merging)) => !merging.swap(true, Relaxed),
+            Some(MediaProgressEvent::Remuxing(sample)) => {
+                let time = sample.out_time_micros.unwrap_or(0);
+                let bytes = sample.total_bytes.unwrap_or(0);
+                let advanced = time > *last_time || bytes > *last_bytes;
+                *last_time = (*last_time).max(time);
+                *last_bytes = (*last_bytes).max(bytes);
+                advanced
+            }
+            _ => false,
+        };
+        if advanced {
+            updated.notify_one();
+        }
+        send_sample(progress, event);
+    };
+    let running = async {
+        tokio::try_join!(
+            read_progress(stdout, false, |line| {
+                let event = if tool == "yt-dlp" {
+                    parse_sidecar_progress(line)
+                } else {
+                    parser.push_line(line).map(MediaProgressEvent::Remuxing)
+                };
+                report(event);
+            }),
+            read_progress(stderr, true, |line| {
+                if tool == "yt-dlp" {
+                    report(parse_sidecar_progress(line));
+                }
+            }),
+            child.wait(),
+        )
+    };
+    tokio::pin!(running);
+    let result = loop {
+        let timeout = if merging.load(Relaxed) {
+            Duration::from_secs(180)
+        } else if receiving.load(Relaxed) {
+            Duration::from_secs(90)
+        } else {
+            startup_timeout.unwrap_or(Duration::from_secs(45))
+        };
+        tokio::select! {
+            biased;
+            result = &mut running => break result,
+            () = updated.notified() => {},
+            () = tokio::time::sleep(timeout) => return Err(MediaError::Timeout { tool, timeout }),
+        }
+    };
+    let (_, stderr, status) =
+        result.map_err(|err| MediaError::io("stream sidecar output", &binary.path, err))?;
     if status.success() {
         Ok(())
     } else {
         Err(MediaError::tool_failed(tool, status, stderr))
+    }
+}
+
+fn parse_sidecar_progress(line: &str) -> Option<MediaProgressEvent> {
+    if line.starts_with("SLIPSTREAM_POSTPROCESS:") {
+        Some(MediaProgressEvent::Phase(MediaPhase::Merging))
+    } else {
+        parse_ytdlp_progress_event(line)
     }
 }
 
@@ -2257,7 +2446,177 @@ mod tests {
     use crate::{parse_ytdlp_probe_json, test_support::RetryTool, ToolchainConfig};
 
     #[tokio::test]
-    async fn single_video_retries_with_clean_staging_and_uses_youtube_agent() {
+    async fn download_retries_only_when_the_default_extractor_needs_javascript() {
+        let tool = RetryTool::build().await;
+        let node = tool.runtime_dir("node", "v24.0.0");
+        let binary = ResolvedBinary {
+            path: tool.executable(),
+            version: "fixture".into(),
+            sha256: String::new(),
+        };
+        let root = fs::canonicalize(&tool.root).await.unwrap();
+        for (case, expected) in [
+            ("runtime-fast", "default\n"),
+            ("runtime-download", "default\nnode\n"),
+        ] {
+            let url = format!("https://www.youtube.com/{case}");
+            let stage = Stage::create(&root).await.unwrap();
+            let mut runtime =
+                ExtractionRuntime::with_directories(true, None, None, false, vec![node.clone()])
+                    .await
+                    .unwrap();
+            run_ytdlp_download(
+                &binary,
+                &BuildYtDlpArgs::download(false),
+                &url,
+                &stage,
+                None,
+                &mut runtime,
+            )
+            .await
+            .unwrap();
+            assert_eq!(tool.attempts(case), expected);
+            assert_eq!(stage.downloaded_items().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn playlist_pipeline_passes_the_height_cap_and_publishes_both_selected_items() {
+        let tool = RetryTool::build().await;
+        let tools = MediaToolchain::discover(ToolchainConfig {
+            ytdlp_path: Some(tool.executable()),
+            ffmpeg_path: Some(tool.executable()),
+            ffprobe_path: Some(tool.executable()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let url = "https://example.com/playlist-cap-fixture";
+        let probe = parse_ytdlp_probe_json(
+            r#"{"title":"Playlist","entries":[{"title":"One"},{"title":"Two"},{"title":"Three"}]}"#,
+            url,
+        )
+        .unwrap();
+        let pipeline = MediaPipeline::new(tools, tool.root.join("downloads"));
+        let paths = pipeline
+            .download(
+                &AddMediaDownloadRequest {
+                    url: url.into(),
+                    download_playlist: true,
+                    playlist_items: Some("1-2".into()),
+                    max_height: Some(360),
+                    ..Default::default()
+                },
+                &DownloadOptions {
+                    pre_probe: Some(probe),
+                    skip_download_mark: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(fs::read_to_string(&paths[0]).await.unwrap(), "item one");
+        assert_eq!(fs::read_to_string(&paths[1]).await.unwrap(), "item two");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live YouTube access and locally installed media helpers"]
+    async fn live_youtube_video_and_two_playlist_items_at_360p() {
+        let bin = std::env::var_os("SLIPSTREAM_SMOKE_BIN_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|directory| PathBuf::from(directory).join("SlipStream").join("bin"))
+            });
+        let installed = |name: &str| {
+            bin.as_ref()
+                .map(|bin| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+                .filter(|path| path.is_file())
+        };
+        let media_tools = MediaToolchain::discover(ToolchainConfig {
+            ytdlp_path: installed("yt-dlp"),
+            ffmpeg_path: installed("ffmpeg"),
+            ffprobe_path: installed("ffprobe"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ffprobe = media_tools.ffprobe().cloned().expect("FFprobe is required");
+        let temp = fs::canonicalize(std::env::temp_dir()).await.unwrap();
+        let work = Stage::create(&temp).await.unwrap();
+        let pipeline = MediaPipeline::new(media_tools, &work.path);
+        let playlist = std::env::var("SLIPSTREAM_SMOKE_PLAYLIST_URL").unwrap_or_else(|_| {
+            "https://www.youtube.com/playlist?list=UUz75RVbH8q2jdBJ4SnwuZZQ".into()
+        });
+        for (url, items, expected) in [
+            ("https://www.youtube.com/watch?v=jNQXAC9IVRw", None, 1),
+            (playlist.as_str(), Some("1-2"), 2),
+        ] {
+            let files = tokio::time::timeout(
+                Duration::from_secs(240),
+                pipeline.download(
+                    &AddMediaDownloadRequest {
+                        url: url.into(),
+                        download_playlist: items.is_some(),
+                        playlist_items: items.map(str::to_owned),
+                        max_height: Some(360),
+                        target_container: Some(MediaContainer::Mp4),
+                        ..Default::default()
+                    },
+                    &DownloadOptions {
+                        cache_dir: Some(work.path.join("cache")),
+                        skip_download_mark: true,
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("live download exceeded four minutes")
+            .unwrap();
+            assert_eq!(files.len(), expected);
+            for file in files {
+                assert!(fs::metadata(&file).await.unwrap().len() > 0);
+                let mut cmd = command(&ffprobe.path, "ffprobe");
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=height",
+                    "-of",
+                    "csv=p=0",
+                    "--",
+                ])
+                .arg(sidecar_path(&file).unwrap());
+                let output = crate::toolchain::capture(
+                    cmd,
+                    &ffprobe.path,
+                    "ffprobe",
+                    Duration::from_secs(15),
+                    4096,
+                )
+                .await
+                .unwrap();
+                let height: u32 = std::str::from_utf8(&output)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(
+                    (1..=360).contains(&height),
+                    "{} is {height}p",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_preserves_staging_and_format_fallback_cleans_and_discloses_quality() {
         let tool = RetryTool::build().await;
         let tools = MediaToolchain::discover(ToolchainConfig {
             ytdlp_path: Some(tool.executable()),
@@ -2273,6 +2632,7 @@ mod tests {
             ("download-playlist", Some("403: Forbidden")),
             ("download-partial", None),
             ("download-fallback", None),
+            ("download-strict", Some("Requested format is not available")),
             ("download-youtube", None),
             ("download-non-403", Some("HTTP Error 404")),
         ] {
@@ -2303,14 +2663,17 @@ mod tests {
                     .headers
                     .insert("user-agent".into(), "Fixture browser".into());
             }
-            if case == "download-fallback" {
+            if matches!(case, "download-fallback" | "download-strict") {
                 request.format_id = Some("137+140".into());
+                request.strict_format = case == "download-strict";
             }
             let options = DownloadOptions {
                 pre_probe: Some(parse_ytdlp_probe_json(probe_json, &request.url).unwrap()),
                 ..DownloadOptions::default()
             };
-            let result = pipeline.download(&request, &options, None).await;
+            let result = pipeline
+                .download_with_summary(&request, &options, None)
+                .await;
             if let Some(expected_stderr) = expected_stderr {
                 assert!(
                     matches!(
@@ -2322,7 +2685,13 @@ mod tests {
                 );
                 assert_eq!(tool.attempts(case), "default\n", "{case}");
             } else {
-                let paths = result.unwrap();
+                let DownloadOutcome {
+                    paths,
+                    completion_notice,
+                } = result.unwrap();
+                assert_eq!(completion_notice.as_deref(), (case == "download-fallback").then_some(
+                    "Requested format 137+140 was unavailable. Downloaded fallback quality instead."
+                ));
                 assert_eq!(paths.len(), 1);
                 assert_eq!(
                     fs::read_to_string(&paths[0]).await.unwrap(),
@@ -2336,6 +2705,55 @@ mod tests {
                 assert_eq!(tool.attempts(case), attempts, "{case}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn merge_failure_emits_verifiable_progress_without_completion() {
+        let tool = RetryTool::build().await;
+        let tools = MediaToolchain::discover(ToolchainConfig {
+            ytdlp_path: Some(tool.executable()),
+            ffmpeg_path: Some(tool.executable()),
+            ffprobe_path: Some(tool.executable()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let downloads = tool.root.join("downloads");
+        let pipeline = MediaPipeline::new(tools, &downloads);
+        let url = "https://example.com/phase3-merging-failure";
+        let (progress, mut events) = tokio::sync::mpsc::channel(16);
+        let result = pipeline
+            .download(
+                &AddMediaDownloadRequest {
+                    url: url.into(),
+                    ..Default::default()
+                },
+                &DownloadOptions::default(),
+                Some(&progress),
+            )
+            .await;
+        assert!(result.is_err());
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.contains(&MediaProgressEvent::Phase(MediaPhase::Merging)));
+        assert!(events.iter().any(|event| matches!(event,
+            MediaProgressEvent::Downloading(sample) if sample.percent() == Some(99.0)
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(MediaProgressEvent::Failed { .. })
+        ));
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            MediaProgressEvent::Completed { .. }
+                | MediaProgressEvent::Phase(MediaPhase::Completed | MediaPhase::Verifying)
+        )));
+        assert!(fs::read_dir(downloads)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2542,7 +2960,7 @@ mod tests {
                 ..DownloadProgress::default()
             }
             .percent(),
-            Some(100.0)
+            Some(99.0)
         );
         assert_eq!(DownloadProgress::default().percent(), None);
 
@@ -2560,7 +2978,7 @@ mod tests {
                 ..FfmpegProgress::default()
             }
             .percent(0),
-            Some(100.0)
+            Some(99.0)
         );
     }
 

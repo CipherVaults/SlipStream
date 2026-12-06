@@ -1,6 +1,7 @@
 import type { TransferSnapshot } from "@slipstream/ipc-types";
 import { extension as api } from "../shared/browser";
 import { httpUrl, readSettings } from "../shared/downloads";
+import { HANDOFF_ISSUE_KEY } from "../shared/downloadHandoff";
 import {
   applyAppearance, emptyState, formatSpeed, isRefreshableHttpTransfer, ratio, readState, SETTINGS_KEY, STATE_KEY,
   type ActionResult, type BridgeState, type BrowserMessage, type PopupAction,
@@ -13,6 +14,7 @@ const theme = matchMedia("(prefers-color-scheme: dark)");
 const feedback = element("feedback");
 const transfers = element("transfers");
 const openDesktop = element<HTMLButtonElement>("open-desktop");
+const handoffRecovery = element("handoff-recovery");
 const refreshId = new URL(location.href).searchParams.get("refresh");
 const refresh = element<HTMLFormElement>("refresh-form");
 const refreshSelect = element<HTMLSelectElement>("refresh-transfer");
@@ -129,17 +131,24 @@ function render(): void {
 }
 
 let hasStoragePush = false;
+let hasHandoffPush = false;
 let wakeResolved = false;
 
 openDesktop.addEventListener("click", () => desktop({ type: "open_desktop_window" }));
 theme.addEventListener("change", render);
 api.storage.onChanged.addListener((changes, area) => {
-  if (area !== "session" || !(STATE_KEY in changes)) return;
+  if (area !== "session") return;
+  if (HANDOFF_ISSUE_KEY in changes) {
+    hasHandoffPush = true;
+    handoffRecovery.hidden = changes[HANDOFF_ISSUE_KEY].newValue !== true;
+  }
+  if (!(STATE_KEY in changes)) return;
   hasStoragePush = true;
   state = readState(changes[STATE_KEY].newValue);
   render();
 });
-void api.storage.session.get(STATE_KEY).then((values) => {
+void api.storage.session.get([STATE_KEY, HANDOFF_ISSUE_KEY]).then((values) => {
+  if (!hasHandoffPush) handoffRecovery.hidden = values[HANDOFF_ISSUE_KEY] !== true;
   if (hasStoragePush || wakeResolved) return;
   state = readState(values[STATE_KEY]);
   render();
@@ -199,6 +208,30 @@ if (refreshId) {
   });
   const settingsForm = element<HTMLFormElement>("settings");
   const input = (id: string) => element<HTMLInputElement>(id);
+  const cookieToggle = input("share-cookies");
+  const cookiePermission: chrome.permissions.Permissions = { permissions: ["cookies"] };
+  async function reflectCookieSharing(): Promise<void> {
+    const values = await api.storage.local.get(SETTINGS_KEY);
+    cookieToggle.checked = readSettings(values[SETTINGS_KEY]).shareCookies === true
+      && (await api.permissions?.contains(cookiePermission).catch(() => false)) === true;
+  }
+  api.permissions?.onRemoved?.addListener(() => void reflectCookieSharing().catch(() => {}));
+  cookieToggle.addEventListener("change", async () => {
+    const enable = cookieToggle.checked;
+    cookieToggle.disabled = true;
+    try {
+      // The permission prompt must start inside the checkbox's user gesture.
+      const granted = enable && (await api.permissions?.request(cookiePermission).catch(() => false)) === true;
+      if (!enable || granted) await perform({ kind: "share-cookies", enabled: enable }, "share-cookies");
+      else feedback.textContent = "Cookie permission was declined.";
+      await reflectCookieSharing();
+    } catch {
+      cookieToggle.checked = false;
+      feedback.textContent = "Could not update cookie sharing.";
+    } finally {
+      cookieToggle.disabled = false;
+    }
+  });
   const parseList = (id: string) => [...new Set(input(id).value.split(/[,\s]+/).map((item) => item.toLowerCase()).filter(Boolean))];
   const mib = 1024 * 1024;
   void canEdit().then(async (allowed) => {
@@ -213,6 +246,7 @@ if (refreshId) {
     input("min-size").value = String(preferences.minBytes / mib);
     input("excluded").value = preferences.excludedSites.join(", ");
     input("muted").value = preferences.mutedSites.join(", ");
+    await reflectCookieSharing();
     preferencesPanel.hidden = false;
   }).catch(() => { feedback.textContent = "Could not load preferences."; });
   settingsForm.addEventListener("submit", async (event) => {

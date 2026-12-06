@@ -68,7 +68,7 @@ button:focus-visible {
   box-sizing: border-box;
   width: max-content;
   min-width: 100%;
-  max-width: min(230px, var(--menu-width, 230px));
+  max-width: min(340px, var(--menu-width, 340px));
   border-radius: 12px;
   padding: 5px;
 }
@@ -95,6 +95,8 @@ button:focus-visible {
   margin-top: 3px;
   padding-top: 3px;
 }
-.detail { color: var(--text-2); white-space: nowrap; }
+.label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail { color: var(--text-2); flex: none; white-space: nowrap; }
+.loading { color: var(--text-2); padding: 6px 9px; }
 .menu button:hover { background: var(--bg-hover); }
 .feedback { padding: 8px 10px; }

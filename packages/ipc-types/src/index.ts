@@ -26,7 +26,19 @@ export interface SegmentSnapshot {
   state: SegmentState;
 }
 
+export type MediaPhase =
+  | "probing"
+  | "connecting"
+  | "downloading"
+  | "retrying_ipv4"
+  | "retrying_format"
+  | "refreshing_link"
+  | "merging"
+  | "verifying"
+  | "completed";
+
 export interface TransferSnapshot {
+  media_phase?: MediaPhase;
   id: string;
   kind: TransferKind;
   status: TransferStatus;
@@ -164,6 +176,7 @@ export interface SelectedPlaylistEntry {
 }
 
 export interface AddMediaDownloadRequest {
+  strict_format?: boolean;
   url: string;
   format_id?: string | null;
   audio_only_preset?: AudioPreset | null;
@@ -528,11 +541,18 @@ export interface SettingsBackupBundle {
   settings: AppSettings;
 }
 
+export type NativeRequestEnvelope = NativeBridgeRequest & { request_id?: string; timeout_ms?: number };
+export type NativeResponseEnvelope = NativeBridgeResponse & { request_id?: string };
+
 export type NativeBridgeRequest =
   | { type: "authenticate"; token: string; client_id: string }
   | { type: "ping" }
   | { type: "get_status" }
   | { type: "add_http_download"; request: AddHttpDownloadRequest }
+  | { type: "prepare_http_handoff"; handoff_id: string; expires_at_ms: number; request: AddHttpDownloadRequest }
+  | { type: "commit_http_handoff"; handoff_id: string }
+  | { type: "cancel_http_handoff"; handoff_id: string; expires_at_ms: number }
+  | { type: "cancel_native_request"; target_request_id: string }
   | { type: "probe_media"; url: string; playlist?: boolean | null; headers?: Record<string, string> }
   | { type: "add_media_download"; request: AddMediaDownloadRequest }
   | { type: "add_torrent"; request: AddTorrentRequest }

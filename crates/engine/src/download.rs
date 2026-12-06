@@ -6,7 +6,7 @@ use crate::http::{
 use crate::limiter::Limiter;
 use crate::output;
 use crate::sites::{self, ResolvedProbe};
-use crate::storage::{Record, Segment, Segments};
+use crate::storage::{DurableProgress, Record, Segment, Segments};
 use crate::{EngineError, EngineEvent, Inner, Result, SegmentState, TransferStatus};
 use chrono::Utc;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -26,6 +26,7 @@ use url::Url;
 
 const SPLIT_THRESHOLD: u64 = 512 * 1024;
 const WRITE_SIZE: usize = 16 * 1024;
+const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const _: () = assert!(WRITE_SIZE as u64 <= SPLIT_THRESHOLD / 2);
 const RETRIES: u32 = 6;
 const RESTARTS: usize = 3;
@@ -136,6 +137,11 @@ impl Inner {
                 Arc::clone(&state.queue_limiters[&job.record.queue_id]),
             )
         };
+        if record.request_fields_unavailable {
+            return Err(EngineError::InvalidState(
+                crate::storage::REFRESH_REQUEST_DETAILS,
+            ));
+        }
         let mut primary = Source::new(
             &record.source_url,
             &record.headers,
@@ -271,12 +277,7 @@ impl Run<'_> {
                     plan = self.fresh_plan(stop, mode).await?;
                 }
                 Ok(Some(_)) => return Err(EngineError::RestartRequired),
-                Err(error) => {
-                    if matches!(error, EngineError::Interrupted) {
-                        output::sync_part(&plan.part).await?;
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
         unreachable!("download loop returns after its final attempt")
@@ -286,10 +287,12 @@ impl Run<'_> {
         let has_progress = segments
             .values()
             .any(|segment| segment.cursor > segment.start);
+        let Some(total) = record.total else {
+            return Ok(None);
+        };
         if record.representation_source != self.source_index
             || !record.ranges
             || !has_progress
-            || record.total.is_none()
             || record.validators.if_range().is_none()
         {
             return Ok(None);
@@ -298,8 +301,25 @@ impl Run<'_> {
         let path = part.clone();
         let length =
             tokio::task::spawn_blocking(move || output::regular_file_length(&path)).await??;
-        if length != record.total {
+        if length != Some(total) {
             return Ok(None);
+        }
+        let mut segments = segments.clone();
+        let mut file = File::open(&part).await?;
+        if !verify_resume_extents(&mut file, &mut segments, total).await? {
+            return Ok(None);
+        }
+        if !segments
+            .values()
+            .any(|segment| segment.cursor > segment.start)
+        {
+            return Ok(None);
+        }
+        {
+            let mut state = self.engine.lock();
+            let (db, job) = state.job_mut(self.id)?;
+            db.replace_segments(&job.record, &segments)?;
+            job.segments = segments.clone();
         }
         Ok(Some(Plan {
             part,
@@ -760,7 +780,11 @@ impl Run<'_> {
         if !stagger.is_zero() {
             stop.wait(stagger).await?;
         }
-        let mut file = OpenOptions::new().write(true).open(&plan.part).await?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&plan.part)
+            .await?;
         loop {
             stop.check()?;
             let outcome = self
@@ -1075,11 +1099,9 @@ impl Run<'_> {
             stop.check()?;
             let (db, job) = state.job_mut(self.id)?;
             let segment = job.segments.get_mut(&index).unwrap();
-            db.save_cursor(self.id, index, 0)?;
-            segment.cursor = 0;
-            segment.reserved_end = 0;
-            segment.sample_cursor = 0;
-            segment.speed = 0;
+            let reset = Segment::new(index, 0, segment.end, segment.state);
+            db.save_cursor(self.id, &reset)?;
+            *segment = reset;
             job.record.total
         };
         file.set_len(0).await?;
@@ -1104,6 +1126,23 @@ impl Run<'_> {
     }
 
     async fn write_response(
+        &self,
+        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+        index: u8,
+        ranges: bool,
+        file: &mut File,
+        stop: &mut Stop,
+    ) -> Result<SegmentOutcome> {
+        let outcome = self
+            .stream_response(reader, index, ranges, file, stop)
+            .await;
+        if !matches!(outcome, Ok(SegmentOutcome::Retired)) {
+            self.checkpoint_segment(index, file, true).await?;
+        }
+        outcome
+    }
+
+    async fn stream_response(
         &self,
         mut reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
         index: u8,
@@ -1130,8 +1169,11 @@ impl Run<'_> {
                             sample_after = Instant::now() + SLOW_SAMPLE;
                             if self.is_slow_segment(index)? {
                                 slow_samples += 1;
-                                if slow_samples >= 2 && self.park_slow_segment(index)? {
-                                    return Ok(None);
+                                if slow_samples >= 2 {
+                                    self.checkpoint_segment(index, file, true).await?;
+                                    if self.park_slow_segment(index)? {
+                                        return Ok(None);
+                                    }
                                 }
                             } else {
                                 slow_samples = 0;
@@ -1188,10 +1230,11 @@ impl Run<'_> {
                 }
                 // Each worker has a separate, independently positioned file handle.
                 // The reservation prevents a split from moving this worker's end inward
-                // over an ongoing write. Wait for the write before advancing the SQLite cursor.
+                // over an ongoing write. Wait for the write before reporting progress.
                 file.write_all(&chunk[offset..offset + count]).await?;
                 file.flush().await?;
-                self.persist_write(index, start + count as u64)?;
+                self.advance_write(index, start + count as u64)?;
+                self.checkpoint_segment(index, file, false).await?;
                 offset += count;
             }
         }
@@ -1287,17 +1330,51 @@ impl Run<'_> {
         Ok((segment.cursor, count))
     }
 
-    fn persist_write(&self, index: u8, cursor: u64) -> Result<()> {
+    fn advance_write(&self, index: u8, cursor: u64) -> Result<()> {
         let mut state = self.engine.lock();
-        let (db, job) = state.job_mut(self.id)?;
+        let (_, job) = state.job_mut(self.id)?;
         let segment = job.segments.get_mut(&index).unwrap();
         debug_assert_eq!(cursor, segment.reserved_end);
         debug_assert!(segment.end.is_none_or(|end| cursor <= end));
-        db.save_cursor(self.id, index, cursor)?;
         segment.cursor = cursor;
         job.record.updated_at = Utc::now();
         self.has_written.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn checkpoint_segment(&self, index: u8, file: &mut File, force: bool) -> Result<()> {
+        let (start, cursor, durable_cursor) = {
+            let state = self.engine.lock();
+            let segment = &state.job(self.id)?.segments[&index];
+            (segment.start, segment.cursor, segment.durable_cursor())
+        };
+        if !checkpoint_due(cursor, durable_cursor, force) {
+            return Ok(());
+        }
+        let checkpoint = async {
+            file.sync_data().await?;
+            output::checkpoint_boundary(file, start, cursor).await
+        }
+        .await;
+        let mut state = self.engine.lock();
+        let (db, job) = state.job_mut(self.id)?;
+        let segment = job.segments.get_mut(&index).unwrap();
+        let saved = checkpoint.and_then(|latest| {
+            let mut updated = segment.clone();
+            updated.durable = Some(DurableProgress {
+                latest,
+                previous: segment.durable.as_ref().map(|old| old.latest.clone()),
+            });
+            db.save_cursor(self.id, &updated)?;
+            *segment = updated;
+            Ok(())
+        });
+        if saved.is_err() {
+            segment.cursor = durable_cursor;
+            segment.reserved_end = durable_cursor;
+            segment.sample_cursor = segment.sample_cursor.min(durable_cursor);
+        }
+        saved
     }
 
     fn finish_segment(&self, index: u8, ranges: bool) -> Result<(Option<u8>, bool)> {
@@ -1507,6 +1584,11 @@ impl Run<'_> {
     }
 }
 
+fn checkpoint_due(cursor: u64, durable_cursor: u64, force: bool) -> bool {
+    let pending = cursor - durable_cursor;
+    pending != 0 && (force || pending >= CHECKPOINT_BYTES)
+}
+
 fn worker_cap(engine: &Inner, http: &Http, url: &Url, configured: u8) -> usize {
     let site_cap = http
         .rules
@@ -1629,10 +1711,122 @@ fn free_index(segments: &Segments) -> Result<(u8, Option<(Segment, u8)>)> {
             merged.cursor = second.cursor;
             merged.reserved_end = second.cursor;
             merged.sample_cursor = second.cursor;
+            merged.durable = first
+                .durable
+                .as_ref()
+                .zip(second.durable.as_ref())
+                .filter(|(a, b)| {
+                    a.latest.cursor == first.cursor
+                        && b.latest.cursor == second.cursor
+                        && first.cursor - first.start >= output::BOUNDARY_BYTES
+                        && second.cursor - second.start >= output::BOUNDARY_BYTES
+                })
+                .map(|(a, b)| DurableProgress {
+                    latest: crate::storage::DurableBoundary {
+                        cursor: second.cursor,
+                        first: a.latest.first,
+                        last: b.latest.last,
+                    },
+                    previous: Some(a.latest.clone()),
+                });
             return Ok((second.index, Some((merged, second.index))));
         }
     }
     Err(EngineError::InvalidState(
         "no reusable completed segment index",
     ))
+}
+
+async fn verify_resume_extents(
+    file: &mut File,
+    segments: &mut Segments,
+    total: u64,
+) -> Result<bool> {
+    let mut ordered: Vec<_> = segments.values_mut().collect();
+    ordered.sort_unstable_by_key(|segment| segment.start);
+    let mut extent = 0;
+    for segment in ordered {
+        let Some(end) = segment.end else {
+            return Ok(false);
+        };
+        if segment.start != extent || end <= extent || end > total {
+            return Ok(false);
+        }
+        extent = end;
+        let mut verified = None;
+        if let Some(progress) = segment.durable.take() {
+            let mut candidates = [Some(progress.latest), progress.previous]
+                .into_iter()
+                .flatten();
+            while let Some(saved) = candidates.next() {
+                if saved.cursor <= segment.start || saved.cursor > end {
+                    continue;
+                }
+                let current = match output::checkpoint_boundary(file, segment.start, saved.cursor)
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(EngineError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if current.first == saved.first && current.last == saved.last {
+                    let previous = candidates
+                        .next()
+                        .filter(|prior| prior.cursor < saved.cursor);
+                    verified = Some(DurableProgress {
+                        latest: saved,
+                        previous,
+                    });
+                    break;
+                }
+            }
+        }
+        segment.cursor = verified
+            .as_ref()
+            .map_or(segment.start, |saved| saved.latest.cursor);
+        segment.reserved_end = segment.cursor;
+        segment.sample_cursor = segment.cursor;
+        segment.durable = verified;
+    }
+    Ok(extent == total)
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_batches_reduce_measured_disk_barriers() {
+        use crate::ranges::StagedFile;
+        let chunk = [0x5a; WRITE_SIZE];
+        let blocks = CHECKPOINT_BYTES.div_ceil(WRITE_SIZE as u64) + 1;
+        let measure = |per_write| async move {
+            let (_staged, mut file) = StagedFile::create(&std::env::temp_dir()).await.unwrap();
+            let start = std::time::Instant::now();
+            let mut durable = 0;
+            let mut barriers = 0;
+            for number in 1..=blocks {
+                file.write_all(&chunk).await.unwrap();
+                file.flush().await.unwrap();
+                let cursor = number * WRITE_SIZE as u64;
+                if checkpoint_due(cursor, durable, per_write || number == blocks) {
+                    file.sync_data().await.unwrap();
+                    output::checkpoint_boundary(&mut file, 0, cursor)
+                        .await
+                        .unwrap();
+                    durable = cursor;
+                    barriers += 1;
+                }
+            }
+            assert_eq!(durable, blocks * WRITE_SIZE as u64);
+            (barriers, start.elapsed())
+        };
+        let per_write = measure(true).await;
+        let batched = measure(false).await;
+        eprintln!("durable checkpoint fixture: per-write {per_write:?}, 4 MiB batches {batched:?}");
+        assert_eq!(per_write.0, blocks);
+        assert_eq!(batched.0, 2);
+    }
 }

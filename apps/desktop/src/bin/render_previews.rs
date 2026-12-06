@@ -15,9 +15,9 @@ use slipstream_desktop_lib::{
     },
     view_model::{demo_categories, demo_telemetry_batch, format_bytes},
     BrowserCardModel, CompletionBannerWindow, DownloadCompleteWindow, DownloadConfirmWindow,
-    DownloadProgressWindow, DropBasketWindow, FormatOptionModel, MainWindow, PowerSettingRow,
-    QueueItem, RssFeedRuleItem, SiteGrabItemRow, SiteLoginItem, Theme, TorrentPreviewFileModel,
-    WatchFolderItem,
+    DownloadProgressWindow, DropBasketWindow, FormatOptionModel, MainWindow, PlaylistItemModel,
+    PowerSettingRow, QueueItem, RemoteZipEntryRow, RssFeedRuleItem, SiteGrabItemRow, SiteLoginItem,
+    SubtitleItemModel, Theme, TorrentPreviewFileModel, WatchFolderItem,
 };
 use slipstream_protocol::{
     default_download_categories, default_download_queues, AppSettings, DuplicateMatch,
@@ -421,6 +421,45 @@ fn main() -> Result<(), String> {
         ]))));
         let _ = main.show();
         render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_dialog.png"))?;
+        main.set_add_tab(1);
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_audio.png"))?;
+
+        main.set_add_tab(2);
+        main.set_add_subtitles(
+            Rc::new(VecModel::from(vec![
+                SubtitleItemModel {
+                    lang: "en".into(),
+                    label: "English".into(),
+                    checked: true,
+                    ..Default::default()
+                },
+                SubtitleItemModel {
+                    lang: "es".into(),
+                    label: "Spanish".into(),
+                    is_auto: true,
+                    ..Default::default()
+                },
+            ]))
+            .into(),
+        );
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_subtitles.png"))?;
+
+        main.set_add_tab(0);
+        main.set_add_is_playlist(true);
+        main.set_add_probe_title("Alpine Stream Showcase Playlist".into());
+        main.set_add_playlist_quality_index(3);
+        main.set_add_playlist_count(24);
+        main.set_add_playlist_selected_count(24);
+        let entries = (1..=24)
+            .map(|index| PlaylistItemModel {
+                index,
+                title: format!("Alpine Stream Showcase, item {index}").into(),
+                duration_text: "4:15".into(),
+                checked: true,
+            })
+            .collect::<Vec<_>>();
+        main.set_add_playlist_items(Rc::new(VecModel::from(entries)).into());
+        render_to_png(&adapter, 1340, 820, &out_dir.join("v4_add_playlist.png"))?;
     }
 
     {
@@ -641,6 +680,37 @@ fn main() -> Result<(), String> {
         populate_progress_window(&models, &win, &demo.transfers[1], true);
         let _ = win.show();
         render_to_png(&adapter, 540, 512, &out_dir.join("v4_float_progress.png"))?;
+        for (tab, name) in [(1, "speed_limiter"), (2, "completion_options")] {
+            win.set_active_tab(tab);
+            render_to_png(
+                &adapter,
+                540,
+                512,
+                &out_dir.join(format!("v4_float_{name}.png")),
+            )?;
+        }
+        win.set_active_tab(0);
+        let mut media = demo.transfers[1].clone();
+        for (status, name, error) in [
+            (TransferStatus::Probing, "probing", None),
+            (TransferStatus::Remuxing, "remuxing", None),
+            (TransferStatus::Paused, "paused", None),
+            (
+                TransferStatus::Failed,
+                "failed",
+                Some("The media source did not respond. Retry to try again."),
+            ),
+        ] {
+            media.status = status;
+            media.error_message = error.map(str::to_owned);
+            populate_progress_window(&models, &win, &media, true);
+            render_to_png(
+                &adapter,
+                540,
+                512,
+                &out_dir.join(format!("v4_float_{name}.png")),
+            )?;
+        }
         let mut stream = demo
             .transfers
             .iter()
@@ -794,14 +864,24 @@ fn main() -> Result<(), String> {
         main.set_settings_open(false);
         main.set_zip_preview_source("https://downloads.example.org/releases/archive.zip".into());
         main.set_zip_preview_status("2 entries".into());
-        main.set_zip_preview_entries(rows(&[
-            (
-                "",
-                "assets/generated/content-with-a-deliberately-long-name.bin",
-                "24.8 MB",
-            ),
-            ("", "README.txt", "4.0 KiB"),
-        ]));
+        main.set_zip_preview_entries(
+            Rc::new(VecModel::from(vec![
+                RemoteZipEntryRow {
+                    name: "assets/generated/content-with-a-deliberately-long-name.bin".into(),
+                    size: "24.8 MB".into(),
+                    selectable: true,
+                    selected: true,
+                },
+                RemoteZipEntryRow {
+                    name: "README.txt".into(),
+                    size: "4.0 KiB".into(),
+                    selectable: true,
+                    selected: false,
+                },
+            ]))
+            .into(),
+        );
+        main.set_zip_preview_selected_count(1);
         main.set_zip_preview_open(true);
         render_to_png(&adapter, 1340, 820, &out_dir.join("v4_remote_zip.png"))?;
         main.set_zip_preview_open(false);

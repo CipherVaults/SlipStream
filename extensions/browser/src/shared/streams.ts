@@ -159,8 +159,17 @@ export function isKnownVideoPage(value: string): boolean {
 }
 
 export function isPlaylistPage(value: string): boolean {
+  return Boolean(youtubePlaylistUrl(value));
+}
+
+export function youtubePlaylistUrl(value: string): string | undefined {
   const url = httpUrl(value);
-  return Boolean(url && matchesSite(url, ["youtube.com", "youtu.be"]) && url.searchParams.get("list"));
+  if (!url || !matchesSite(url, ["youtube.com", "youtu.be"])) return;
+  const list = url.searchParams.get("list");
+  if (!list) return;
+  const playlist = new URL("https://www.youtube.com/playlist");
+  playlist.searchParams.set("list", list);
+  return playlist.href;
 }
 
 function cleanPostUrl(url: URL): string {
@@ -210,11 +219,12 @@ function hasSeparateAudio(probe: MediaProbeResult): boolean {
 export function probeFormats(probe: MediaProbeResult): PillFormat[] {
   const separateAudio = hasSeparateAudio(probe);
   return probe.formats.filter((format) => format.has_video && validFormatId(format.format_id))
-    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0))
+    .sort((a, b) => Number(b.label.startsWith("Most compatible (")) - Number(a.label.startsWith("Most compatible ("))
+      || (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0))
     .slice(0, 20)
     .map(({ format_id, label, has_audio, filesize_bytes }) => ({
       id: "format:" + (separateAudio && !has_audio && validFormatId(format_id + "+bestaudio") ? format_id + "+bestaudio" : format_id) as PillFormat["id"],
-      label,
+      label: filesize_bytes && filesize_bytes > 0 ? label.replace(/ · ~?[\d.,]+ (?:[KMGTPE]i?B|B)$/u, "") : label,
       sub: filesize_bytes && filesize_bytes > 0 ? formatBytes(filesize_bytes) : undefined,
     }));
 }

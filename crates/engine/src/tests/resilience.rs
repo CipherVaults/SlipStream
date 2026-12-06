@@ -1,4 +1,274 @@
 use super::*;
+
+#[tokio::test]
+async fn http_resume_replays_uncommitted_and_unverified_part_bytes() {
+    use crate::storage::{DurableProgress, Segment};
+    use tokio::io::AsyncSeekExt;
+    const ETAG: &str = "\"durable-fixture\"";
+    const PREVIOUS: u64 = 4 * CHUNK as u64;
+    const LATEST: u64 = 8 * CHUNK as u64;
+    let bytes = payload(16 * CHUNK, 149);
+    let data = bytes.clone();
+    let server = Server::new(move |req| Reply::resource(req, &data, ETAG)).await;
+    for (scenario, expected_start, expected_hash) in [
+        ("flushed-only", LATEST, None),
+        (
+            "damaged-boundary",
+            PREVIOUS,
+            Some(hex::encode(Sha256::digest(&*bytes))),
+        ),
+        ("legacy-cursor", 0, None),
+    ] {
+        let dir = TestDir::new().await;
+        let config = dir.config();
+        let engine = DownloadEngine::new(config.clone()).await.unwrap();
+        let name = format!("{scenario}.bin");
+        let mut add = request(server.url(&format!("/{scenario}")), Some(&name), 1);
+        add.start_paused = true;
+        add.expected_sha256 = expected_hash.clone();
+        let id = engine.add_http_download(add).await.unwrap();
+        engine.shutdown().await.unwrap();
+
+        let mut db = Database::open(&config.db_path).unwrap();
+        let (mut record, _) = db.transfers().unwrap().pop().unwrap();
+        let total = bytes.len() as u64;
+        record.status = TransferStatus::Active;
+        record.ranges = true;
+        record.total = Some(total);
+        record.validators.etag = Some(ETAG.into());
+        let (part, _) = record.paths().unwrap();
+        output::reset_part(&part, Some(total)).unwrap();
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .await
+            .unwrap();
+        file.write_all(&bytes[..LATEST as usize]).await.unwrap();
+        file.flush().await.unwrap();
+        file.sync_data().await.unwrap();
+        let previous = output::checkpoint_boundary(&mut file, 0, PREVIOUS)
+            .await
+            .unwrap();
+        let latest = output::checkpoint_boundary(&mut file, 0, LATEST)
+            .await
+            .unwrap();
+        let mut segment = Segment::new(0, 0, Some(total), SegmentState::Active);
+        segment.cursor = LATEST;
+        segment.durable = (scenario != "legacy-cursor").then_some(DurableProgress {
+            latest,
+            previous: Some(previous),
+        });
+        db.replace_segments(&record, &[(0, segment)].into())
+            .unwrap();
+        drop(db);
+        if scenario == "legacy-cursor" {
+            rusqlite::Connection::open(&config.db_path)
+                .unwrap()
+                .execute(
+                    "UPDATE segments SET cursor_byte = ?1 WHERE transfer_id = ?2",
+                    rusqlite::params![LATEST, id],
+                )
+                .unwrap();
+        }
+        // Simulate bytes flushed after the last durable database commit. The stale
+        // suffix is observable in a preallocated file, so file length alone is insufficient.
+        let write_at = if scenario == "damaged-boundary" {
+            LATEST - 16
+        } else {
+            LATEST
+        };
+        file.seek(std::io::SeekFrom::Start(write_at)).await.unwrap();
+        file.write_all(&[0xa5; CHUNK]).await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        let engine = DownloadEngine::new(config).await.unwrap();
+        assert_eq!(engine.snapshot(&id).unwrap().status, TransferStatus::Paused);
+        engine.resume_transfer(&id).await.unwrap();
+        let snapshot = completed(&engine, &id).await;
+        assert_eq!(snapshot.sha256_verified, expected_hash.map(|_| true));
+        dir.assert_output(&name, &bytes).await;
+        let requests = server.requests();
+        let resumed = requests
+            .iter()
+            .find(|req| {
+                req.path == format!("/{scenario}")
+                    && req.range().is_some_and(|range| range.len() > 1)
+            })
+            .unwrap();
+        assert_eq!(resumed.range().unwrap().start, expected_start as usize);
+        engine.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_request_canaries_stay_out_of_database_wal_and_telemetry() {
+    const CANARY: &str = "slipstream-fixture-canary-704bc";
+    let bytes = payload(2 * CHUNK, 12);
+    let (release, hold) = watch::channel(false);
+    let server = Server::new(move |req| {
+        let mut reply = Reply::resource(req, &bytes, "\"secret-fixture\"");
+        if req.path == "/pause" && req.method == "GET" {
+            reply.body_gate = Some(hold.clone());
+        }
+        reply
+    })
+    .await;
+    let dir = TestDir::new().await;
+    let config = dir.config();
+    let engine = DownloadEngine::new(config.clone()).await.unwrap();
+    let inspect = |engine: &DownloadEngine, wal_required: bool| {
+        let db = std::fs::read(&config.db_path).unwrap();
+        assert!(!db
+            .windows(CANARY.len())
+            .any(|window| window == CANARY.as_bytes()));
+        let wal = config.db_path.with_extension("sqlite-wal");
+        match std::fs::read(wal) {
+            Ok(bytes) => {
+                if wal_required {
+                    assert!(!bytes.is_empty());
+                }
+                assert!(!bytes
+                    .windows(CANARY.len())
+                    .any(|window| window == CANARY.as_bytes()));
+            }
+            Err(error) => {
+                assert!(!wal_required);
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            }
+        }
+        assert!(!serde_json::to_string(&engine.telemetry_batch())
+            .unwrap()
+            .contains(CANARY));
+    };
+    let mut ids = Vec::new();
+    for (name, private) in [
+        ("ordinary", false),
+        ("private", true),
+        ("signed", false),
+        ("mirror", false),
+    ] {
+        let path = if matches!(name, "private" | "signed") {
+            format!("/f?sig={CANARY}#fragment")
+        } else if name == "ordinary" {
+            String::from("/pause")
+        } else {
+            String::from("/f")
+        };
+        let mut add = request(server.url(&path), Some(name), 1);
+        add.start_paused = true;
+        add.browser.private_window = private;
+        if matches!(name, "ordinary" | "private") {
+            for header in ["Authorization", "Cookie", "Proxy-Authorization"] {
+                add.headers
+                    .insert(header.into(), format!("fixture={CANARY}"));
+            }
+            add.origin_page_url = Some(server.url(&format!("/page?q={CANARY}")));
+            add.referrer = Some(server.url(&format!("/ref?q={CANARY}")));
+        }
+        if matches!(name, "private" | "mirror") {
+            add.mirror_urls = vec![server.url(&format!("/mirror?q={CANARY}"))];
+        }
+        ids.push(engine.add_http_download(add).await.unwrap());
+    }
+    inspect(&engine, true);
+    let connection = rusqlite::Connection::open(&config.db_path).unwrap();
+    let raw_private: String = connection
+        .query_row(
+            "SELECT record FROM transfers WHERE id = ?1",
+            [&ids[1]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_str(&raw_private).unwrap();
+    assert_eq!(row["headers"], serde_json::json!({}));
+    assert!(row["referrer"].is_null());
+    for field in ["origin_page_url", "mirror_urls"] {
+        assert!(row.get(field).is_none(), "private row retained {field}");
+    }
+    assert_eq!(row["source_url"], server.url("/f"));
+    assert_eq!(row["protected_fields"], "unavailable");
+    drop(connection);
+    engine.resume_transfer(&ids[0]).await.unwrap();
+    wait_for(&engine, &ids[0], |snapshot| {
+        snapshot.status == TransferStatus::Active
+    })
+    .await;
+    engine.pause_transfer(&ids[0]).await.unwrap();
+    inspect(&engine, true);
+    release.send_replace(true);
+    for id in &ids {
+        engine.resume_transfer(id).await.unwrap();
+        completed(&engine, id).await;
+    }
+    inspect(&engine, true);
+    engine.shutdown().await.unwrap();
+
+    // Insert a previous-version active row and leave committed plaintext in both
+    // SQLite's main file and WAL before starting the migrated engine.
+    let legacy = rusqlite::Connection::open(&config.db_path).unwrap();
+    let record: String = legacy
+        .query_row(
+            "SELECT record FROM transfers WHERE id = ?1",
+            [&ids[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    record["status"] = serde_json::json!("active");
+    record["commit_digest"] = serde_json::Value::Null;
+    record["source_url"] = serde_json::json!(server.url(&format!("/f?sig={CANARY}")));
+    record["mirror_urls"] = serde_json::json!([server.url(&format!("/mirror?q={CANARY}"))]);
+    record["headers"] = serde_json::json!({"Authorization": format!("fixture={CANARY}")});
+    legacy.pragma_update(None, "user_version", 0).unwrap();
+    legacy
+        .execute(
+            "UPDATE transfers SET record = ?1 WHERE id = ?2",
+            rusqlite::params![record.to_string(), ids[0]],
+        )
+        .unwrap();
+    legacy.execute_batch("PRAGMA wal_checkpoint(FULL)").unwrap();
+    assert!(std::fs::read(&config.db_path)
+        .unwrap()
+        .windows(CANARY.len())
+        .any(|window| window == CANARY.as_bytes()));
+    assert!(std::fs::read(config.db_path.with_extension("sqlite-wal"))
+        .unwrap()
+        .windows(CANARY.len())
+        .any(|window| window == CANARY.as_bytes()));
+    let migrated = DownloadEngine::new(config.clone()).await.unwrap();
+    assert_eq!(
+        migrated.snapshot(&ids[0]).unwrap().status,
+        TransferStatus::Paused
+    );
+    inspect(&migrated, true);
+    let record = Database::open(&config.db_path)
+        .unwrap()
+        .transfers()
+        .unwrap()
+        .into_iter()
+        .find(|(record, _)| record.id == ids[0])
+        .unwrap()
+        .0;
+    if let Err(error) = Database::probe_request_protection() {
+        eprintln!("Platform request protection unavailable in the test runner: {error}");
+        assert!(record.request_fields_unavailable);
+        assert!(migrated
+            .resume_transfer(&ids[0])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Refresh"));
+    } else {
+        assert!(!record.request_fields_unavailable);
+        assert!(record.source_url.contains(CANARY));
+        assert!(record.mirror_urls[0].contains(CANARY));
+        assert!(record.headers["Authorization"].contains(CANARY));
+    }
+    drop(legacy);
+    migrated.shutdown().await.unwrap();
+}
 use crate::{HostConnectionMode, SiteProxyMode, SiteRule, SiteRuleMatcher};
 
 fn rule(pattern: &str) -> SiteRule {
@@ -783,6 +1053,106 @@ async fn zip_and_zip64_tail_preview_and_selective_verified_extraction() {
                     && req.header("if-range") == Some("\"zip\"")
             }));
     }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_zip_budget_applies_to_the_whole_selection_before_staging() {
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let archive =
+        Arc::new(zip_fixture(&[("one", b"123456", 0), ("two", b"654321", 0)], false).bytes);
+    let server = Server::new(move |req| Reply::resource(req, &archive, "\"zip-budget\"")).await;
+    let preview = engine.probe_remote_zip(&server.url("/zip")).await.unwrap();
+    let request_count = server.requests().len();
+    let target = dir.path.join("zip-output");
+    let options = RemoteZipExtractOptions {
+        max_uncompressed_bytes: 10,
+        ..Default::default()
+    };
+    let result = engine
+        .fetch_remote_zip_entries_with_options(
+            &preview,
+            &["one".into(), "two".into()],
+            &target,
+            &options,
+            |_| unreachable!(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(EngineError::InvalidResponse(
+            "selected ZIP entries exceed the uncompressed byte budget"
+        ))
+    ));
+    assert!(!target.exists());
+    assert_eq!(server.requests().len(), request_count);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_zip_cancellation_removes_staging_and_does_not_block_download_publication() {
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let payload = b"zip entry";
+    let name = "entry.bin";
+    let fixture = zip_fixture(&[(name, payload, 0)], false);
+    let data_start = fixture.offsets[0] + 30 + name.len();
+    let range = data_start..data_start + payload.len();
+    let archive = Arc::new(fixture.bytes);
+    let (_release, hold) = watch::channel(false);
+    let (entered, mut wait_for_body) = watch::channel(false);
+    let server = Server::new(move |req| {
+        let mut reply = Reply::resource(req, &archive, "\"zip-gated\"");
+        if req.range().as_ref() == Some(&range) {
+            reply.body_gate = Some(hold.clone());
+            entered.send_replace(true);
+        }
+        reply
+    })
+    .await;
+    let preview = engine.probe_remote_zip(&server.url("/zip")).await.unwrap();
+    let options = RemoteZipExtractOptions::default();
+    let target = dir.path.join("zip-output");
+    let running = engine.clone();
+    let extraction_target = target.clone();
+    let cancel = options.cancel.clone();
+    let extraction = tokio::spawn(async move {
+        running
+            .fetch_remote_zip_entries_with_options(
+                &preview,
+                &[name.into()],
+                &extraction_target,
+                &options,
+                |_| unreachable!(),
+            )
+            .await
+    });
+    timeout(WAIT, wait_for_body.wait_for(|started| *started))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+    let unrelated = Arc::new(b"unrelated output".to_vec());
+    let data = unrelated.clone();
+    let other = Server::new(move |req| Reply::resource(req, &data, "\"independent\"")).await;
+    let id = engine
+        .add_http_download(request(
+            other.url("/independent"),
+            Some("independent.bin"),
+            1,
+        ))
+        .await
+        .unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("independent.bin", &unrelated).await;
+    assert!(!extraction.is_finished());
+    cancel.cancel();
+    assert!(matches!(
+        timeout(WAIT, extraction).await.unwrap().unwrap(),
+        Err(EngineError::Interrupted)
+    ));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     engine.shutdown().await.unwrap();
 }
 

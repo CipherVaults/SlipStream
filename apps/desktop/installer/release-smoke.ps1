@@ -1,0 +1,144 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidatePattern('\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z')]
+    [string]$Version,
+    [string]$AssetDirectory = 'release-assets',
+    [string]$StagedExecutable = 'target/release/stage/SlipStream.exe',
+    [switch]$PortableOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$scratch = [IO.Path]::GetFullPath((Join-Path $env:TEMP ('slipstream-release-smoke-' + [guid]::NewGuid())))
+$oldLocalAppData = $env:LOCALAPPDATA
+$bundleFiles = @('SlipStream.exe', 'THIRD_PARTY_NOTICES.md',
+    'bin\slipstream-native-host.exe', 'bin\yt-dlp.exe', 'bin\ffmpeg.exe', 'bin\ffprobe.exe',
+    'bin\yt-dlp-LICENSE.txt', 'bin\ffmpeg-LICENSE.txt', 'bin\ffmpeg-README.txt')
+foreach ($browser in @('chrome', 'firefox')) {
+    foreach ($file in @('manifest.json', 'popup.html', 'early.js', 'background.js', 'content.js',
+        'tldts-LICENSE.txt', 'tldts-core-LICENSE.txt', 'icons\icon16.png', 'icons\icon32.png',
+        'icons\icon48.png', 'icons\icon128.png')) {
+        $bundleFiles += "extensions\$browser\$file"
+    }
+}
+
+function Invoke-SmokeProcess([string]$Image, [string]$Arguments, [string]$OutputPath) {
+    $options = [Diagnostics.ProcessStartInfo]::new($Image, $Arguments)
+    $options.WorkingDirectory = $scratch
+    $options.UseShellExecute = $false
+    $options.CreateNoWindow = $true
+    $options.RedirectStandardOutput = [bool]$OutputPath
+    $process = [Diagnostics.Process]::Start($options)
+    try {
+        if ($OutputPath) { $stdout = $process.StandardOutput.ReadToEndAsync() }
+        if (-not $process.WaitForExit(90000)) {
+            $process.Kill()
+            $null = $process.WaitForExit(2000)
+            throw "Timed out running $Image"
+        }
+        if ($process.ExitCode -ne 0) { throw "$Image exited with code $($process.ExitCode)." }
+        if ($OutputPath) { [IO.File]::WriteAllText($OutputPath, $stdout.GetAwaiter().GetResult()) }
+    } finally { $process.Dispose() }
+}
+
+function Assert-ExtensionBundle([string]$Directory, [string]$Browser, [string]$ExpectedVersion) {
+    $manifest = Get-Content -LiteralPath (Join-Path $Directory 'manifest.json') -Raw | ConvertFrom-Json
+    $manifestVersion = $manifest.manifest_version
+    if ($manifest.version -cne $ExpectedVersion -or $manifestVersion -ne 3 -or
+        ($manifestVersion -isnot [int] -and $manifestVersion -isnot [long])) {
+        throw "Expected a Manifest V3 bundle for $Browser at version $ExpectedVersion."
+    }
+    $optional = $manifest.optional_permissions
+    if ($optional -isnot [array] -or $optional.Count -ne 1 -or $optional[0] -cne 'cookies' -or
+        $manifest.permissions -contains 'cookies') {
+        throw "Expected cookies as the sole optional permission for $Browser."
+    }
+    $popup = Get-Content -LiteralPath (Join-Path $Directory 'popup.html') -Raw
+    foreach ($kind in @('js', 'css')) {
+        $asset = [regex]::Match($popup, "assets/popup-[A-Za-z0-9_-]+\.$kind\b")
+        if (-not $asset.Success -or -not [IO.File]::Exists((Join-Path $Directory $asset.Value))) {
+            throw "Missing bundled popup $kind for $Browser."
+        }
+    }
+}
+
+function Assert-Bundle([string]$Root) {
+    foreach ($file in $bundleFiles) {
+        if (-not [IO.File]::Exists((Join-Path $Root $file))) { throw "Bundle is missing $file in $Root" }
+    }
+    foreach ($browser in @('chrome', 'firefox')) {
+        Assert-ExtensionBundle (Join-Path $Root "extensions\$browser") $browser $Version
+    }
+
+    $image = Join-Path $Root 'SlipStream.exe'
+    $output = Join-Path $scratch 'version.txt'
+    Invoke-SmokeProcess $image '--version' $output
+    if ((Get-Content -Raw -LiteralPath $output).Trim() -cne "SlipStream $Version") {
+        throw "Unexpected version reported by $image."
+    }
+    # The workflow separately checks the staged executable's embedded Windows manifest.
+    $expected = (Get-FileHash -LiteralPath $StagedExecutable -Algorithm SHA256).Hash
+    $actual = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash
+    if ($actual -cne $expected) { throw "Packaged executable differs from the manifest-checked binary: $image" }
+}
+
+function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge) {
+    # NSIS requires /D= and _?= to be last and unquoted, even for paths with spaces.
+    Invoke-SmokeProcess $Setup "/S /D=$Root"
+    Assert-Bundle $Root
+    $ownership = Join-Path $Root 'install-manifest.json'
+    if (-not [IO.File]::Exists($ownership)) { throw 'Installer did not record package ownership.' }
+    $privateData = Join-Path $Root 'settings.json'
+    $unrelated = Join-Path $Root 'unrelated.txt'
+    $personal = Join-Path $Root 'downloads\settings.json'
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($personal)) | Out-Null
+    [IO.File]::WriteAllText($privateData, '{}')
+    [IO.File]::WriteAllText($unrelated, 'unrelated fixture')
+    [IO.File]::WriteAllText($personal, 'personal download fixture')
+
+    # Run a copy so the uninstaller can remove its installed executable and we can wait for it.
+    $uninstaller = Join-Path $scratch 'uninstall-fixture.exe'
+    Copy-Item -LiteralPath (Join-Path $Root 'Uninstall.exe') -Destination $uninstaller -Force
+    $flags = if ($Purge) { '/S /PURGE' } else { '/S' }
+    Invoke-SmokeProcess $uninstaller "$flags _?=$Root"
+
+    foreach ($file in $bundleFiles + 'Uninstall.exe') {
+        if ([IO.File]::Exists((Join-Path $Root $file))) { throw "Uninstall left $file in $Root" }
+    }
+    foreach ($file in @($unrelated, $personal)) {
+        if (-not [IO.File]::Exists($file)) { throw "Uninstall removed the unrelated fixture $file" }
+    }
+    foreach ($file in @($privateData, $ownership)) {
+        if ([IO.File]::Exists($file) -eq $Purge.IsPresent) { throw "Unexpected uninstall result for $file" }
+    }
+}
+
+[IO.Directory]::CreateDirectory($scratch) | Out-Null
+try {
+    $env:LOCALAPPDATA = Join-Path $scratch 'local app data'
+    [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
+    $assets = (Resolve-Path -LiteralPath $AssetDirectory).Path
+    $portable = Join-Path $scratch 'portable package'
+    Expand-Archive -LiteralPath (Join-Path $assets "SlipStream-$Version-windows-x64-portable.zip") -DestinationPath $portable
+    if (-not [IO.File]::Exists((Join-Path $portable 'portable.flag'))) { throw 'Portable marker is missing.' }
+    Assert-Bundle $portable
+    Write-Output 'PASS packaged_portable_zip'
+
+    if (-not $PortableOnly) {
+        # The real installer also changes per-user registry keys and shortcut locations.
+        if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Installer smoke requires a disposable GitHub-hosted Windows runner. Use -PortableOnly for local validation.'
+        }
+        $setup = Join-Path $assets "SlipStream_${Version}_x64-setup.exe"
+        Test-Installer $setup (Join-Path $scratch "standard O'Brien [test]")
+        Write-Output 'PASS silent_installer_standard_uninstall'
+        Test-Installer $setup (Join-Path $scratch "purge O'Brien [test]") -Purge
+        Write-Output 'PASS silent_installer_complete_removal'
+    }
+} finally {
+    $env:LOCALAPPDATA = $oldLocalAppData
+    $scratchRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\slipstream-release-smoke-'
+    if ($scratch.StartsWith($scratchRoot, [StringComparison]::OrdinalIgnoreCase) -and [IO.Directory]::Exists($scratch)) {
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
+}

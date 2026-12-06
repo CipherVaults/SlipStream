@@ -284,6 +284,8 @@ pub(super) fn run(suite: &mut Suite) {
                         } else {
                             "download:SLIPSTREAM|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
                         },
+                        "--progress-template",
+                        "postprocess:SLIPSTREAM_POSTPROCESS:%(progress.status)s",
                     ]
                     .into_iter()
                     .map(OsString::from)

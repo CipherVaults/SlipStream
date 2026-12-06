@@ -2,7 +2,7 @@
 Unicode true
 
 !ifndef VERSION
-  !define VERSION "4.0.1"
+  !define VERSION "4.0.2"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined (/DSTAGE_DIR=path)"
@@ -13,14 +13,14 @@ Unicode true
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
-!include "StrFunc.nsh"
-${StrStr}
 
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "SlipStream"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "SlipStream Setup"
+VIAddVersionKey "CompanyName" "CipherVaults"
+VIAddVersionKey "LegalCopyright" "Mohamed Sayed"
 
 Name "SlipStream ${VERSION}"
 OutFile "${OUTFILE}"
@@ -50,25 +50,31 @@ SetCompressor /SOLID lzma
 
 Var IsUpdateMode
 Var ShouldRelaunch
-Var WaitTries
+Var PurgeData
 
 Function .onInit
   StrCpy $IsUpdateMode "0"
   StrCpy $ShouldRelaunch "0"
   ${GetParameters} $R0
 
-  ${StrStr} $R1 $R0 "/UPDATE"
-  ${If} $R1 != ""
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+  ${AndIf} $R1 == ""
     StrCpy $IsUpdateMode "1"
   ${EndIf}
 
-  ${StrStr} $R2 $R0 "/P"
-  ${If} $R2 != ""
+  ClearErrors
+  ${GetOptions} $R0 "/P" $R2
+  ${IfNot} ${Errors}
+  ${AndIf} $R2 == ""
     SetSilent silent
   ${EndIf}
 
-  ${StrStr} $R3 $R0 "/R"
-  ${If} $R3 != ""
+  ClearErrors
+  ${GetOptions} $R0 "/R" $R3
+  ${IfNot} ${Errors}
+  ${AndIf} $R3 == ""
     StrCpy $ShouldRelaunch "1"
   ${EndIf}
 
@@ -77,45 +83,41 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
-Function EnsureExeUnlocked
-  Pop $R9 ; path to check
-  StrCpy $WaitTries 0
-  loop_wait:
-    ${If} ${FileExists} "$R9"
-      ClearErrors
-      FileOpen $0 "$R9" a
-      ${If} ${Errors}
-        IntOp $WaitTries $WaitTries + 1
-        ${If} $WaitTries == 8
-          ; Graceful stop first via PID/path-scoped PowerShell query (never /T)
-          nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process | Where-Object { try { $_.Path -eq ''$R9'' } catch { $false } } | Stop-Process -ErrorAction SilentlyContinue"'
-          Pop $1
-          Pop $2
-        ${ElseIf} $WaitTries == 14
-          nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process | Where-Object { try { $_.Path -eq ''$R9'' } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue"'
-          Pop $1
-          Pop $2
-        ${ElseIf} $WaitTries >= 22
-          Abort "Close SlipStream before installing or updating ($R9 is still in use)."
-        ${EndIf}
-        Sleep 350
-        Goto loop_wait
-      ${Else}
-        FileClose $0
-      ${EndIf}
-    ${EndIf}
+!macro Maintenance action
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=installer-maintenance.ps1 "installer-maintenance.ps1"
+  System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", w "$INSTDIR") i.r0'
+  ${If} $0 == 0
+    SetErrorLevel 1
+    Abort "Could not configure SlipStream installer maintenance."
+  ${EndIf}
+  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-maintenance.ps1" -Action ${action}'
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", p 0)'
+  ${If} $0 != "0"
+    SetErrorLevel 1
+    IfSilent +2
+    MessageBox MB_OK|MB_ICONSTOP "SlipStream maintenance failed. Close SlipStream and check that the installation files are accessible, then try again."
+    Abort
+  ${EndIf}
+!macroend
+
+Function un.onInit
+  StrCpy $PurgeData "0"
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/PURGE" $R1
+  ${IfNot} ${Errors}
+  ${AndIf} $R1 == ""
+    StrCpy $PurgeData "1"
+  ${EndIf}
 FunctionEnd
 
 Section "SlipStream" SecMain
   SectionIn RO
 
-  ; Wait cleanly for any existing installed SlipStream / native-host processes to unlock binaries
-  Push "$INSTDIR\SlipStream.exe"
-  Call EnsureExeUnlocked
-  Push "$INSTDIR\slipstream-desktop.exe"
-  Call EnsureExeUnlocked
-  Push "$INSTDIR\bin\slipstream-native-host.exe"
-  Call EnsureExeUnlocked
+  !insertmacro Maintenance Unlock
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\SlipStream.exe"
@@ -138,8 +140,11 @@ Section "SlipStream" SecMain
   File "${STAGE_DIR}\extensions\chrome\early.js"
   File "${STAGE_DIR}\extensions\chrome\background.js"
   File "${STAGE_DIR}\extensions\chrome\content.js"
+  File "${STAGE_DIR}\extensions\chrome\tldts-LICENSE.txt"
+  File "${STAGE_DIR}\extensions\chrome\tldts-core-LICENSE.txt"
   SetOutPath "$INSTDIR\extensions\chrome\assets"
-  File /r "${STAGE_DIR}\extensions\chrome\assets\*.*"
+  File "${STAGE_DIR}\extensions\chrome\assets\popup-*.js"
+  File "${STAGE_DIR}\extensions\chrome\assets\popup-*.css"
   SetOutPath "$INSTDIR\extensions\chrome\icons"
   File "${STAGE_DIR}\extensions\chrome\icons\icon16.png"
   File "${STAGE_DIR}\extensions\chrome\icons\icon32.png"
@@ -152,21 +157,26 @@ Section "SlipStream" SecMain
   File "${STAGE_DIR}\extensions\firefox\early.js"
   File "${STAGE_DIR}\extensions\firefox\background.js"
   File "${STAGE_DIR}\extensions\firefox\content.js"
+  File "${STAGE_DIR}\extensions\firefox\tldts-LICENSE.txt"
+  File "${STAGE_DIR}\extensions\firefox\tldts-core-LICENSE.txt"
   SetOutPath "$INSTDIR\extensions\firefox\assets"
-  File /r "${STAGE_DIR}\extensions\firefox\assets\*.*"
+  File "${STAGE_DIR}\extensions\firefox\assets\popup-*.js"
+  File "${STAGE_DIR}\extensions\firefox\assets\popup-*.css"
   SetOutPath "$INSTDIR\extensions\firefox\icons"
   File "${STAGE_DIR}\extensions\firefox\icons\icon16.png"
   File "${STAGE_DIR}\extensions\firefox\icons\icon32.png"
   File "${STAGE_DIR}\extensions\firefox\icons\icon48.png"
   File "${STAGE_DIR}\extensions\firefox\icons\icon128.png"
 
-  ; Remove legacy v1.x Tauri desktop binary cleanly after replacement
+  ; Remove the legacy desktop binary after replacement
   ${If} ${FileExists} "$INSTDIR\slipstream-desktop.exe"
     Delete "$INSTDIR\slipstream-desktop.exe"
   ${EndIf}
 
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  !insertmacro Maintenance Record
+  SetOutPath "$INSTDIR"
 
   ; Write Add/Remove Programs metadata (per-user HKCU)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SlipStream" "DisplayName" "SlipStream"
@@ -224,57 +234,34 @@ Section "SlipStream" SecMain
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process | Where-Object { try { $_.Path -like ''$INSTDIR\*'' } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue"'
-  Pop $0
-  Pop $1
-  Sleep 450
+  ${If} $PurgeData != "1"
+    IfSilent +3
+    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION \
+      "Also remove SlipStream settings, transfer history, saved credentials and caches? Personal downloads are kept." IDNO +2
+    StrCpy $PurgeData "1"
+  ${EndIf}
+
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SlipStream" "InstallLocation"
+  ${If} $0 != "$INSTDIR"
+    ${AndIf} $0 != "$INSTDIR\"
+    SetErrorLevel 1
+    IfSilent +2
+    MessageBox MB_OK|MB_ICONSTOP "This uninstaller is outside the registered SlipStream installation."
+    Abort
+  ${EndIf}
+
+  !insertmacro Maintenance Unlock
+  !insertmacro Maintenance Remove
+  ${If} $PurgeData == "1"
+    !insertmacro Maintenance Purge
+  ${EndIf}
 
   Delete "$SMPROGRAMS\SlipStream\SlipStream.lnk"
   Delete "$SMPROGRAMS\SlipStream\Uninstall SlipStream.lnk"
   RMDir "$SMPROGRAMS\SlipStream"
   Delete "$DESKTOP\SlipStream.lnk"
 
-  ; Remove only installer-owned files (preserve user data/downloads inside $INSTDIR)
-  Delete "$INSTDIR\bin\slipstream-native-host.exe"
-  Delete "$INSTDIR\bin\yt-dlp.exe"
-  Delete "$INSTDIR\bin\ffmpeg.exe"
-  Delete "$INSTDIR\bin\ffprobe.exe"
-  Delete "$INSTDIR\bin\yt-dlp-LICENSE.txt"
-  Delete "$INSTDIR\bin\ffmpeg-LICENSE.txt"
-  Delete "$INSTDIR\bin\ffmpeg-README.txt"
-  RMDir "$INSTDIR\bin"
-
-  RMDir /r "$INSTDIR\extensions\chrome\assets"
-  Delete "$INSTDIR\extensions\chrome\icons\icon16.png"
-  Delete "$INSTDIR\extensions\chrome\icons\icon32.png"
-  Delete "$INSTDIR\extensions\chrome\icons\icon48.png"
-  Delete "$INSTDIR\extensions\chrome\icons\icon128.png"
-  RMDir "$INSTDIR\extensions\chrome\icons"
-  Delete "$INSTDIR\extensions\chrome\manifest.json"
-  Delete "$INSTDIR\extensions\chrome\popup.html"
-  Delete "$INSTDIR\extensions\chrome\early.js"
-  Delete "$INSTDIR\extensions\chrome\background.js"
-  Delete "$INSTDIR\extensions\chrome\content.js"
-  RMDir "$INSTDIR\extensions\chrome"
-
-  RMDir /r "$INSTDIR\extensions\firefox\assets"
-  Delete "$INSTDIR\extensions\firefox\icons\icon16.png"
-  Delete "$INSTDIR\extensions\firefox\icons\icon32.png"
-  Delete "$INSTDIR\extensions\firefox\icons\icon48.png"
-  Delete "$INSTDIR\extensions\firefox\icons\icon128.png"
-  RMDir "$INSTDIR\extensions\firefox\icons"
-  Delete "$INSTDIR\extensions\firefox\manifest.json"
-  Delete "$INSTDIR\extensions\firefox\popup.html"
-  Delete "$INSTDIR\extensions\firefox\early.js"
-  Delete "$INSTDIR\extensions\firefox\background.js"
-  Delete "$INSTDIR\extensions\firefox\content.js"
-  RMDir "$INSTDIR\extensions\firefox"
-  RMDir "$INSTDIR\extensions"
-
-  Delete "$INSTDIR\SlipStream.exe"
-  Delete "$INSTDIR\slipstream-desktop.exe"
-  Delete "$INSTDIR\geoip.csv.gz"
-  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  SetOutPath "$TEMP"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

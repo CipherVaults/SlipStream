@@ -35,6 +35,18 @@ impl RetryTool {
     pub fn attempts(&self, case: &str) -> String {
         fs::read_to_string(self.root.join(case)).unwrap()
     }
+
+    pub fn runtime_dir(&self, executable: &str, version: &str) -> PathBuf {
+        let directory = self.root.join(executable);
+        fs::create_dir(&directory).unwrap();
+        fs::copy(
+            self.executable(),
+            directory.join(format!("{executable}{}", env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+        fs::write(directory.join("runtime-version.txt"), version).unwrap();
+        directory
+    }
 }
 
 impl Drop for RetryTool {

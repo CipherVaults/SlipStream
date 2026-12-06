@@ -1,4 +1,8 @@
 use crate::{
+    media_store::{
+        checkpoint_path, owned_checkpoint, public_media_url, MediaState, MediaStore, StoredJob,
+        REFRESH_MEDIA_LINK,
+    },
     paths::{canonical_directory, confined_target, ensure_safe_tree, invalid},
     tools::{default_managed_bin_dir, discover_media_toolchain_cached, ToolchainCache},
 };
@@ -10,14 +14,15 @@ use slipstream_media::{
 };
 use slipstream_protocol::{
     safe_join_under, sanitize_filename, sanitize_title_to_filename, validate_http_url,
-    AddMediaDownloadRequest, AppSettings, TransferKind, TransferSnapshot, TransferStatus,
-    UI_SEGMENT_COUNT,
+    AddMediaDownloadRequest, AppSettings, MediaPhase, TransferKind, TransferSnapshot,
+    TransferStatus, UI_SEGMENT_COUNT,
 };
 use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, watch, Mutex as AsyncMutex},
@@ -53,13 +58,15 @@ pub(crate) struct MediaJobRunOptions {
 }
 
 pub(crate) struct MediaJob {
-    request: AddMediaDownloadRequest,
-    directory: PathBuf,
-    // The coordinator owns the snapshot position and total for each child job.
-    coordinated_entry: bool,
-    data: Mutex<MediaData>,
+    state: Arc<MediaJobState>,
     run: AsyncMutex<Option<MediaRun>>,
-    stream_resume: Mutex<Option<StagingDir>>,
+}
+
+pub(crate) struct MediaJobState {
+    request: Mutex<(AddMediaDownloadRequest, bool)>,
+    directory: PathBuf,
+    store: Option<Arc<MediaStore>>,
+    data: Mutex<MediaData>,
     speed_limit: watch::Sender<Option<u64>>,
 }
 
@@ -67,6 +74,21 @@ struct MediaData {
     snapshot: TransferSnapshot,
     outputs: Vec<String>,
     playlist: PlaylistProgress,
+    stream_resume: Option<PathBuf>,
+    // The coordinator owns the snapshot position and total for each child job.
+    coordinated_entry: bool,
+    last_saved: Instant,
+}
+
+impl MediaData {
+    fn saved(&self) -> MediaState {
+        MediaState {
+            snapshot: self.snapshot.clone(),
+            outputs: self.outputs.clone(),
+            stream_resume: self.stream_resume.clone(),
+            coordinated_entry: self.coordinated_entry,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -132,7 +154,12 @@ impl MediaJob {
         directory: PathBuf,
         playlist: Option<PlaylistJobMeta>,
     ) -> Result<Self, String> {
-        let mut url = validate_http_url(&request.url).map_err(|error| error.to_string())?;
+        let url = validate_http_url(&request.url).map_err(|error| error.to_string())?;
+        if let Some(format_id) = request.format_id.as_deref() {
+            slipstream_media::args::validate_format_id(format_id)
+                .map_err(|error| error.to_string())?;
+        }
+        request.save_dir = Some(directory.to_string_lossy().into_owned());
         let filename = request
             .filename
             .as_deref()
@@ -140,8 +167,6 @@ impl MediaJob {
             .transpose()
             .map_err(|error| error.to_string())?;
         request.filename.clone_from(&filename);
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
         let mut format_tags = Vec::new();
         if let Some(format_id) = request
             .format_id
@@ -169,7 +194,7 @@ impl MediaJob {
             kind: TransferKind::Media,
             status: TransferStatus::Queued,
             filename: filename.unwrap_or_else(|| "Media download".into()),
-            source_url: url.to_string(),
+            source_url: public_media_url(&request.url),
             source_domain: url.host_str().unwrap_or_default().to_owned(),
             save_dir: directory.to_string_lossy().into_owned(),
             total_bytes: None,
@@ -182,6 +207,7 @@ impl MediaJob {
             active_peers: 0,
             protocol_label: "yt-dlp".into(),
             format_tags,
+            media_phase: None,
             ui_segments: [0.0; UI_SEGMENT_COUNT],
             segments: Vec::new(),
             sha256_verified: None,
@@ -205,20 +231,164 @@ impl MediaJob {
             updated_at: now,
         };
         Ok(Self {
-            request,
-            directory,
-            coordinated_entry,
-            data: Mutex::new(MediaData {
-                snapshot,
-                outputs: Vec::new(),
-                playlist: PlaylistProgress::default(),
+            state: Arc::new(MediaJobState {
+                request: Mutex::new((request, false)),
+                directory,
+                store: None,
+                data: Mutex::new(MediaData {
+                    snapshot,
+                    outputs: Vec::new(),
+                    playlist: PlaylistProgress::default(),
+                    stream_resume: None,
+                    coordinated_entry,
+                    last_saved: Instant::now(),
+                }),
+                speed_limit: watch::channel(None).0,
             }),
             run: AsyncMutex::new(None),
-            stream_resume: Mutex::new(None),
-            speed_limit: watch::channel(None).0,
         })
     }
 
+    pub(crate) fn with_store(mut self, store: Arc<MediaStore>) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("new media job state is unique")
+            .store = Some(store);
+        self
+    }
+
+    pub(crate) fn restore(job: StoredJob, store: Arc<MediaStore>) -> Self {
+        let MediaState {
+            snapshot,
+            outputs,
+            stream_resume,
+            coordinated_entry,
+        } = job.state;
+        let directory = PathBuf::from(&snapshot.save_dir);
+        let speed_limit = watch::channel(snapshot.speed_limit_bps).0;
+        Self {
+            state: Arc::new(MediaJobState {
+                request: Mutex::new((job.request, job.needs_refresh)),
+                directory,
+                store: Some(store),
+                data: Mutex::new(MediaData {
+                    snapshot,
+                    outputs,
+                    playlist: PlaylistProgress::default(),
+                    stream_resume,
+                    coordinated_entry,
+                    last_saved: Instant::now(),
+                }),
+                speed_limit,
+            }),
+            run: AsyncMutex::new(None),
+        }
+    }
+
+    pub(crate) async fn start(self: &Arc<Self>, options: MediaJobRunOptions) -> Result<(), String> {
+        self.ensure_link_ready()?;
+        let request = self.request();
+        let mut run = self.run.lock().await;
+        {
+            let mut data = self.data.lock().unwrap();
+            let coordinated_entry = data.coordinated_entry;
+            let MediaData {
+                snapshot, playlist, ..
+            } = &mut *data;
+            MediaJobState::ensure_can_start(snapshot.status)?;
+            let previous = snapshot.clone();
+            snapshot.status = TransferStatus::Probing;
+            snapshot.media_phase = Some(MediaPhase::Probing);
+            if !snapshot.resumable {
+                snapshot.downloaded_bytes = 0;
+                snapshot.total_bytes = None;
+                snapshot.ui_segments.fill(0.0);
+            }
+            snapshot.error_message = None;
+            snapshot.completion_notice = None;
+            snapshot.updated_at = Utc::now();
+            if request.download_playlist && !coordinated_entry {
+                snapshot.playlist_index = None;
+            }
+            *playlist = PlaylistProgress::default();
+            self.persist_transition(&mut data, previous)?;
+        }
+        if let Some(previous) = run.as_mut() {
+            let _ = (&mut previous.task).await;
+        }
+        self.set_speed_limit(options.speed_limit_bps);
+        let (stop, stopped) = watch::channel(false);
+        let job = self.state.clone();
+        let task = tokio::spawn(async move { job.download(options, stopped).await });
+        *run = Some(MediaRun { stop, task });
+        Ok(())
+    }
+
+    pub(crate) async fn stop(&self, status: TransferStatus) -> Result<(), String> {
+        self.stop_with(status, status == TransferStatus::Canceled)
+            .await
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), String> {
+        if matches!(
+            self.status(),
+            TransferStatus::Active | TransferStatus::Probing | TransferStatus::Remuxing
+        ) {
+            self.stop_with(TransferStatus::Paused, true).await
+        } else {
+            self.persist(&mut self.data.lock().unwrap())
+        }
+    }
+
+    async fn stop_with(&self, status: TransferStatus, allow_finished: bool) -> Result<(), String> {
+        let mut run = self.run.lock().await;
+        if let Some(current) = run.as_mut() {
+            current.stop.send_replace(true);
+            let outcome = (&mut current.task).await;
+            *run = None;
+            outcome.map_err(|error| error.to_string())?;
+        }
+        let mut data = self.data.lock().unwrap();
+        let checkpoint = if status == TransferStatus::Canceled {
+            data.stream_resume.take()
+        } else {
+            None
+        };
+        let snapshot = &mut data.snapshot;
+        if matches!(
+            snapshot.status,
+            TransferStatus::Completed | TransferStatus::Canceled
+        ) {
+            if !allow_finished {
+                return Err("transfer has already finished".into());
+            }
+        } else {
+            snapshot.status = status;
+            snapshot.media_phase = None;
+            if status == TransferStatus::Canceled {
+                snapshot.resumable = false;
+            }
+            snapshot.download_speed_bps = 0;
+            snapshot.eta_seconds = None;
+            snapshot.active_connections = 0;
+            snapshot.updated_at = Utc::now();
+        }
+        let result = self.persist(&mut data);
+        if let Some(path) = checkpoint {
+            self.clean_checkpoint(&data.snapshot.id, path);
+        }
+        result
+    }
+}
+
+impl std::ops::Deref for MediaJob {
+    type Target = MediaJobState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl MediaJobState {
     pub(crate) fn snapshot(&self) -> TransferSnapshot {
         self.data.lock().unwrap().snapshot.clone()
     }
@@ -227,8 +397,62 @@ impl MediaJob {
         self.data.lock().unwrap().outputs.clone()
     }
 
-    pub(crate) fn request(&self) -> &AddMediaDownloadRequest {
-        &self.request
+    pub(crate) fn record(&self) -> (AddMediaDownloadRequest, MediaState) {
+        (self.request(), self.data.lock().unwrap().saved())
+    }
+
+    pub(crate) fn request(&self) -> AddMediaDownloadRequest {
+        self.request.lock().unwrap().0.clone()
+    }
+
+    pub(crate) fn ensure_link_ready(&self) -> Result<(), String> {
+        if self.request.lock().unwrap().1 {
+            Err(REFRESH_MEDIA_LINK.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn refresh_link(
+        &self,
+        url: url::Url,
+        headers: HashMap<String, String>,
+    ) -> Result<(), String> {
+        let mut request = self.request.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
+        Self::ensure_can_start(data.snapshot.status)?;
+        let mut updated = request.0.clone();
+        updated.url = url.as_str().into();
+        updated.headers = headers;
+        let mut state = data.saved();
+        state.snapshot.source_url = public_media_url(&updated.url);
+        state.snapshot.source_domain = url.host_str().unwrap_or_default().into();
+        state.snapshot.error_message = None;
+        state.snapshot.updated_at = Utc::now();
+        if let Some(store) = &self.store {
+            store
+                .refresh(&updated, &state)
+                .map_err(|error| error.to_string())?;
+        }
+        *request = (updated, false);
+        data.snapshot = state.snapshot;
+        Ok(())
+    }
+
+    fn persist(&self, data: &mut MediaData) -> Result<(), String> {
+        if let Some(store) = &self.store {
+            store
+                .update_state(&data.saved())
+                .map_err(|error| error.to_string())?;
+        }
+        data.last_saved = Instant::now();
+        Ok(())
+    }
+
+    fn persist_event(&self, data: &mut MediaData) {
+        if let Err(error) = self.persist(data) {
+            tracing::warn!(%error, "could not save media state");
+        }
     }
 
     pub(crate) fn status(&self) -> TransferStatus {
@@ -250,94 +474,44 @@ impl MediaJob {
         let mut data = self.data.lock().unwrap();
         let snapshot = &mut data.snapshot;
         Self::ensure_can_start(snapshot.status)?;
+        let previous = snapshot.clone();
         snapshot.status = TransferStatus::Queued;
+        snapshot.media_phase = None;
         snapshot.error_message = None;
         snapshot.updated_at = Utc::now();
-        Ok(())
+        self.persist_transition(&mut data, previous)
     }
 
     pub(crate) fn fail_queued_start(&self, error: String) {
         let mut data = self.data.lock().unwrap();
         data.snapshot.status = TransferStatus::Failed;
+        data.snapshot.media_phase = None;
         data.snapshot.error_message = Some(error);
         data.snapshot.updated_at = Utc::now();
-    }
-
-    pub(crate) async fn start(self: &Arc<Self>, options: MediaJobRunOptions) -> Result<(), String> {
-        let mut run = self.run.lock().await;
-        {
-            let mut data = self.data.lock().unwrap();
-            let MediaData {
-                snapshot, playlist, ..
-            } = &mut *data;
-            Self::ensure_can_start(snapshot.status)?;
-            snapshot.status = TransferStatus::Probing;
-            if !snapshot.resumable {
-                snapshot.downloaded_bytes = 0;
-                snapshot.total_bytes = None;
-                snapshot.ui_segments.fill(0.0);
-            }
-            snapshot.error_message = None;
-            snapshot.completion_notice = None;
-            snapshot.updated_at = Utc::now();
-            if self.request.download_playlist && !self.coordinated_entry {
-                snapshot.playlist_index = None;
-            }
-            *playlist = PlaylistProgress::default();
-        }
-        if let Some(previous) = run.as_mut() {
-            let _ = (&mut previous.task).await;
-        }
-        self.set_speed_limit(options.speed_limit_bps);
-        let (stop, stopped) = watch::channel(false);
-        let job = self.clone();
-        let task = tokio::spawn(async move { job.download(options, stopped).await });
-        *run = Some(MediaRun { stop, task });
-        Ok(())
+        self.persist_event(&mut data);
     }
 
     pub(crate) fn set_speed_limit(&self, rate: Option<u64>) {
         self.speed_limit.send_replace(rate);
-        self.data.lock().unwrap().snapshot.speed_limit_bps = rate;
-    }
-
-    pub(crate) async fn stop(&self, status: TransferStatus) -> Result<(), String> {
-        self.stop_with(status, status == TransferStatus::Canceled)
-            .await
-    }
-
-    pub(crate) async fn shutdown(&self) -> Result<(), String> {
-        self.stop_with(TransferStatus::Paused, true).await
-    }
-
-    async fn stop_with(&self, status: TransferStatus, allow_finished: bool) -> Result<(), String> {
-        let mut run = self.run.lock().await;
-        if let Some(current) = run.as_mut() {
-            current.stop.send_replace(true);
-            let outcome = (&mut current.task).await;
-            *run = None;
-            outcome.map_err(|error| error.to_string())?;
-        }
-        if status == TransferStatus::Canceled {
-            self.stream_resume.lock().unwrap().take();
-        }
         let mut data = self.data.lock().unwrap();
-        let snapshot = &mut data.snapshot;
-        if matches!(
-            snapshot.status,
-            TransferStatus::Completed | TransferStatus::Canceled
-        ) {
-            if !allow_finished {
-                return Err("transfer has already finished".into());
-            }
-        } else {
-            snapshot.status = status;
-            snapshot.download_speed_bps = 0;
-            snapshot.eta_seconds = None;
-            snapshot.active_connections = 0;
-            snapshot.updated_at = Utc::now();
+        if data.snapshot.speed_limit_bps != rate {
+            data.snapshot.speed_limit_bps = rate;
+            self.persist_event(&mut data);
         }
-        Ok(())
+    }
+
+    fn clean_checkpoint(&self, id: &str, path: PathBuf) {
+        if owned_checkpoint(&self.directory, id, &path) {
+            drop(StagingDir(path));
+        }
+    }
+
+    fn persist_transition(
+        &self,
+        data: &mut MediaData,
+        previous: TransferSnapshot,
+    ) -> Result<(), String> {
+        self.persist(data).inspect_err(|_| data.snapshot = previous)
     }
 
     async fn download(&self, options: MediaJobRunOptions, mut stopped: watch::Receiver<bool>) {
@@ -377,6 +551,7 @@ impl MediaJob {
                     completion_notice,
                 },
             )) => {
+                self.progress(MediaProgressEvent::Phase(MediaPhase::Verifying));
                 let directory = self.directory.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     publish(&directory, stage, &paths, |source, target| {
@@ -392,6 +567,11 @@ impl MediaJob {
         let (paths, outcome) = result;
         let mut data = self.data.lock().unwrap();
         data.outputs.extend(paths.iter().cloned());
+        let checkpoint = if outcome.is_ok() {
+            data.stream_resume.take()
+        } else {
+            None
+        };
         let snapshot = &mut data.snapshot;
         snapshot.download_speed_bps = 0;
         snapshot.eta_seconds = None;
@@ -399,8 +579,9 @@ impl MediaJob {
         snapshot.updated_at = Utc::now();
         match outcome {
             Ok(bytes) => {
-                self.stream_resume.lock().unwrap().take();
                 snapshot.status = TransferStatus::Completed;
+                snapshot.media_phase = Some(MediaPhase::Completed);
+                snapshot.resumable = false;
                 snapshot.completion_notice = completion_notice;
                 match paths.as_slice() {
                     [first] => snapshot.filename.clone_from(first),
@@ -417,12 +598,19 @@ impl MediaJob {
             }
             Err(error) => {
                 snapshot.status = TransferStatus::Failed;
+                snapshot.media_phase = None;
                 snapshot.error_message = Some(error.to_string());
             }
         }
+        let transfer_id = snapshot.id.clone();
+        let playlist_id = snapshot.playlist_id.clone();
+        self.persist_event(&mut data);
+        if let Some(path) = checkpoint {
+            self.clean_checkpoint(&transfer_id, path);
+        }
         let _ = media_finished.send(MediaJobEvent::Finished {
-            transfer_id: snapshot.id.clone(),
-            playlist_id: snapshot.playlist_id.clone(),
+            transfer_id,
+            playlist_id,
         });
     }
 
@@ -434,6 +622,7 @@ impl MediaJob {
         mut options: DownloadOptions,
         progress: mpsc::Sender<MediaProgressEvent>,
     ) -> Result<(StagingDir, DownloadOutcome), String> {
+        let mut request = self.request();
         let store = media_helper_store()?;
         if let Some(cache_dir) = options.cache_dir.take() {
             options.cache_dir = Some(
@@ -449,10 +638,10 @@ impl MediaJob {
             .join(format!(".slipstream-media-{}", Uuid::new_v4()));
         fs::create_dir(&path).map_err(|error| error.to_string())?;
         let stage = StagingDir(path);
-        if self.request.gallery {
+        if request.gallery {
             options.gallery_flat = true;
             let paths = download_gallery(
-                &self.request.url,
+                &request.url,
                 &stage.0,
                 &options,
                 &settings,
@@ -460,7 +649,7 @@ impl MediaJob {
                 Some(&progress),
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(media_error_message)?;
             return Ok((
                 stage,
                 DownloadOutcome {
@@ -485,52 +674,80 @@ impl MediaJob {
                         .map_err(|managed| format!("{error}. {managed}"))?
                 }
             };
-        if !self.request.download_playlist && self.request.playlist_items.is_none() {
+        if !request.download_playlist && request.playlist_items.is_none() {
             options.stream_resume_dir = Some(self.stream_resume_dir()?);
         }
         options.stream_control = Some(MediaTransferControl {
             speed_limit: self.speed_limit.subscribe(),
         });
-        let mut request = self.request.clone();
         request.save_dir = Some(stage.0.to_string_lossy().into_owned());
         let pipeline = MediaPipeline::new(tools, &stage.0).create_save_dir(false);
         let outcome = pipeline
             .download_with_summary(&request, &options, Some(&progress))
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(media_error_message)?;
         Ok((stage, outcome))
     }
 
     fn stream_resume_dir(&self) -> Result<PathBuf, String> {
-        let mut checkpoint = self.stream_resume.lock().unwrap();
-        if let Some(path) = checkpoint.as_ref().map(|stage| &stage.0) {
-            let resolved = canonical_directory(path).map_err(|error| error.to_string())?;
-            if &resolved != path {
-                return Err("media checkpoint directory changed".into());
+        let mut data = self.data.lock().unwrap();
+        let id = &data.snapshot.id;
+        if let Some(path) = &data.stream_resume {
+            if !owned_checkpoint(&self.directory, id, path) {
+                return Err(
+                    "The media checkpoint directory changed. Move the download to a safe folder."
+                        .into(),
+                );
             }
-            return Ok(resolved);
+            return Ok(path.clone());
         }
-        let path = self
-            .directory
-            .join(format!(".slipstream-ranges-{}", Uuid::new_v4()));
+        let path = checkpoint_path(&self.directory, id);
         fs::create_dir(&path).map_err(|error| error.to_string())?;
-        *checkpoint = Some(StagingDir(path.clone()));
+        data.stream_resume = Some(path.clone());
+        if let Err(error) = self.persist(&mut data) {
+            data.stream_resume = None;
+            drop(StagingDir(path));
+            return Err(error);
+        }
         Ok(path)
     }
-
     fn progress(&self, event: MediaProgressEvent) {
+        let request = self.request.lock().unwrap();
+        let request = &request.0;
         let mut data = self.data.lock().unwrap();
+        let coordinated_entry = data.coordinated_entry;
         let MediaData {
             snapshot, playlist, ..
         } = &mut *data;
+        let previous = (
+            snapshot.media_phase,
+            snapshot.playlist_index,
+            snapshot.resumable,
+        );
         match event {
-            MediaProgressEvent::Probing => snapshot.status = TransferStatus::Probing,
+            MediaProgressEvent::Probing => {
+                snapshot.status = TransferStatus::Probing;
+                snapshot.media_phase = Some(MediaPhase::Probing);
+            }
+            MediaProgressEvent::Phase(phase) => {
+                snapshot.status = match phase {
+                    MediaPhase::Probing | MediaPhase::Connecting => TransferStatus::Probing,
+                    MediaPhase::Merging | MediaPhase::Verifying => TransferStatus::Remuxing,
+                    MediaPhase::Completed => return,
+                    _ => TransferStatus::Active,
+                };
+                snapshot.media_phase = Some(phase);
+                snapshot.download_speed_bps = 0;
+                snapshot.eta_seconds = None;
+                snapshot.active_connections = 0;
+            }
             MediaProgressEvent::Probed {
                 title,
                 is_playlist,
                 playlist_count,
             } => {
-                if (is_playlist && !self.coordinated_entry) || self.request.filename.is_none() {
+                snapshot.status = TransferStatus::Active;
+                if (is_playlist && !coordinated_entry) || request.filename.is_none() {
                     if let Ok(name) = sanitize_title_to_filename(&title, "txt") {
                         snapshot.filename = name.strip_suffix(".txt").unwrap_or(&name).to_owned();
                     }
@@ -540,7 +757,7 @@ impl MediaJob {
                 } else {
                     Some(1)
                 };
-                if is_playlist && !self.coordinated_entry {
+                if is_playlist && !coordinated_entry {
                     snapshot.playlist_total = playlist.count;
                 }
             }
@@ -548,7 +765,7 @@ impl MediaJob {
                 update_download(snapshot, &progress, progress.percent().map(|p| p * 0.5));
             }
             MediaProgressEvent::DirectDownloading(progress) => {
-                snapshot.resumable = !self.request.gallery;
+                snapshot.resumable = !request.gallery;
                 snapshot.protocol_label = "HTTP".into();
                 update_download(snapshot, &progress, progress.percent().map(|p| p * 0.95));
             }
@@ -560,9 +777,9 @@ impl MediaJob {
             } => {
                 let (progress, percent) =
                     playlist.observe(playlist_index, playlist_count, format_id, progress);
-                if !self.coordinated_entry
-                    && (self.request.download_playlist
-                        || self.request.playlist_items.is_some()
+                if !coordinated_entry
+                    && (request.download_playlist
+                        || request.playlist_items.is_some()
                         || snapshot.playlist_total.is_some())
                 {
                     snapshot.playlist_index = playlist.index;
@@ -572,6 +789,7 @@ impl MediaJob {
             }
             MediaProgressEvent::Remuxing(_) => {
                 snapshot.status = TransferStatus::Remuxing;
+                snapshot.media_phase = Some(MediaPhase::Merging);
                 snapshot.download_speed_bps = 0;
                 snapshot.eta_seconds = None;
                 snapshot.active_connections = 0;
@@ -579,6 +797,36 @@ impl MediaJob {
             MediaProgressEvent::Completed { .. } | MediaProgressEvent::Failed { .. } => return,
         }
         snapshot.updated_at = Utc::now();
+        if previous
+            != (
+                snapshot.media_phase,
+                snapshot.playlist_index,
+                snapshot.resumable,
+            )
+            || data.last_saved.elapsed() >= Duration::from_secs(2)
+        {
+            self.persist_event(&mut data);
+        }
+    }
+}
+
+fn media_error_message(error: slipstream_media::MediaError) -> String {
+    use slipstream_media::MediaError;
+    match &error {
+        MediaError::ExpiredStream => REFRESH_MEDIA_LINK.into(),
+        MediaError::ToolFailed { stderr, .. }
+            if stderr.contains("failed while using private network credentials")
+                || ["401", "403", "410", "sign in", "login required"]
+                    .iter()
+                    .any(|text| stderr.to_ascii_lowercase().contains(text)) =>
+        {
+            REFRESH_MEDIA_LINK.into()
+        }
+        MediaError::Stream(_) => {
+            "The media stream could not be verified or downloaded. Refresh the link or retry."
+                .into()
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -588,6 +836,7 @@ fn update_download(
     percent: Option<f32>,
 ) {
     snapshot.status = TransferStatus::Active;
+    snapshot.media_phase = Some(MediaPhase::Downloading);
     snapshot.downloaded_bytes = if snapshot.resumable {
         snapshot.downloaded_bytes.max(progress.downloaded_bytes)
     } else {
@@ -863,11 +1112,14 @@ mod tests {
         };
         let job = MediaJob::new(request, PathBuf::new(), None).unwrap();
         job.progress(MediaProgressEvent::Probing);
+        assert_eq!(job.status(), TransferStatus::Probing);
         job.progress(MediaProgressEvent::Probed {
             title: "Single Video".into(),
             is_playlist: false,
             playlist_count: None,
         });
+        assert_eq!(job.status(), TransferStatus::Active);
+        assert_eq!(job.snapshot().downloaded_bytes, 0);
         job.progress(MediaProgressEvent::Downloading(DownloadProgress::default()));
 
         let fill_sum = |job: &MediaJob| -> f32 { job.snapshot().ui_segments.iter().sum() };

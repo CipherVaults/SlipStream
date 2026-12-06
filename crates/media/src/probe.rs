@@ -18,7 +18,7 @@ use crate::{
         validate_subtitle_language,
     },
     autoupdate::{retry_stale, HelperKind, HelperStore},
-    toolchain::{capture, command},
+    toolchain::{capture, command, ExtractionRuntime},
     BuildYtDlpArgs, MediaError, MediaToolchain, ResolvedBinary,
 };
 
@@ -49,18 +49,14 @@ pub async fn probe_url(
 ) -> Result<MediaProbeResult, MediaError> {
     let (active, leases) = tools.for_job().await?;
     let previous = active.require_ytdlp()?.clone();
-    let (runtime, _node) = if is_youtube_url(url) {
-        active.js_runtime(true).await
-    } else {
-        (None, None)
-    };
-    let runtime = runtime.as_ref();
     let probe_options = &options;
+    let probe_tools = &active;
     retry_stale(
         (previous.clone(), leases),
         |(binary, leases)| async move {
             let _leases = leases;
-            probe_with_runtime(&binary, url, probe_options, runtime).await
+            let mut runtime = probe_tools.extraction_runtime(url).await?;
+            probe_with_runtime(&binary, url, probe_options, &mut runtime).await
         },
         async {
             Ok(tools
@@ -106,27 +102,18 @@ pub async fn probe_url_with_helpers(
         .ok_or(MediaError::MissingTool { tool: "yt-dlp" })?;
     let previous = active.version.clone();
     let previous_path = active.path.clone();
-    let (runtime, _node) = if is_youtube_url(url) {
-        crate::toolchain::resolve_js_runtime(
-            settings
-                .media_power
-                .js_runtime_path
-                .as_deref()
-                .map(std::path::Path::new),
-            store,
-            auto_update,
-        )
-        .await
-    } else {
-        (None, None)
-    };
-    let runtime = runtime.as_ref();
+    let custom = settings
+        .media_power
+        .js_runtime_path
+        .as_deref()
+        .map(std::path::Path::new);
     let probe_options = &options;
     retry_stale(
         (active, lease),
         |(binary, lease)| async move {
             let _lease = lease;
-            probe_with_runtime(&binary, url, probe_options, runtime).await
+            let mut runtime = ExtractionRuntime::new(url, custom, store, auto_update).await?;
+            probe_with_runtime(&binary, url, probe_options, &mut runtime).await
         },
         async {
             let Some(store) = store_for_ytdlp.filter(|_| auto_update) else {
@@ -168,12 +155,8 @@ pub async fn probe_url_with_runtime_path(
     options: ProbeOptions,
     custom: Option<&std::path::Path>,
 ) -> Result<MediaProbeResult, MediaError> {
-    let runtime = if is_youtube_url(url) {
-        crate::jsruntime::discover(custom, None).await
-    } else {
-        None
-    };
-    probe_with_runtime(binary, url, &options, runtime.as_ref())
+    let mut runtime = ExtractionRuntime::new(url, custom, None, false).await?;
+    probe_with_runtime(binary, url, &options, &mut runtime)
         .await
         .map_err(|error| {
             crate::args::protect_ytdlp_error(
@@ -224,56 +207,79 @@ pub(crate) async fn run_probe(
     binary: &ResolvedBinary,
     builder: BuildYtDlpArgs,
     url: &str,
+    timeout: Duration,
 ) -> Result<Vec<u8>, MediaError> {
     let mut cmd = command(&binary.path, "yt-dlp");
     cmd.args(builder.build(url)?);
-    capture(
-        cmd,
-        &binary.path,
-        "yt-dlp",
-        Duration::from_secs(90),
-        32 * 1024 * 1024,
-    )
-    .await
+    capture(cmd, &binary.path, "yt-dlp", timeout, 8 * 1024 * 1024).await
 }
 
 pub(crate) async fn probe_with_runtime(
     binary: &ResolvedBinary,
     url: &str,
     options: &ProbeOptions,
-    runtime: Option<&crate::jsruntime::JsRuntime>,
+    runtime: &mut ExtractionRuntime<'_>,
 ) -> Result<MediaProbeResult, MediaError> {
-    let builder = probe_builder(url, options, runtime)?;
-    let youtube_needs_runtime = is_youtube_url(url) && runtime.is_none();
-    let output = match run_probe(binary, builder.clone(), url).await {
-        Err(err) if is_http_403_error(&err) => run_probe(binary, builder.force_ipv4(), url).await,
-        result => result,
+    let mut result = probe_once(binary, url, options, runtime).await;
+    if runtime.needs_fallback()
+        && match &result {
+            Ok(probe) => !options.playlist && !probe.is_playlist && probe.formats.is_empty(),
+            Err(error) => crate::jsruntime::is_runtime_error(error),
+        }
+        && runtime.enable_fallback().await
+    {
+        result = probe_once(binary, url, options, runtime).await;
     }
-    .map_err(|error| runtime_diagnostic(error, youtube_needs_runtime))?;
+    let missing = is_youtube_url(url) && runtime.selected().is_none();
+    match result {
+        Err(error) => {
+            runtime.record_failure(&error);
+            Err(runtime_diagnostic(error, missing))
+        }
+        Ok(mut probe) => {
+            if missing && !options.playlist && !probe.is_playlist && probe.formats.is_empty() {
+                probe.runtime_diagnostic =
+                    Some(crate::jsruntime::YOUTUBE_RUNTIME_DIAGNOSTIC.into());
+            }
+            Ok(probe)
+        }
+    }
+}
+
+async fn probe_once(
+    binary: &ResolvedBinary,
+    url: &str,
+    options: &ProbeOptions,
+    runtime: &ExtractionRuntime<'_>,
+) -> Result<MediaProbeResult, MediaError> {
+    let builder = probe_builder(url, options, runtime.selected())?;
+    let timeout = runtime
+        .startup_timeout()
+        .unwrap_or(Duration::from_secs(30))
+        .min(Duration::from_secs(30));
+    let output = tokio::time::timeout(timeout, async {
+        match run_probe(binary, builder.clone(), url, timeout).await {
+            Err(err) if is_http_403_error(&err) => {
+                run_probe(binary, builder.force_ipv4(), url, timeout).await
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|_| MediaError::Timeout {
+        tool: "yt-dlp",
+        timeout,
+    })??;
     let json = std::str::from_utf8(&output).map_err(|_| MediaError::InvalidToolOutput {
         tool: "yt-dlp",
         kind: "UTF-8 JSON",
     })?;
-    let mut probe = parse_ytdlp_probe_json(json, url)?;
-    if youtube_needs_runtime {
-        probe.runtime_diagnostic = Some(crate::jsruntime::YOUTUBE_RUNTIME_DIAGNOSTIC.into());
-    }
-    Ok(probe)
+    parse_ytdlp_probe_json(json, url)
 }
 
 pub(crate) fn runtime_diagnostic(mut error: MediaError, missing: bool) -> MediaError {
-    if let (
-        true,
-        MediaError::ToolFailed {
-            tool: "yt-dlp",
-            stderr,
-            ..
-        },
-    ) = (missing, &mut error)
-    {
-        if crate::autoupdate::is_likely_stale_extractor_error(stderr)
-            || stderr.to_ascii_lowercase().contains("javascript runtime")
-        {
+    if missing && crate::jsruntime::is_runtime_error(&error) {
+        if let MediaError::ToolFailed { stderr, .. } = &mut error {
             stderr.push('\n');
             stderr.push_str(crate::jsruntime::YOUTUBE_RUNTIME_DIAGNOSTIC);
         }
@@ -1089,6 +1095,118 @@ pub fn audio_preset_recommendations(probe: &MediaProbeResult) -> Vec<AudioPreset
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn youtube_uses_default_then_retries_only_for_missing_runtime_or_formats() {
+        use crate::{jsruntime::RuntimeKind, test_support::RetryTool};
+
+        let tool = RetryTool::build().await;
+        let node = tool.runtime_dir("node", "v24.0.0");
+        let binary = ResolvedBinary {
+            path: tool.executable(),
+            version: "fixture".into(),
+            sha256: String::new(),
+        };
+        for (case, playlist, attempts, error) in [
+            ("runtime-fast", false, "default\n", false),
+            ("runtime-challenge", false, "default\nnode\n", false),
+            ("runtime-empty", false, "default\nnode\n", false),
+            ("runtime-flat", true, "default\n", false),
+            ("runtime-unrelated", false, "default\n", true),
+        ] {
+            let url = format!("https://www.youtube.com/{case}");
+            let mut runtime =
+                ExtractionRuntime::with_directories(true, None, None, false, vec![node.clone()])
+                    .await
+                    .unwrap();
+            assert!(runtime.selected().is_none());
+            let result = probe_with_runtime(
+                &binary,
+                &url,
+                &ProbeOptions {
+                    playlist,
+                    ..Default::default()
+                },
+                &mut runtime,
+            )
+            .await;
+            assert_eq!(tool.attempts(case), attempts, "{case}");
+            if error {
+                assert!(result.unwrap_err().to_string().contains("private"));
+                continue;
+            }
+            let probe = result.unwrap();
+            assert!(probe.runtime_diagnostic.is_none());
+            if playlist {
+                assert_eq!(probe.playlist_items.len(), 2);
+                assert!(probe.formats.is_empty());
+            } else {
+                assert_eq!(probe.formats[0].format_id, "18");
+            }
+            if attempts.contains("node") {
+                assert_eq!(runtime.selected().unwrap().kind(), RuntimeKind::Node);
+                assert_eq!(runtime.startup_timeout(), Some(Duration::from_secs(18)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_skips_a_failed_automatic_runtime_but_honors_the_explicit_executable() {
+        use crate::{jsruntime::RuntimeKind, test_support::RetryTool};
+
+        let tool = RetryTool::build().await;
+        let node = tool.runtime_dir("node", "v24.0.0");
+        let quickjs = tool.runtime_dir("qjs", "QuickJS version 2025-04-26");
+        let binary = ResolvedBinary {
+            path: tool.executable(),
+            version: "fixture".into(),
+            sha256: String::new(),
+        };
+        let url = "https://www.youtube.com/runtime-broken";
+        let options = ProbeOptions::default();
+        for expected in ["yt_dlp_ejs", "Install Deno"] {
+            let mut runtime =
+                ExtractionRuntime::with_directories(true, None, None, false, vec![node.clone()])
+                    .await
+                    .unwrap();
+            let error = probe_with_runtime(&binary, url, &options, &mut runtime)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert_eq!(tool.attempts("runtime-broken"), "default\nnode\ndefault\n");
+
+        let url = "https://www.youtube.com/runtime-fast";
+        let mut fast = ExtractionRuntime::with_directories(
+            true,
+            None,
+            None,
+            false,
+            vec![node.clone(), quickjs.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast.selected().unwrap().kind(), RuntimeKind::QuickJs);
+        probe_with_runtime(&binary, url, &options, &mut fast)
+            .await
+            .unwrap();
+        let configured = node.join(format!("node{}", std::env::consts::EXE_SUFFIX));
+        let mut explicit = ExtractionRuntime::with_directories(
+            true,
+            Some(&configured),
+            None,
+            false,
+            vec![quickjs],
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit.selected().unwrap().kind(), RuntimeKind::Node);
+        assert_eq!(explicit.startup_timeout(), None);
+        probe_with_runtime(&binary, url, &options, &mut explicit)
+            .await
+            .unwrap();
+        assert_eq!(tool.attempts("runtime-fast"), "quickjs\nnode\n");
+    }
     use crate::{test_support::RetryTool, ToolchainConfig};
 
     #[test]

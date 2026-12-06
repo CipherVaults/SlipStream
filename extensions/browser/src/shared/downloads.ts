@@ -4,6 +4,7 @@ export interface InterceptionSettings {
   enabled: boolean;
   interceptMagnets: boolean;
   interceptInlineOpen?: boolean;
+  shareCookies?: boolean;
   showInFullscreen: boolean;
   extensions: string[];
   minBytes: number;
@@ -15,6 +16,7 @@ export const defaults: InterceptionSettings = {
   enabled: true,
   interceptMagnets: true,
   interceptInlineOpen: false,
+  shareCookies: false,
   showInFullscreen: false,
   extensions: [
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "bin", "cab",
@@ -44,6 +46,7 @@ export function readSettings(value: unknown): InterceptionSettings {
     interceptMagnets: typeof saved?.interceptMagnets === "boolean" ? saved.interceptMagnets : defaults.interceptMagnets,
     showInFullscreen: saved?.showInFullscreen === true,
     interceptInlineOpen: saved?.interceptInlineOpen === true,
+    shareCookies: saved?.shareCookies === true,
     extensions: strings(saved?.extensions, defaults.extensions),
     minBytes: typeof minBytes === "number" && Number.isSafeInteger(minBytes) && minBytes >= 0 ? minBytes : defaults.minBytes,
     excludedSites: strings(saved?.excludedSites, defaults.excludedSites),

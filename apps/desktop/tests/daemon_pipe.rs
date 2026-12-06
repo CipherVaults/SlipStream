@@ -1709,6 +1709,56 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
 }
 
 #[tokio::test]
+async fn authenticated_shutdown_pauses_active_http_and_checkpoints_sqlite() {
+    let temp = TempDir::new();
+    installed_settings(&temp.0, &temp.0.join("Downloads"));
+    let pipe = format!(r"\\.\pipe\SlipStream.Shutdown.{}", Uuid::new_v4());
+    let registry = RegistryKey::isolated();
+    let server = HttpServer::start().await;
+    let ui = Arc::new(FakeUi::default());
+    let state = AppState::start(temp.0.clone(), ui.clone(), options(&pipe, &registry.0))
+        .await
+        .unwrap();
+    let id = state
+        .add_http_download(http_request(&server, "hold", "shutdown.bin"))
+        .await
+        .unwrap();
+    wait_for(&state, &id, TransferStatus::Active).await;
+
+    let executable = env::current_exe().unwrap();
+    let process = timeout(
+        Duration::from_secs(5),
+        slipstream_desktop_lib::shutdown::request_shutdown(&pipe, &temp.0, &executable),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(process);
+    timeout(Duration::from_secs(10), async {
+        while !ui.quitting.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    state.shutdown().await.unwrap();
+    match fs::metadata(temp.0.join("slipstream.sqlite-wal")) {
+        Ok(wal) => assert_eq!(wal.len(), 0),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+    drop(state);
+
+    let restarted = AppState::start(temp.0.clone(), ui, options(&pipe, &registry.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.get_transfer_snapshot(&id).await.unwrap().status,
+        TransferStatus::Paused
+    );
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn pipe_status_redacts_desktop_transfer_details() {
     let temp = TempDir::new();
     let downloads = temp.0.join("Downloads");
@@ -1744,7 +1794,7 @@ async fn pipe_status_redacts_desktop_transfer_details() {
 
     let desktop = state.snapshot().await;
     assert_eq!(desktop.transfers[0].id, id);
-    assert_eq!(desktop.transfers[0].source_url, server.url(signed_path));
+    assert_eq!(desktop.transfers[0].source_url, server.url("signed"));
     assert_eq!(
         fs::canonicalize(&desktop.transfers[0].save_dir).unwrap(),
         fs::canonicalize(downloads).unwrap()

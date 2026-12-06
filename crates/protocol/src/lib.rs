@@ -19,6 +19,34 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn native_envelopes_keep_legacy_json_and_round_trip_correlation() {
+        use super::{NativeRequestEnvelope, NativeResponseEnvelope};
+        for wire in [
+            json!({"type":"get_status"}),
+            json!({"type":"get_status","request_id":"fixture-1","timeout_ms":80}),
+        ] {
+            let legacy: NativeBridgeRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(legacy, NativeBridgeRequest::GetStatus));
+            let request: NativeRequestEnvelope = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
+        for wire in [
+            json!({"type":"ack","ok":true,"message":null}),
+            json!({"type":"transfer_created","transfer_id":"fixture-handoff","request_id":"fixture-2"}),
+        ] {
+            let response: NativeResponseEnvelope = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(response).unwrap(), wire);
+        }
+        let old = json!({"type":"add_http_download","request":{"url":"https://example.test/archive.zip","headers":{}}});
+        let direct: NativeBridgeRequest = serde_json::from_value(old.clone()).unwrap();
+        let wrapped: NativeRequestEnvelope = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(direct).unwrap(),
+            serde_json::to_value(wrapped).unwrap()
+        );
+    }
+
+    #[test]
     fn ecosystem_settings_accept_legacy_and_partial_json() {
         use super::{Aria2Config, CnlConfig, DebridProvider, RemoteControlConfig};
 

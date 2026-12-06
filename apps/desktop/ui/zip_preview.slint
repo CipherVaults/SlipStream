@@ -1,13 +1,17 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "./tokens.slint";
-import { PowerSettingRow } from "./app_types.slint";
-import { GhostButton } from "./widgets.slint";
+import { RemoteZipEntryRow } from "./app_types.slint";
+import { CheckBoxRow, GhostButton, PrimaryButton } from "./widgets.slint";
 
 export component ZipPreviewOverlay inherits Rectangle {
     in property <string> source;
     in property <string> status;
     in property <bool> failed;
-    in property <[PowerSettingRow]> entries;
+    in property <[RemoteZipEntryRow]> entries;
+    in property <int> selected-count;
+    in property <bool> extracting;
+    callback entry-toggled(int, bool);
+    callback extract-clicked();
     callback close-clicked();
 
     background: Theme.modal-backdrop;
@@ -35,7 +39,10 @@ export component ZipPreviewOverlay inherits Rectangle {
                     font-weight: Theme.bold;
                     vertical-alignment: center;
                 }
-                GhostButton { label: "Close"; clicked => { root.close-clicked(); } }
+                GhostButton {
+                    label: root.extracting ? "Cancel" : "Close";
+                    clicked => { root.close-clicked(); }
+                }
             }
             Text {
                 text: root.source;
@@ -62,8 +69,14 @@ export component ZipPreviewOverlay inherits Rectangle {
                         padding-left: 8px;
                         padding-right: 8px;
                         spacing: 8px;
+                        CheckBoxRow {
+                            checked: entry.selected;
+                            controlled: true;
+                            enabled: entry.selectable && !root.extracting;
+                            toggled(selected) => { root.entry-toggled(i, selected); }
+                        }
                         Text {
-                            text: entry.title;
+                            text: entry.name;
                             horizontal-stretch: 1;
                             min-width: 0px;
                             overflow: elide;
@@ -73,7 +86,7 @@ export component ZipPreviewOverlay inherits Rectangle {
                             vertical-alignment: center;
                         }
                         Text {
-                            text: entry.detail;
+                            text: entry.size;
                             min-width: 80px;
                             overflow: elide;
                             color: Theme.text-2;
@@ -83,6 +96,15 @@ export component ZipPreviewOverlay inherits Rectangle {
                             horizontal-alignment: right;
                         }
                     }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                PrimaryButton {
+                    label: root.extracting ? "Extracting…" : root.selected-count == 0
+                        ? "Extract Selected…" : "Extract Selected (" + root.selected-count + ")…";
+                    enabled: !root.extracting && root.selected-count > 0;
+                    clicked => { root.extract-clicked(); }
                 }
             }
         }

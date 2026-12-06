@@ -188,7 +188,7 @@ function partitionSite(url: URL): string {
 }
 
 export async function scopedCookie(getAll: GetCookies, url: URL, options: CookieContext): Promise<string | undefined> {
-  if (options.privateWindow && !options.storeId || options.downgrade) return;
+  if (options.privateWindow || options.downgrade) return;
   const query: CookieQuery = {
     url: url.href,
     ...(options.storeId && { storeId: options.storeId }),

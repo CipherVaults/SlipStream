@@ -2,6 +2,30 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.0.2] - 2026-12-06
+
+### Fixed
+
+- Restored scrolling in Add Download, Settings, and other overflowing dialogs. Tray left-click restores SlipStream, and right-click opens the menu.
+- Improved video and playlist probing, cached format reuse, runtime selection, and download fallback. The desktop picker can load a full playlist from a watch link and apply a quality cap. The browser pill shows video qualities and sizes on watch pages while keeping the playlist action available, including after the extension wakes from idle.
+- Made media jobs and playlists recoverable after restart (F02). Retries preserve validated partial data and report quality fallback (F03). Media phases show progress and failures, enforce time limits, and cancel owned helper process trees (F18).
+- Recovered malformed settings from a known-good backup or defaults, quarantined corrupt files, and surfaced access failures (F06). Dialog and event-loop dispatch errors now propagate to callers (F14).
+- Kept browser native-host registration changes behind explicit browser integration setup when running a portable copy.
+
+### Security
+
+- Made browser download handoff reserve and commit ownership after cancellation, with recovery for ambiguous replies and browser history retained while desktop confirmation is pending (F01). Added correlated, bounded and cancellable native messaging requests (F08) and explicit browser consent for cookie replay (F17).
+- Restricted Remote Control to loopback HTTP (F10), protected persisted HTTP request details with Windows DPAPI, and stripped private-window context from disk records (F11). HTTP resume cursors now advance after durable writes and are validated on recovery (F12).
+- Bounded aggregate Remote ZIP output, checked disk space and expansion ratios, and narrowed publication locking so extraction can run alongside unrelated downloads (F13).
+- Added ownership-based standard uninstall and explicit complete removal (F04). Installer maintenance attempts authenticated graceful shutdown and waits for the daemon to drain (F07). It treats install paths literally and limits fallback process handling to known executables (F20).
+- Gated packaging on tests of the exact tagged commit and smoke checks of the portable ZIP and silent installer (F05). Scoped release-write privileges to the publish job and made publication refuse mismatched existing assets (F15).
+- Tightened helper release metadata, HTTPS redirect and digest validation, with confined extraction, deferred activation, and rollback (F16).
+
+### Changed
+
+- Split browser handoff, media persistence, and focused UI and daemon logic into dedicated modules (F09).
+- Updated the architecture and installation documentation for the native Windows desktop, IPC and storage boundaries, and upstream trust policy (F19).
+
 ## [4.0.1] - 2026-12-03
 
 ### Fixed
@@ -29,7 +53,7 @@ All notable changes to **SlipStream** are documented in this file following [Kee
   - Added **First & Last Pieces First** for sequential downloads, **Reannounce**, SSRF-safe **Add Trackers**, IPv4/IPv6 P2P/CIDR blocklists, strict UTF-8 `name.utf-8`/`path.utf-8` handling, persistent upload/seeding stats, and RSS wildcard/regex + episode-range (`S01E05`, `1x5-8`, `2x1-`) filters with deduplication.
 - **Browser Extension, Link Grabber Hubs & Click'n'Load 2 (`extensions/browser`, `crates/engine`, `apps/desktop`):**
   - Added redirect-chain cookies & `finalUrl` fallback, non-file form POST replay, private-window isolation, opt-in inline-open interception (skipping inline JS PDF viewers), 1-click **"Never take downloads from this site"**, largest-`srcset` **"Find images on this page"**, and toolbar status/diagnostics.
-  - Added bounded HTTP `"Index of"` crawler, **Hugging Face** / **GitHub Releases** (auto SHA-256) / **Google Drive** folder resolvers, multi-part archive package grouping, `thunder://`/`flashget://`/`qqdl://` decoders and `.ef2` export list import, and opt-in **Click'n'Load 2** (`127.0.0.1:9666`, AES-128-CBC, per-origin gate, SSRF & rate limits).
+  - Added bounded HTTP `"Index of"` crawler, **Hugging Face** / **GitHub Releases** (auto SHA-256) / **Google Drive** folder resolvers, multi-part archive package grouping, legacy wrapped-link decoders and `.ef2` export list import, and opt-in **Click'n'Load 2** (`127.0.0.1:9666`, AES-128-CBC, per-origin gate, SSRF & rate limits).
 - **Power Ecosystem Crates & Typography Overhaul (`crates/services`, `crates/mcp`, `apps/desktop`):**
   - Added DPAPI-backed **Debrid** accounts (Real-Debrid, AllDebrid, Premiumize, TorBox, Mega-Debrid), offline **GeoIP + RTT tiers**, in-process **ZIP CRC integrity verification** + `7z t` helper, opt-in **aria2 HTTP/WS JSON-RPC** (`127.0.0.1:6800`), opt-in **LAN Remote Control** web dashboard (6-digit pairing, hashed revocable tokens), and **`slipstream-mcp`** stdio MCP server.
   - Standardized Windows typography (`Segoe UI Variable` + `Cascadia Mono` tabular telemetry) across Light & Dark themes at 100%/125%/150% DPI, added `portable.flag` portable mode, policy-aware Mark-of-the-Web, and full v4.0.0 desktop wiring.

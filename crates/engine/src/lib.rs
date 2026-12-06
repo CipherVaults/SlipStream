@@ -25,7 +25,7 @@ pub use hosts::{HostLimits, LearnedHostLimit};
 pub use http::validate_redirect_target;
 pub use output::numbered_filename;
 pub use proxy::{system_http_proxy_for, EngineProxyConfig};
-pub use remotezip::{RemoteZipEntry, RemoteZipPreview};
+pub use remotezip::{RemoteZipEntry, RemoteZipExtractOptions, RemoteZipPreview};
 pub use repair::ResumeMetadata;
 pub use site_rules::SiteRuleMatcher;
 pub use slipstream_protocol::{
@@ -206,6 +206,8 @@ impl Default for QueueConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtendedHttpOptions {
+    /// Allows a browser handoff to keep the same transfer identity across retries.
+    pub transfer_id: Option<Uuid>,
     pub expected_md5: Option<String>,
     pub speed_limit_bps: Option<u64>,
     pub start_paused: bool,
@@ -386,17 +388,24 @@ impl DownloadEngine {
                     let prev_headers = !record.headers.is_empty();
                     let prev_referrer = record.referrer.is_some();
                     let prev_origin = record.origin_page_url.is_some();
+                    let prev_envelope = record.protected_fields.is_some();
                     let prev_url = record.source_url.clone();
                     let prev_mirrors = record.mirror_urls.clone();
                     scrub_record_credentials(&mut record);
                     if prev_headers
                         || prev_referrer
                         || prev_origin
+                        || prev_envelope
                         || record.source_url != prev_url
                         || record.mirror_urls != prev_mirrors
                     {
                         db.save_record(&record)?;
                     }
+                } else if record.request_fields_unavailable
+                    && record.status == TransferStatus::Queued
+                {
+                    record.set_status(TransferStatus::Paused);
+                    db.save_record(&record)?;
                 }
                 jobs.insert(
                     record.id.clone(),
@@ -536,6 +545,9 @@ impl DownloadEngine {
         record.paths()?;
         let mut state = self.inner.lock();
         state.open()?;
+        if state.jobs.contains_key(&record.id) {
+            return Ok(record.id);
+        }
         state.db()?.save_record(&record)?;
         let starts_queued = record.status == TransferStatus::Queued;
         let id = self.register_http_job(&mut state, record);
@@ -651,8 +663,10 @@ impl DownloadEngine {
         Ok(Record {
             browser_form_required: request.browser.form_body.is_some(),
             private_window: request.browser.private_window,
+            protected_fields: None,
+            request_fields_unavailable: false,
             browser: request.browser,
-            id: Uuid::new_v4().to_string(),
+            id: options.transfer_id.unwrap_or_else(Uuid::new_v4).to_string(),
             filename,
             use_server_filename: request.filename.is_none(),
             source_domain: source.url.host_str().unwrap_or_default().to_owned(),
@@ -1204,6 +1218,12 @@ impl DownloadEngine {
         record.source_domain = source.url.host_str().unwrap_or_default().to_owned();
         record.source_url = source.url.to_string();
         record.resolved_page = false;
+        if record.request_fields_unavailable {
+            record.origin_page_url = None;
+            record.mirror_urls.clear();
+        }
+        record.protected_fields = None;
+        record.request_fields_unavailable = false;
         record.headers = request.headers;
         record.referrer = request
             .referrer
@@ -1345,6 +1365,9 @@ impl DownloadEngine {
         let mut state = self.inner.lock();
         state.open()?;
         let (db, job) = state.job_mut(id)?;
+        if job.record.request_fields_unavailable {
+            return Err(EngineError::InvalidState(storage::REFRESH_REQUEST_DETAILS));
+        }
         if !matches!(
             job.record.status,
             TransferStatus::Paused | TransferStatus::Failed
@@ -1509,6 +1532,8 @@ fn scrub_record_credentials(record: &mut Record) {
     record.headers.clear();
     record.referrer = None;
     record.origin_page_url = None;
+    record.protected_fields = None;
+    record.request_fields_unavailable = false;
     if record.duplicate_url_digest.is_none() {
         // Retain exact duplicate matching after redacting a signed query string.
         record.duplicate_url_digest = duplicate_url(&record.source_url)
@@ -1516,22 +1541,14 @@ fn scrub_record_credentials(record: &mut Record) {
             .as_ref()
             .map(duplicate_url_digest);
     }
-    record.source_url = validate_http_url(&record.source_url).map_or_else(
-        |_| String::new(),
-        |mut url| {
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.set_query(None);
-            url.set_fragment(None);
-            url.into()
-        },
-    );
-    for mirror in &mut record.mirror_urls {
-        if let Ok(mut url) = validate_http_url(mirror) {
-            url.set_query(None);
-            url.set_fragment(None);
-            *mirror = url.into();
+    record.source_url = storage::redact_request_url(&record.source_url);
+    if record.private_window {
+        record.mirror_urls.clear();
+    } else {
+        for mirror in &mut record.mirror_urls {
+            *mirror = storage::redact_request_url(mirror);
         }
+        record.mirror_urls.retain(|url| !url.is_empty());
     }
 }
 
@@ -1750,7 +1767,10 @@ impl State {
     }
 
     fn telemetry_batch(&self, speed_limit_bps: Option<u64>) -> TelemetryBatch {
-        let transfers = self.snapshots();
+        let mut transfers = self.snapshots();
+        for transfer in &mut transfers {
+            transfer.source_url = storage::redact_request_url(&transfer.source_url);
+        }
         TelemetryBatch {
             aggregate_down_bps: transfers
                 .iter()
@@ -1799,7 +1819,11 @@ impl Job {
             kind: TransferKind::Http,
             status: record.status,
             filename: record.filename.clone(),
-            source_url: record.source_url.clone(),
+            source_url: if record.private_window {
+                storage::redact_request_url(&record.source_url)
+            } else {
+                record.source_url.clone()
+            },
             source_domain: record.source_domain.clone(),
             save_dir: record.save_dir.to_string_lossy().into_owned(),
             total_bytes: record.total,
@@ -1815,6 +1839,7 @@ impl Job {
             active_peers: 0,
             protocol_label: record.protocol.clone(),
             format_tags: Vec::new(),
+            media_phase: None,
             ui_segments: project(&self.segments, record.total, record.status),
             segments,
             sha256_verified: record.sha256_verified,
@@ -1823,7 +1848,11 @@ impl Job {
                 && record.total.is_some()
                 && record.validators.if_range().is_some(),
             queue_id: record.queue_id.clone(),
-            error_message: record.error.clone(),
+            error_message: if record.request_fields_unavailable {
+                Some(storage::REFRESH_REQUEST_DETAILS.into())
+            } else {
+                record.error.clone()
+            },
             completion_notice: None,
             playlist_id: None,
             playlist_title: None,

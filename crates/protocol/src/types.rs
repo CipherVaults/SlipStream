@@ -56,6 +56,20 @@ pub enum ObservedConnection {
     Proxy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPhase {
+    Probing,
+    Connecting,
+    Downloading,
+    RetryingIpv4,
+    RetryingFormat,
+    RefreshingLink,
+    Merging,
+    Verifying,
+    Completed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferSnapshot {
     pub id: String,
@@ -77,6 +91,8 @@ pub struct TransferSnapshot {
     pub format_tags: Vec<String>,
     /// Always 16 normalized progress values [0.0..=1.0] for the UI micro-pill bar.
     pub ui_segments: [f32; UI_SEGMENT_COUNT],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_phase: Option<MediaPhase>,
     pub segments: Vec<SegmentSnapshot>,
     pub sha256_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +369,9 @@ pub struct SelectedPlaylistEntry {
 pub struct AddMediaDownloadRequest {
     pub url: String,
     pub format_id: Option<String>,
+    /// Reject alternate qualities when the requested format is unavailable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_format: bool,
     pub audio_only_preset: Option<AudioPreset>,
     pub target_container: Option<MediaContainer>,
     pub embed_subtitles_langs: Vec<String>,
@@ -1372,6 +1391,26 @@ pub struct SettingsBackupBundle {
     pub settings: AppSettings,
 }
 
+/// Browser stdio adds optional metadata at the top level. The named pipe still
+/// uses the original request and response types, including for authentication.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NativeRequestEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+    #[serde(flatten)]
+    pub request: NativeBridgeRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NativeResponseEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(flatten)]
+    pub response: NativeBridgeResponse,
+}
+
 /// Requests sent from the Browser Native Messaging host over the authenticated Named Pipe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1390,6 +1429,21 @@ pub enum NativeBridgeRequest {
     },
     AddHttpDownload {
         request: AddHttpDownloadRequest,
+    },
+    PrepareHttpHandoff {
+        handoff_id: String,
+        expires_at_ms: u64,
+        request: AddHttpDownloadRequest,
+    },
+    CommitHttpHandoff {
+        handoff_id: String,
+    },
+    CancelHttpHandoff {
+        handoff_id: String,
+        expires_at_ms: u64,
+    },
+    CancelNativeRequest {
+        target_request_id: String,
     },
     ProbeMedia {
         url: String,

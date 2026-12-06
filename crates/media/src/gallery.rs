@@ -326,6 +326,11 @@ async fn download_once(
     )
     .await;
 
+    crate::pipeline::emit(
+        progress,
+        MediaProgressEvent::Phase(slipstream_protocol::MediaPhase::Connecting),
+    )
+    .await;
     let path = safe_join_under(root, &format!(".slipstream-gallery-{}", Uuid::new_v4()))?;
     std::fs::create_dir(&path)
         .map_err(|error| MediaError::io("create gallery stage", &path, error))?;
@@ -361,6 +366,9 @@ async fn download_once(
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     let mut latest = 0;
     let start = std::time::Instant::now();
+    let idle = Duration::from_secs(90);
+    let deadline = tokio::time::sleep(Duration::from_secs(45));
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
             result = &mut run => {
@@ -368,10 +376,16 @@ async fn download_once(
                 if !status.success() { return Err(MediaError::tool_failed(TOOL, status, stderr)); }
                 break;
             }
+            _ = &mut deadline => return Err(MediaError::Timeout {
+                tool: TOOL,
+                timeout: if latest == 0 { Duration::from_secs(45) } else { idle },
+            }),
             _ = interval.tick() => {
                 let images = image_files(&stage.0).await?;
-                let bytes = images.iter().map(|(_, size)| *size).sum::<u64>().max(latest);
+                let bytes = images.iter().map(|(_, size)| *size).sum::<u64>();
+                if bytes <= latest { continue; }
                 latest = bytes;
+                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                 if let Some(progress) = progress {
                     let _ = progress.try_send(MediaProgressEvent::Downloading(DownloadProgress {
                         downloaded_bytes: bytes, speed_bps: Some((bytes as f64 / start.elapsed().as_secs_f64().max(0.01)) as u64),
@@ -381,6 +395,11 @@ async fn download_once(
             }
         }
     }
+    crate::pipeline::emit(
+        progress,
+        MediaProgressEvent::Phase(slipstream_protocol::MediaPhase::Verifying),
+    )
+    .await;
     let images = image_files(&stage.0).await?;
     if images.is_empty() {
         return Err(MediaError::NoMedia);

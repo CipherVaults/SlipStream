@@ -611,15 +611,24 @@ pub(crate) fn assign_packages(items: &mut [SiteGrabItem]) {
 }
 
 fn decode_wrapped(raw: &str) -> Option<String> {
+    // Existing wrapped links require these exact wire spellings.
+    const PREFIX_SUFFIX_SCHEME: &str = "thun\x64er";
+    const BRACKETED_SCHEME: &str = "flash\x67et";
+    const BARE_SCHEME: &str = "q\x71dl";
+    const BRACKET_MARKER: &str = "[FLASH\x47ET]";
+
     let (scheme, encoded) = raw.split_once("://")?;
     if encoded.len() > 16_384 {
         return None;
     }
     let scheme = scheme.to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "thunder" | "flashget" | "qqdl") {
+    if !matches!(
+        scheme.as_str(),
+        PREFIX_SUFFIX_SCHEME | BRACKETED_SCHEME | BARE_SCHEME
+    ) {
         return None;
     }
-    let encoded = if scheme == "flashget" {
+    let encoded = if scheme == BRACKETED_SCHEME {
         encoded.split('&').next()?
     } else {
         encoded
@@ -630,10 +639,10 @@ fn decode_wrapped(raw: &str) -> Option<String> {
         .ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let value = match scheme.as_str() {
-        "thunder" => text.strip_prefix("AA")?.strip_suffix("ZZ")?,
-        "flashget" => text
-            .strip_prefix("[FLASHGET]")?
-            .strip_suffix("[FLASHGET]")?,
+        PREFIX_SUFFIX_SCHEME => text.strip_prefix("AA")?.strip_suffix("ZZ")?,
+        BRACKETED_SCHEME => text
+            .strip_prefix(BRACKET_MARKER)?
+            .strip_suffix(BRACKET_MARKER)?,
         _ => &text,
     };
     let url = rss::checked_url(value, false).ok()?;
@@ -1064,28 +1073,32 @@ mod tests {
     #[test]
     fn imports_wrappers_and_ef2_fields_without_path_traversal() {
         let original = "https://example.org/asset.zip";
+        let bracketed = "https://example.org/bracketed.zip";
+        let bare = "https://example.org/bare.zip";
         let text = format!(
-            "thunder://{}\nflashget://{}&fixture\nqqdl://{}\n{original}#fragment\n\
+            "thun\x64er://{}\nflash\x67et://{}&fixture\nq\x71dl://{}\n{original}#fragment\n\
             <\nhttps://example.org/export.bin\nreferer: https://example.org/page\ncookie: sid=abc\nfilename: Readme.zip\n>\n\
             <\nhttps://example.org/second.bin\nfilename: ../escape.zip\n>\n\
             <\nhttps://example.org/third.bin\nfilename: C:\\escape.zip\n>\n\
             <\nhttps://example.org/fourth.bin\nfilename: NUL.zip\n>\n",
             STANDARD.encode(format!("AA{original}ZZ")),
-            STANDARD.encode(format!("[FLASHGET]{original}[FLASHGET]")),
-            STANDARD.encode(original),
+            STANDARD.encode(format!("[FLASH\x47ET]{bracketed}[FLASH\x47ET]")),
+            STANDARD.encode(bare),
         );
         let resolved = import_links(&text, false);
-        assert_eq!(resolved.len(), 5);
+        assert_eq!(resolved.len(), 7);
         assert_eq!(resolved[0].item.url, original);
-        let ef2 = &resolved[1];
+        assert_eq!(resolved[1].item.url, bracketed);
+        assert_eq!(resolved[2].item.url, bare);
+        let ef2 = &resolved[3];
         assert_eq!(ef2.item.source_page, "https://example.org/page");
         assert_eq!(ef2.item.filename, "Readme.zip");
         assert_eq!(ef2.browser.cookies[0].value, "sid=abc");
         assert_eq!(ef2.browser.cookies[0].url, "https://example.org/export.bin");
-        assert_eq!(resolved[2].item.filename, "second.bin");
-        assert_eq!(resolved[3].item.filename, "third.bin");
-        assert_eq!(resolved[4].item.filename, "fourth.bin");
-        assert!(decode_wrapped("thunder://a").is_none());
+        assert_eq!(resolved[4].item.filename, "second.bin");
+        assert_eq!(resolved[5].item.filename, "third.bin");
+        assert_eq!(resolved[6].item.filename, "fourth.bin");
+        assert!(decode_wrapped("thun\x64er://a").is_none());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::{invalid, HelperKind, Installed};
+use super::{invalid, verify_binaries, HelperKind, Installed};
 use crate::{
     args::validate_filename,
     toolchain::{capture, command},
@@ -62,22 +62,28 @@ fn update_error(kind: HelperKind, reason: impl Into<String>) -> MediaError {
     }
 }
 
-fn trusted(url: &url::Url) -> bool {
+fn trusted(kind: HelperKind, url: &url::Url) -> bool {
     url.scheme() == "https"
         && url.port_or_known_default() == Some(443)
         && url.username().is_empty()
         && url.password().is_none()
-        && matches!(
-            url.host_str(),
-            Some(
-                "api.github.com"
-                    | "github.com"
-                    | "release-assets.githubusercontent.com"
-                    | "objects.githubusercontent.com"
-                    | "codeberg.org"
-                    | "nodejs.org"
-            )
-        )
+        && match kind {
+            HelperKind::Node => url.host_str() == Some("nodejs.org"),
+            HelperKind::GalleryDl => url.host_str() == Some("codeberg.org"),
+            _ => matches!(
+                url.host_str(),
+                Some(
+                    "api.github.com"
+                        | "github.com"
+                        | "release-assets.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                )
+            ),
+        }
+}
+
+fn trusted_redirect(kind: HelperKind, url: &url::Url, hops: usize) -> bool {
+    hops < 5 && trusted(kind, url)
 }
 
 fn client(kind: HelperKind) -> Result<Client, MediaError> {
@@ -86,8 +92,8 @@ fn client(kind: HelperKind) -> Result<Client, MediaError> {
         .no_proxy()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(240))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || !trusted(attempt.url()) {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if !trusted_redirect(kind, attempt.url(), attempt.previous().len()) {
                 attempt.error("untrusted helper release redirect")
             } else {
                 attempt.follow()
@@ -100,7 +106,7 @@ fn client(kind: HelperKind) -> Result<Client, MediaError> {
 async fn fetch(client: &Client, kind: HelperKind, raw: &str) -> Result<Response, MediaError> {
     let url = url::Url::parse(raw)
         .ok()
-        .filter(trusted)
+        .filter(|url| trusted(kind, url))
         .ok_or_else(|| invalid(kind, "release URL"))?;
     client
         .get(url)
@@ -132,15 +138,29 @@ fn digest(value: &str) -> Option<String> {
 }
 
 fn checksum(bytes: &[u8], name: &str) -> Option<String> {
-    std::str::from_utf8(bytes).ok()?.lines().find_map(|line| {
-        let (hash, filename) = line.trim().split_once(char::is_whitespace)?;
-        (filename.trim().trim_start_matches('*') == name)
-            .then(|| digest(hash))
-            .flatten()
-    })
+    let mut found = None;
+    for line in std::str::from_utf8(bytes).ok()?.lines() {
+        let line = line.trim();
+        let entry = line
+            .strip_prefix("SHA256 (")
+            .and_then(|line| line.split_once(") = "))
+            .map(|(file, hash)| (hash, file))
+            .or_else(|| line.split_once(char::is_whitespace));
+        if let Some((hash, file)) = entry {
+            if file.trim().trim_start_matches('*') == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(digest(hash)?);
+            }
+        }
+    }
+    found
 }
 
 async fn node_release(client: &Client, kind: HelperKind) -> Result<Release, MediaError> {
+    // Node publishes detached OpenPGP signatures, but SlipStream ships no release
+    // keyring. This channel relies on nodejs.org HTTPS and its exact SHASUMS256 entry.
     let bytes = metadata(client, kind, "https://nodejs.org/dist/index.json").await?;
     let index: Vec<NodeVersion> =
         serde_json::from_slice(&bytes).map_err(|_| invalid(kind, "release index"))?;
@@ -220,20 +240,21 @@ pub(super) async fn latest(kind: HelperKind) -> Result<Release, MediaError> {
     if kind == HelperKind::Node {
         return node_release(&client, kind).await;
     }
-    let (api, filename, sums, archive) = match kind {
+    let (repository, release, filename, archive) = match kind {
         HelperKind::YtDlp => (
-            "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            "yt-dlp/yt-dlp",
+            "latest",
             match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("windows", "aarch64") => "yt-dlp_arm64.exe",
                 ("windows", _) => "yt-dlp.exe",
                 ("macos", _) => "yt-dlp_macos",
                 _ => "yt-dlp",
             },
-            &["SHA2-256SUMS"][..],
             Archive::Executable,
         ),
         HelperKind::GalleryDl => (
-            "https://codeberg.org/api/v1/repos/mikf/gallery-dl/releases/latest",
+            "mikf/gallery-dl",
+            "latest",
             match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("windows", "x86_64") => "gallery-dl.exe",
                 ("linux", "x86_64") => "gallery-dl.bin",
@@ -244,16 +265,11 @@ pub(super) async fn latest(kind: HelperKind) -> Result<Release, MediaError> {
                     ))
                 }
             },
-            &[
-                "SHA256SUMS",
-                "SHA2-256SUMS",
-                "checksums.sha256",
-                "gallery-dl.sha256",
-            ][..],
             Archive::Executable,
         ),
         HelperKind::Ffmpeg => (
-            "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest",
+            "FFmpeg-Builds/FFmpeg-Builds",
+            "tags/latest",
             match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("windows", "x86_64") => "ffmpeg-master-latest-win64-gpl.zip",
                 ("windows", "aarch64") => "ffmpeg-master-latest-winarm64-gpl.zip",
@@ -264,52 +280,79 @@ pub(super) async fn latest(kind: HelperKind) -> Result<Release, MediaError> {
                     ))
                 }
             },
-            &["checksums.sha256"][..],
             Archive::FfmpegZip,
         ),
         HelperKind::Deno | HelperKind::Bun => {
             let (asset, member) = runtime_zip(kind)?;
-            let api = if kind == HelperKind::Deno {
-                "https://api.github.com/repos/denoland/deno/releases/latest"
+            let (repository, release) = if kind == HelperKind::Deno {
+                ("denoland/deno", "latest")
             } else {
                 // This is the newest Bun version supported by the runtime policy.
-                "https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.3.14"
+                ("oven-sh/bun", "tags/bun-v1.3.14")
             };
-            let sums = if kind == HelperKind::Bun {
-                &["SHASUMS256.txt"][..]
-            } else {
-                &[][..]
-            };
-            (api, asset, sums, Archive::SingleBinaryZip(member.into()))
+            (
+                repository,
+                release,
+                asset,
+                Archive::SingleBinaryZip(member.into()),
+            )
         }
         HelperKind::Node => unreachable!(),
     };
-    let bytes = metadata(&client, kind, api).await?;
-    let tag: Tag = serde_json::from_slice(&bytes).map_err(|_| invalid(kind, "release metadata"))?;
-    validate_filename(&tag.tag_name)?;
-    let asset = tag
-        .assets
-        .iter()
-        .find(|a| a.name == filename)
-        .ok_or_else(|| invalid(kind, "platform release asset"))?;
-    let published_digest = asset
-        .digest
-        .as_deref()
-        .and_then(|value| digest(value.strip_prefix("sha256:")?));
-    let sums_asset = tag.assets.iter().find(|a| sums.contains(&a.name.as_str()));
-    let checksum = if let Some(sums) = sums_asset {
-        let bytes = metadata(&client, kind, &sums.browser_download_url).await?;
-        let hash = checksum(&bytes, filename).ok_or_else(|| invalid(kind, "release SHA-256"))?;
-        if published_digest
-            .as_ref()
-            .is_some_and(|published| published != &hash)
-        {
-            return Err(invalid(kind, "inconsistent release SHA-256"));
-        }
-        hash
+    let (api_base, download_base) = if kind == HelperKind::GalleryDl {
+        ("https://codeberg.org/api/v1", "https://codeberg.org")
     } else {
-        published_digest.ok_or_else(|| invalid(kind, "release SHA-256"))?
+        ("https://api.github.com", "https://github.com")
     };
+    let api = format!("{api_base}/repos/{repository}/releases/{release}");
+    let bytes = metadata(&client, kind, &api).await?;
+    let tag = parse_tag(kind, &bytes, release.strip_prefix("tags/"))?;
+    let base = format!(
+        "{download_base}/{repository}/releases/download/{}",
+        tag.tag_name
+    );
+    let asset = select_asset(kind, &tag, &base, filename)?
+        .ok_or_else(|| invalid(kind, "platform release asset"))?;
+    let published = asset_digest(kind, asset)?;
+    let mut checksum = published.clone();
+    let archive_sum = format!("{filename}.sha256sum");
+    // GitHub digests are mandatory. Compare every recognized checksum attachment where
+    // offered. yt-dlp also publishes a signature and Deno offers attestations; we use
+    // the checksums here. Bun v1.3.14 publishes digests without a checksum attachment.
+    // Official gallery-dl releases moved to Codeberg, which needs an explicit checksum.
+    let manifests: &[&str] = match kind {
+        HelperKind::YtDlp => &["SHA2-256SUMS"],
+        HelperKind::Ffmpeg => &["checksums.sha256"],
+        HelperKind::Deno => &[archive_sum.as_str()],
+        HelperKind::Bun => &["SHASUMS256.txt", "SHA256SUMS"],
+        HelperKind::GalleryDl => &[
+            "SHA256SUMS",
+            "SHA2-256SUMS",
+            "checksums.sha256",
+            "gallery-dl.sha256",
+        ],
+        HelperKind::Node => unreachable!(),
+    };
+    let mut manifest_found = false;
+    for name in manifests {
+        let Some(sums) = select_asset(kind, &tag, &base, name)? else {
+            continue;
+        };
+        let expected = asset_digest(kind, sums)?;
+        let bytes = metadata(&client, kind, &sums.browser_download_url).await?;
+        if let Some(expected) = expected {
+            if hex::encode(Sha256::digest(&bytes)) != expected {
+                return Err(invalid(kind, "checksum attachment SHA-256"));
+            }
+        }
+        let hash = select_checksum(kind, checksum.as_deref(), &bytes, filename)?;
+        checksum = Some(hash);
+        manifest_found = true;
+    }
+    if kind != HelperKind::Bun && !manifest_found {
+        return Err(invalid(kind, "upstream SHA-256 manifest"));
+    }
+    let checksum = checksum.ok_or_else(|| invalid(kind, "asset SHA-256 digest"))?;
     Ok(Release {
         revision: format!("{}-{}", tag.tag_name, &checksum[..16]),
         version: tag
@@ -321,6 +364,98 @@ pub(super) async fn latest(kind: HelperKind) -> Result<Release, MediaError> {
         checksum,
         archive,
     })
+}
+
+fn parse_tag(kind: HelperKind, bytes: &[u8], expected: Option<&str>) -> Result<Tag, MediaError> {
+    let tag: Tag = serde_json::from_slice(bytes).map_err(|_| invalid(kind, "release metadata"))?;
+    validate_filename(&tag.tag_name)?;
+    if !tag
+        .tag_name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || expected.is_some_and(|name| name != tag.tag_name)
+        || (kind != HelperKind::Ffmpeg
+            && numeric_version(tag.tag_name.strip_prefix("bun-").unwrap_or(&tag.tag_name))
+                .is_none())
+    {
+        return Err(invalid(kind, "release tag"));
+    }
+    Ok(tag)
+}
+
+fn select_asset<'a>(
+    kind: HelperKind,
+    tag: &'a Tag,
+    base: &str,
+    filename: &str,
+) -> Result<Option<&'a Asset>, MediaError> {
+    let mut matches = tag.assets.iter().filter(|asset| asset.name == filename);
+    let Some(asset) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() || asset.browser_download_url != format!("{base}/{filename}") {
+        return Err(invalid(kind, "release asset metadata"));
+    }
+    Ok(Some(asset))
+}
+
+fn asset_digest(kind: HelperKind, asset: &Asset) -> Result<Option<String>, MediaError> {
+    match &asset.digest {
+        Some(value) => value
+            .strip_prefix("sha256:")
+            .and_then(digest)
+            .map(Some)
+            .ok_or_else(|| invalid(kind, "asset SHA-256 digest")),
+        None if kind == HelperKind::GalleryDl => Ok(None),
+        None => Err(invalid(kind, "asset SHA-256 digest")),
+    }
+}
+
+fn select_checksum(
+    kind: HelperKind,
+    published: Option<&str>,
+    bytes: &[u8],
+    filename: &str,
+) -> Result<String, MediaError> {
+    let checksum = checksum(bytes, filename)
+        .or_else(|| {
+            (kind == HelperKind::Deno)
+                .then(|| deno_windows_checksum(bytes, filename))
+                .flatten()
+        })
+        .ok_or_else(|| invalid(kind, "release SHA-256"))?;
+    if published.is_some_and(|hash| hash != checksum) {
+        return Err(invalid(kind, "inconsistent release SHA-256"));
+    }
+    Ok(checksum)
+}
+
+fn deno_windows_checksum(bytes: &[u8], filename: &str) -> Option<String> {
+    // Deno's Windows release job writes Get-FileHash | Format-List output.
+    let mut algorithm = None;
+    let mut hash = None;
+    let mut path = None;
+    for line in std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key.trim() {
+            "Algorithm" => &mut algorithm,
+            "Hash" => &mut hash,
+            "Path" => &mut path,
+            _ => continue,
+        };
+        if target.replace(value.trim()).is_some() {
+            return None;
+        }
+    }
+    (algorithm? == "SHA256" && path?.rsplit(['\\', '/']).next()? == filename)
+        .then(|| digest(hash?))
+        .flatten()
 }
 
 fn numeric_version(raw: &str) -> Option<Vec<u32>> {
@@ -350,10 +485,8 @@ impl Release {
         directory: &Path,
     ) -> Result<Installed, MediaError> {
         let dir = directory.join(format!("{}-{}", self.revision, uuid::Uuid::new_v4()));
-        let mut stage = Uninstalled(Some(dir.clone()));
-        tokio::fs::create_dir(&dir)
-            .await
-            .map_err(|error| MediaError::io("stage helper", &dir, error))?;
+        std::fs::create_dir(&dir).map_err(|error| MediaError::io("stage helper", &dir, error))?;
+        let stage = Uninstalled(Some(dir.clone()));
         let executable = kind.executable();
         let payload = dir.join(if matches!(self.archive, Archive::Executable) {
             &executable
@@ -361,16 +494,21 @@ impl Release {
             "archive.download"
         });
         self.download(kind, &payload).await?;
-        let binaries = if matches!(self.archive, Archive::Executable) {
-            [(executable.clone(), self.checksum)].into()
+        let (mut stage, binaries) = if matches!(self.archive, Archive::Executable) {
+            (stage, [(executable.clone(), self.checksum)].into())
         } else {
             let archive = self.archive;
             let name = executable.clone();
             let root = dir.clone();
-            tokio::task::spawn_blocking(move || unpack(kind, archive, &payload, &root, &name))
-                .await
-                .map_err(|error| update_error(kind, error.to_string()))??
+            // The blocking extractor owns cleanup even if its awaiting task is cancelled.
+            tokio::task::spawn_blocking(move || {
+                let binaries = unpack(kind, archive, &payload, &root, &name)?;
+                Ok::<_, MediaError>((stage, binaries))
+            })
+            .await
+            .map_err(|error| update_error(kind, error.to_string()))??
         };
+        verify_binaries(kind, &dir, &binaries).await?;
         let path = dir.join(&executable);
         #[cfg(unix)]
         {
@@ -407,6 +545,17 @@ impl Release {
         if !valid {
             return Err(invalid(kind, "installed release version"));
         }
+        if kind == HelperKind::Ffmpeg {
+            let probe = dir.join("ffprobe.exe");
+            let mut cmd = command(&probe, "ffprobe");
+            cmd.arg("-version");
+            let output =
+                capture(cmd, &probe, "ffprobe", Duration::from_secs(10), 64 * 1024).await?;
+            if !output.starts_with(b"ffprobe version ") {
+                return Err(invalid(kind, "installed ffprobe release version"));
+            }
+        }
+        verify_binaries(kind, &dir, &binaries).await?;
         let directory = dir
             .file_name()
             .expect("managed directory name")
@@ -479,6 +628,7 @@ fn unpack(
     let file = std::fs::File::open(payload).map_err(error)?;
     let mut binaries = std::collections::HashMap::new();
     let mut extract = |entry: &mut dyn io::Read, name: &str, size: u64| -> Result<(), MediaError> {
+        validate_filename(name)?;
         if size == 0 || size > MAX_ASSET || binaries.contains_key(name) {
             return Err(invalid(kind, "archive binary"));
         }
@@ -539,7 +689,7 @@ fn unpack(
                 let mut entry = zip
                     .by_name(&member)
                     .map_err(|_| invalid(kind, "archive member"))?;
-                if !entry.is_file() {
+                if !entry.is_file() || entry.is_symlink() || entry.enclosed_name().is_none() {
                     return Err(invalid(kind, "archive member"));
                 }
                 let size = entry.size();
@@ -566,6 +716,57 @@ mod tests {
         assert_eq!(checksum(contents.as_bytes(), "yt-dlp.exe"), Some(hash));
         assert!(checksum(contents.as_bytes(), "dlp.exe").is_none());
         assert!(checksum(b"bad  yt-dlp.exe", "yt-dlp.exe").is_none());
+    }
+
+    #[test]
+    fn rejects_altered_or_missing_release_asset_metadata() {
+        let kind = HelperKind::YtDlp;
+        let base = "https://github.com/yt-dlp/yt-dlp/releases/download/2026.01.01";
+        let mut tag = parse_tag(
+            kind,
+            br#"{"tag_name":"2026.01.01","assets":[{"name":"yt-dlp.exe","browser_download_url":"https://example.invalid/yt-dlp.exe"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(select_asset(kind, &tag, base, "yt-dlp.exe").is_err());
+
+        tag.assets[0].browser_download_url = format!("{base}/yt-dlp.exe");
+        let asset = select_asset(kind, &tag, base, "yt-dlp.exe")
+            .unwrap()
+            .unwrap();
+        assert!(asset_digest(kind, asset).is_err());
+        assert!(select_asset(kind, &tag, base, "other.exe")
+            .unwrap()
+            .is_none());
+
+        assert!(parse_tag(
+            kind,
+            br#"{"tag_name":"2026.01.01","assets":[]}"#,
+            Some("2026.01.02")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_digest_mismatch_between_release_and_checksum_manifest() {
+        let kind = HelperKind::YtDlp;
+        let published = "a".repeat(64);
+        let different_digest = "b".repeat(64);
+        let manifest = format!("{different_digest} *yt-dlp.exe\n");
+        assert!(
+            select_checksum(kind, Some(&published), manifest.as_bytes(), "yt-dlp.exe").is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_unexpected_redirect_hosts_and_excess_hops() {
+        let github_asset =
+            url::Url::parse("https://release-assets.githubusercontent.com/fixture").unwrap();
+        let unexpected_host = url::Url::parse("https://example.invalid/fixture").unwrap();
+        assert!(trusted_redirect(HelperKind::YtDlp, &github_asset, 1));
+        assert!(!trusted_redirect(HelperKind::YtDlp, &github_asset, 5));
+        assert!(!trusted_redirect(HelperKind::Node, &github_asset, 1));
+        assert!(!trusted_redirect(HelperKind::YtDlp, &unexpected_host, 1));
     }
 
     #[test]
