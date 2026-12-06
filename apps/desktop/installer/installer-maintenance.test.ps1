@@ -11,13 +11,11 @@ function New-FixtureFile([string]$Root, [string]$Name, [string]$Content = 'synth
     [IO.File]::WriteAllText($path, $Content)
 }
 
-function New-HeldProcess([string]$Image) {
-    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $Image
-    $info = [Diagnostics.ProcessStartInfo]::new($Image, '/d /q /c pause')
+function New-HeldProcess([string]$Template, [string]$Image) {
+    Copy-Item -LiteralPath $Template -Destination $Image
+    $info = [Diagnostics.ProcessStartInfo]::new($Image)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
     [Diagnostics.Process]::Start($info)
 }
 
@@ -43,9 +41,14 @@ try {
 
     $unrelated = $null
     $owned = $null
+    $holdTemplate = Join-Path $scope 'hold-fixture.exe'
+    Add-Type -TypeDefinition 'public static class SlipStreamHoldFixture { public static void Main() { System.Threading.Thread.Sleep(60000); } }' -OutputAssembly $holdTemplate -OutputType ConsoleApplication
     try {
-        $unrelated = New-HeldProcess (Join-Path $root 'unrelated.exe')
-        $owned = New-HeldProcess (Join-Path $root 'bin\ffprobe.exe')
+        $unrelated = New-HeldProcess $holdTemplate (Join-Path $root 'unrelated.exe')
+        $owned = New-HeldProcess $holdTemplate (Join-Path $root 'bin\ffprobe.exe')
+        Start-Sleep -Milliseconds 300
+        Assert (-not $unrelated.HasExited) 'Unrelated fixture exited before maintenance.'
+        Assert (-not $owned.HasExited) 'Owned fixture exited before maintenance.'
         Wait-OwnedExecutables $root
         Assert ($owned.WaitForExit(2000)) 'Owned helper process was still running.'
         Assert (-not $unrelated.HasExited) 'An unrelated process was stopped.'

@@ -144,7 +144,7 @@ fn scenarios() -> Vec<Scenario> {
 
 pub async fn run_stateful_chains() -> io::Result<Vec<EvalRecord>> {
     let root = TempRoot::new()?;
-    let permits = Arc::new(Semaphore::new(8));
+    let permits = Arc::new(Semaphore::new(4));
     let mut running = JoinSet::new();
     let mut grid = HashSet::new();
     for (index, scenario) in scenarios().into_iter().enumerate() {
