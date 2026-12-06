@@ -87,15 +87,40 @@ FunctionEnd
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=installer-maintenance.ps1 "installer-maintenance.ps1"
-  System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", w "$INSTDIR") i.r0'
+  StrCpy $1 $INSTDIR
+  System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", w r1) i.r0'
   ${If} $0 == 0
+    ReadEnvStr $2 SLIPSTREAM_INSTALLER_LOG
+    ${If} $2 != ""
+      FileOpen $3 $2 a
+      ${IfNot} ${Errors}
+        FileSeek $3 0 END
+        FileWrite $3 "Maintenance ${action}: SetEnvironmentVariableW failed$\r$\n"
+        FileClose $3
+      ${EndIf}
+    ${EndIf}
     SetErrorLevel 1
     Abort "Could not configure SlipStream installer maintenance."
   ${EndIf}
-  nsExec::Exec /TIMEOUT=60000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-maintenance.ps1" -Action ${action}'
+  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${Else}
+    StrCpy $1 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+  nsExec::ExecToStack /TIMEOUT=60000 '"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-maintenance.ps1" -Action ${action}'
   Pop $0
+  Pop $1
   System::Call 'Kernel32::SetEnvironmentVariableW(w "SLIPSTREAM_INSTDIR", p 0)'
   ${If} $0 != "0"
+    ReadEnvStr $2 SLIPSTREAM_INSTALLER_LOG
+    ${If} $2 != ""
+      FileOpen $3 $2 a
+      ${IfNot} ${Errors}
+        FileSeek $3 0 END
+        FileWrite $3 "Maintenance ${action} failed (code=$0):$\r$\n$1$\r$\n"
+        FileClose $3
+      ${EndIf}
+    ${EndIf}
     SetErrorLevel 1
     IfSilent +2
     MessageBox MB_OK|MB_ICONSTOP "SlipStream maintenance failed. Close SlipStream and check that the installation files are accessible, then try again."

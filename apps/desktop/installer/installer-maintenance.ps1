@@ -394,6 +394,9 @@ if (-not $Library) {
         }
     } catch {
         [Console]::Error.WriteLine($_.Exception.Message)
+        if ($_.InvocationInfo -and $_.InvocationInfo.PositionMessage) {
+            [Console]::Error.WriteLine($_.InvocationInfo.PositionMessage)
+        }
         exit 1
     }
 }

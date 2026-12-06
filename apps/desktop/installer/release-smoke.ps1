@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $scratch = [IO.Path]::GetFullPath((Join-Path $env:TEMP ('slipstream-release-smoke-' + [guid]::NewGuid())))
 $oldLocalAppData = $env:LOCALAPPDATA
+$oldInstallerLog = $env:SLIPSTREAM_INSTALLER_LOG
 $bundleFiles = @('SlipStream.exe', 'THIRD_PARTY_NOTICES.md',
     'bin\slipstream-native-host.exe', 'bin\yt-dlp.exe', 'bin\ffmpeg.exe', 'bin\ffprobe.exe',
     'bin\yt-dlp-LICENSE.txt', 'bin\ffmpeg-LICENSE.txt', 'bin\ffmpeg-README.txt')
@@ -36,7 +37,13 @@ function Invoke-SmokeProcess([string]$Image, [string]$Arguments, [string]$Output
             $null = $process.WaitForExit(2000)
             throw "Timed out running $Image"
         }
-        if ($process.ExitCode -ne 0) { throw "$Image exited with code $($process.ExitCode)." }
+        if ($process.ExitCode -ne 0) {
+            $detail = ''
+            if ($env:SLIPSTREAM_INSTALLER_LOG -and [IO.File]::Exists($env:SLIPSTREAM_INSTALLER_LOG)) {
+                $detail = "`nInstaller maintenance log:`n" + [IO.File]::ReadAllText($env:SLIPSTREAM_INSTALLER_LOG)
+            }
+            throw "$Image exited with code $($process.ExitCode).$detail"
+        }
         if ($OutputPath) { [IO.File]::WriteAllText($OutputPath, $stdout.GetAwaiter().GetResult()) }
     } finally { $process.Dispose() }
 }
@@ -116,6 +123,7 @@ function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge) {
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
 try {
     $env:LOCALAPPDATA = Join-Path $scratch 'local app data'
+    $env:SLIPSTREAM_INSTALLER_LOG = Join-Path $scratch 'installer-maintenance.log'
     [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
     $assets = (Resolve-Path -LiteralPath $AssetDirectory).Path
     $portable = Join-Path $scratch 'portable package'
@@ -137,6 +145,8 @@ try {
     }
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
+    if ($null -eq $oldInstallerLog) { Remove-Item Env:\SLIPSTREAM_INSTALLER_LOG -ErrorAction SilentlyContinue }
+    else { $env:SLIPSTREAM_INSTALLER_LOG = $oldInstallerLog }
     $scratchRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\slipstream-release-smoke-'
     if ($scratch.StartsWith($scratchRoot, [StringComparison]::OrdinalIgnoreCase) -and [IO.Directory]::Exists($scratch)) {
         Remove-Item -LiteralPath $scratch -Recurse -Force
