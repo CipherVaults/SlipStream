@@ -6,7 +6,7 @@
 
 **A native Windows 10/11 download manager built with Rust, Slint, Tokio, and a Manifest V3 browser extension.**
 
-SlipStream combines segmented HTTP downloads, a Rust media pipeline with managed tools, BitTorrent and magnet links, Link Grabber, and an MV3 browser extension. The desktop includes Click'n'Load 2, Debrid, aria2 JSON-RPC, loopback Remote Control, and MCP integration.
+SlipStream combines segmented HTTP downloads, a Rust media pipeline with managed tools, BitTorrent and magnet links, Link Grabber, and an MV3 browser extension. The desktop includes Click'n'Load 2, Debrid, aria2 JSON-RPC, and loopback Remote Control.
 
 ![SlipStream Desktop — Graphite Dark](docs/screenshots/slipstream-desktop.png)
 
@@ -59,9 +59,9 @@ SlipStream connects its browser extension to the desktop app through **Browser N
 - **Cross-Browser MV3 (Chrome, Edge, Brave, Firefox)** Supports Native Messaging, confirmed download handoff, opt-in cookie replay and inline-open interception, private-window isolation, site exclusions, link and image extraction, and the floating media pill.
 - **Link Grabber Hubs and Click'n'Load 2** Covers HTTP directory listings, Hugging Face, GitHub Releases, Google Drive folders, multi-part archive grouping, wrapped links, and `.ef2` imports. Opt-in Click'n'Load 2 uses `127.0.0.1:9666`, per-origin consent, public-target checks, and rate limits.
 
-### 5. Power Ecosystem & Native Desktop Experience (`crates/services`, `crates/mcp`, `apps/desktop`)
+### 5. Power Ecosystem & Native Desktop Experience (`crates/services`, `apps/desktop`)
 - **Debrid, Offline GeoIP & Archive Verification (`crates/services`):** DPAPI-backed accounts for **Real-Debrid**, **AllDebrid**, **Premiumize**, **TorBox**, and **Mega-Debrid** (with per-provider rate limits); privacy-preserving offline GeoIP + server RTT tiers (`near`/`medium`/`far`); and in-process ZIP CRC verification wired to damaged-range repair plus `7z t` checking.
-- **Automation interfaces** Opt-in aria2 HTTP/WebSocket JSON-RPC on `127.0.0.1:6800`, an opt-in Remote Control dashboard bound to loopback with expiring pairing and revocable bearer tokens, and local MCP over stdio. Remote dashboard access requires an encrypted tunnel.
+- **Automation interfaces** Opt-in aria2 HTTP/WebSocket JSON-RPC on `127.0.0.1:6800`, an opt-in Remote Control dashboard bound to loopback with expiring pairing and revocable bearer tokens. Remote dashboard access requires an encrypted tunnel.
 - **Native desktop** Soft Graphite Dark and Porcelain Light themes, floating transfer dialogs, background transfers while the main window is hidden to the tray, signed NSIS updates, and `portable.flag` portable mode.
 
 ---
@@ -144,7 +144,6 @@ SlipStream/
 │   ├── media/             # Rust stream downloader, managed yt-dlp/FFmpeg/gallery-dl/Node.js runtime
 │   ├── torrent/           # Hardened native Rust BitTorrent / Magnet engine (librqbit + ownership)
 │   ├── services/          # Debrid, offline GeoIP+RTT, archive CRC checks, aria2 RPC, loopback Remote Control
-│   ├── mcp/               # Model Context Protocol (stdio) server for AI assistants
 │   └── native-host/       # Browser Native Messaging host + SID-ACL Named Pipe bridge
 ├── extensions/browser/    # MV3 Chrome / Edge / Brave / Firefox extension
 ├── packages/ipc-types/    # Shared TypeScript protocol mirrors

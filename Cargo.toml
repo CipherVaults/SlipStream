@@ -8,7 +8,6 @@ members = [
     "crates/torrent",
     "crates/native-host",
     "crates/services",
-    "crates/mcp",
     "apps/desktop",
     "tests/safety-eval",
 ]

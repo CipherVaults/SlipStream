@@ -11,7 +11,7 @@ SlipStream is a native Windows 10/11 application. Slint renders the desktop inte
 | `crates/engine` | Handles HTTP range downloads, site rules and resolvers, resume storage, safe file publication, and remote ZIP preview and extraction. |
 | `crates/media` | Resolves formats and playlists, downloads eligible HTTP streams directly, and supervises media helpers, checkpoints, and managed helper updates. |
 | `crates/torrent` | Manages torrents and magnets, file selection and ownership, tracker policy, seeding, and telemetry. |
-| `crates/services` and `crates/mcp` | Supply opt-in local control and pairing, Debrid, offline GeoIP, archive checks, and a separate MCP stdio adapter for automation clients. Click'n'Load 2 runs in the desktop daemon. |
+| `crates/services` | Supplies opt-in local control and pairing, Debrid, offline GeoIP, and archive checks. Click'n'Load 2 runs in the desktop daemon. |
 | `extensions/browser` and `crates/native-host` | Connect Chromium and Firefox browser features to the desktop through the per-user native messaging host and named pipes. |
 
 ## Native UI and shutdown
@@ -33,7 +33,6 @@ Tray Quit and the installer shutdown path use the same daemon shutdown lifecycle
 | Remote Control | Opt-in plaintext HTTP on `127.0.0.1` or `::1`, with Host/Origin checks, expiring pairing codes, and expiring, hashed, revocable bearer tokens. Remote access requires an encrypted tunnel to the loopback listener. |
 | Click'n'Load 2 | Opt-in IPv4 loopback on port 9666 with origin consent, rate and request limits, and public-target validation before accepted links enter Link Grabber. |
 | Debrid and GeoIP | Debrid uses configured providers and DPAPI-backed credentials. GeoIP uses a local dataset and the transfer's network telemetry. |
-| MCP | The stdio adapter forwards a limited download-control surface through the authenticated local control pipe. Pairing, device revocation, and secret rotation are explicit local CLI commands. Installer shutdown is a separate desktop command. |
 
 ## Storage and crash recovery
 

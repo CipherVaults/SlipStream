@@ -6508,16 +6508,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "slipstream-mcp"
-version = "4.0.2"
-dependencies = [
- "serde_json",
- "slipstream-native-host",
- "slipstream-protocol",
- "tokio",
-]
-
-[[package]]
 name = "slipstream-media"
 version = "4.0.2"
 dependencies = [
