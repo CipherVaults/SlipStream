@@ -274,6 +274,7 @@ pub struct AddTorrentOptions {
 
     /// Override the engine's default file-edge piece order.
     pub first_and_last_pieces_first: Option<bool>,
+    pub sequential_download: bool,
 
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
@@ -1184,6 +1185,7 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     first_and_last_pieces_first: opts.first_and_last_pieces_first.unwrap_or(true).into(),
+                    sequential_download: opts.sequential_download.into(),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },

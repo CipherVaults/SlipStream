@@ -8,7 +8,6 @@ members = [
     "crates/torrent",
     "crates/native-host",
     "crates/services",
-    "crates/mcp",
     "apps/desktop",
     "tests/safety-eval",
 ]
@@ -17,7 +16,7 @@ members = [
 librqbit = { path = "crates/torrent/vendor/librqbit" }
 
 [workspace.package]
-version = "4.0.2"
+version = "4.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Mohamed Sayed"]

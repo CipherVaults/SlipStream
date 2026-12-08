@@ -616,6 +616,7 @@ impl MediaPipeline {
         let mut runtime = self.tools.extraction_runtime(&request.url).await?;
         let probe_options = ProbeOptions {
             playlist,
+            playlist_page_start: None,
             cache_dir: options.cache_dir.clone(),
             headers: request.headers.clone(),
             proxy: options.proxy.clone(),
@@ -1757,6 +1758,9 @@ async fn run_ytdlp_download(
         match stage.downloaded_items().await {
             Ok(_) => {}
             Err(MediaError::NoMedia) => {
+                if let Err(error) = &result {
+                    runtime.record_failure(error);
+                }
                 if runtime.enable_fallback().await {
                     result = run(runtime).await;
                 }
@@ -2355,9 +2359,7 @@ impl Stage {
 
         let mut published = Vec::with_capacity(files.len());
         for (source, destination) in files {
-            // A same-volume hard link publishes the complete file and its ADS in
-            // one operation, and fails atomically if the destination exists.
-            if let Err(err) = fs::hard_link(source, destination).await {
+            if let Err(err) = crate::motw::publish_staged_file_async(source, destination).await {
                 let source = match err.kind() {
                     io::ErrorKind::AlreadyExists => {
                         MediaError::DestinationExists(destination.clone())

@@ -12,7 +12,8 @@ use reqwest::header::CONTENT_TYPE;
 use slipstream_engine::{folder, hub};
 use slipstream_protocol::{
     safe_join_under, sanitize_filename, validate_safe_filename_component, AddHttpDownloadRequest,
-    BrowserHandoff, BrowserLink, ScopedCookie, SiteGrabItem, SiteGrabRequest, SiteGrabResult,
+    AddMediaDownloadRequest, BrowserHandoff, BrowserLink, ScopedCookie, SiteGrabItem,
+    SiteGrabRequest, SiteGrabResult,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -20,6 +21,7 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
+use tokio::time::{timeout_at, Instant};
 use url::Url;
 
 const MAX_PAGES: usize = 25;
@@ -107,29 +109,30 @@ pub async fn grab_site(
     req: &SiteGrabRequest,
     allow_loopback: bool,
 ) -> Result<SiteGrabResult, String> {
-    tokio::time::timeout(Duration::from_secs(45), async {
-        let hf_token = std::env::var("HF_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty());
-        if let Some(package) = hub::resolve(&req.url, hf_token.as_deref()).await? {
-            return Ok(package_result(package, req));
-        }
-        crawl(client, req, allow_loopback).await
-    })
-    .await
-    .map_err(|_| "site grab timed out".to_owned())?
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let hf_token = std::env::var("HF_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    if let Some(package) = timeout_at(deadline, hub::resolve(&req.url, hf_token.as_deref()))
+        .await
+        .map_err(|_| "Page scan timed out".to_owned())??
+    {
+        return Ok(package_result(package, req));
+    }
+    crawl(client, req, allow_loopback, deadline).await
 }
 
 async fn crawl(
     client: &FeedHttpClient,
     req: &SiteGrabRequest,
     allow_loopback: bool,
+    deadline: Instant,
 ) -> Result<SiteGrabResult, String> {
     let mut root = rss::checked_url(&req.url, allow_loopback)?;
     root.set_fragment(None);
     let root_for_origin = root.clone();
     let mut origin = req.same_origin_only.then(|| root.origin());
-    let depth_limit = req.max_depth.min(2);
+    let depth_limit = req.max_depth.min(10);
     let extensions: HashSet<_> = req
         .extensions
         .iter()
@@ -140,25 +143,104 @@ async fn crawl(
     let mut visited = HashSet::new();
     let mut items_seen = HashSet::new();
     let mut pages = VecDeque::from([(root, 0)]);
+    let mut page_limit_reached = false;
     let mut result = SiteGrabResult {
         scanned_pages: 0,
         items: Vec::new(),
         truncated: false,
+    };
+    let passes_filters = |url: &Url, filename: &str| {
+        let matches = |pattern: &str| {
+            rss::wildcard_matches(pattern, filename) || rss::wildcard_matches(pattern, url.as_str())
+        };
+        (extensions.is_empty()
+            || file_extension(filename).is_some_and(|ext| extensions.contains(&ext)))
+            && (req.include_pattern.trim().is_empty() || matches(&req.include_pattern))
+            && (req.exclude_pattern.trim().is_empty() || !matches(&req.exclude_pattern))
     };
 
     while let Some((url, depth)) = pages.pop_front() {
         if visited.contains(&url) {
             continue;
         }
-        let page = if depth == 0 && req.same_origin_only {
-            fetch_root_page(client, &url, &root_for_origin, allow_loopback).await
-        } else {
-            fetch_page(client, &url, origin.as_ref(), allow_loopback).await
+        let page = timeout_at(
+            deadline,
+            rss::open_response_with_policy(
+                client,
+                url.as_str(),
+                allow_loopback,
+                usize::MAX,
+                |candidate| {
+                    if depth == 0 && req.same_origin_only {
+                        rss::is_www_equivalent_origin(&root_for_origin, candidate)
+                    } else {
+                        origin
+                            .as_ref()
+                            .is_none_or(|expected| *expected == candidate.origin())
+                    }
+                },
+            ),
+        )
+        .await;
+        let response = match page {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) if depth == 0 => return Err(error),
+            Ok(Err(_)) => continue,
+            Err(_) if depth == 0 => return Err("Page scan timed out".into()),
+            Err(_) => {
+                result.truncated = true;
+                break;
+            }
         };
-        let (base, html) = match page {
-            Ok(page) => page,
-            Err(error) if depth == 0 => return Err(error),
-            Err(_) => continue,
+        let mut base = response.url().clone();
+        base.set_fragment(None);
+        let mime = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|raw| raw.to_str().ok())
+            .map(|raw| {
+                raw.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        if mime
+            .as_deref()
+            .is_some_and(|mime| !matches!(mime, "text/html" | "application/xhtml+xml"))
+        {
+            let filename =
+                resolve_item_filename(&base, true, None).unwrap_or_else(|| "download".into());
+            if passes_filters(&base, &filename) && items_seen.insert(base.clone()) {
+                result.items.push(SiteGrabItem {
+                    kind: if is_stream_manifest(&base, mime.as_deref()) {
+                        "stream"
+                    } else {
+                        "file"
+                    }
+                    .into(),
+                    url: base.into(),
+                    filename,
+                    source_page: url.into(),
+                    size_bytes: response.content_length(),
+                    ..Default::default()
+                });
+                if result.items.len() == MAX_ITEMS {
+                    result.truncated = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        let html = match timeout_at(deadline, rss::read_response(response, MAX_PAGE_BYTES)).await {
+            Ok(Ok(html)) => html,
+            Ok(Err(error)) if depth == 0 => return Err(error),
+            Ok(Err(_)) => continue,
+            Err(_) if depth == 0 => return Err("Page scan timed out".into()),
+            Err(_) => {
+                result.truncated = true;
+                break;
+            }
         };
         if depth == 0 {
             let options = folder::CrawlOptions {
@@ -166,10 +248,16 @@ async fn crawl(
                 extensions: req.extensions.clone(),
                 ..Default::default()
             };
-            if let Some(package) =
-                folder::crawl_from_page(&base, &html, &options, allow_loopback).await?
+            match timeout_at(
+                deadline,
+                folder::crawl_from_page(&base, &html, &options, allow_loopback),
+            )
+            .await
             {
-                return Ok(package_result(package, req));
+                Ok(Ok(Some(package))) => return Ok(package_result(package, req)),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => result.truncated = true,
+                Ok(Ok(None)) => {}
             }
             if req.same_origin_only {
                 origin = Some(base.origin());
@@ -208,33 +296,26 @@ async fn crawl(
                     .flatten(),
             );
             let ext = filename.as_deref().and_then(file_extension);
+            let stream = is_stream_manifest(&url, None);
             let page_link = !extracted.explicit_download
-                && extracted.kind == "link"
-                && ext.as_deref().is_none_or(|ext| {
-                    matches!(
-                        ext,
-                        "html" | "htm" | "xhtml" | "php" | "asp" | "aspx" | "jsp"
-                    )
-                });
-            if page_link
-                && depth < depth_limit
-                && queued.len() < MAX_PAGES
-                && queued.insert(url.clone())
-            {
-                pages.push_back((url.clone(), depth + 1));
+                && !stream
+                && (extracted.kind == "frame"
+                    || (extracted.kind == "link"
+                        && ext.as_deref().is_none_or(|ext| {
+                            matches!(
+                                ext,
+                                "html" | "htm" | "xhtml" | "php" | "asp" | "aspx" | "jsp"
+                            )
+                        })));
+            if page_link && depth < depth_limit && !queued.contains(&url) {
+                if queued.len() >= MAX_PAGES {
+                    page_limit_reached = true;
+                } else if queued.insert(url.clone()) {
+                    pages.push_back((url.clone(), depth + 1));
+                }
             }
             let Some(filename) = filename else { continue };
-            if !extensions.is_empty() && !ext.as_ref().is_some_and(|ext| extensions.contains(ext)) {
-                continue;
-            }
-            let matches = |pattern: &str| {
-                rss::wildcard_matches(pattern, &filename)
-                    || rss::wildcard_matches(pattern, url.as_str())
-            };
-            if (!req.include_pattern.trim().is_empty() && !matches(&req.include_pattern))
-                || (!req.exclude_pattern.trim().is_empty() && matches(&req.exclude_pattern))
-                || !items_seen.insert(url.clone())
-            {
+            if !passes_filters(&url, &filename) || !items_seen.insert(url.clone()) {
                 continue;
             }
             candidates.push((
@@ -242,6 +323,8 @@ async fn crawl(
                 filename,
                 if page_link {
                     "web page"
+                } else if stream {
+                    "stream"
                 } else {
                     extracted.kind
                 }
@@ -255,75 +338,50 @@ async fn crawl(
             })
             .buffered(16)
             .filter_map(std::future::ready);
-        let accepted = checked
-            .take(MAX_ITEMS - result.items.len())
-            .collect::<Vec<_>>()
-            .await;
         let source_page: String = base.into();
-        result.items.extend(
-            accepted
-                .into_iter()
-                .map(|(url, filename, kind)| SiteGrabItem {
+        tokio::pin!(checked);
+        loop {
+            match timeout_at(deadline, checked.next()).await {
+                Ok(Some((url, filename, kind))) => result.items.push(SiteGrabItem {
                     url: url.into(),
                     filename,
                     kind,
                     source_page: source_page.clone(),
                     ..Default::default()
                 }),
-        );
-        if result.items.len() == MAX_ITEMS {
-            result.truncated = true;
+                Ok(None) => break,
+                Err(_) => {
+                    result.truncated = true;
+                    break;
+                }
+            }
+            if result.items.len() == MAX_ITEMS {
+                result.truncated = true;
+                break;
+            }
+        }
+        if result.truncated {
             break;
         }
     }
+    result.truncated |= page_limit_reached;
     assign_packages(&mut result.items);
     Ok(result)
 }
 
-async fn finish_html_response(response: reqwest::Response) -> Result<(Url, Vec<u8>), String> {
-    if response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|raw| raw.to_str().ok())
-        .is_some_and(|raw| {
-            let mime = raw.split(';').next().unwrap_or_default().trim();
-            !mime.eq_ignore_ascii_case("text/html")
-                && !mime.eq_ignore_ascii_case("application/xhtml+xml")
-        })
-    {
-        return Err("site grab URL did not return HTML".into());
-    }
-    let mut base = response.url().clone();
-    base.set_fragment(None);
-    Ok((base, rss::read_response(response, MAX_PAGE_BYTES).await?))
-}
-
-async fn fetch_root_page(
-    client: &FeedHttpClient,
-    url: &Url,
-    root: &Url,
-    allow_loopback: bool,
-) -> Result<(Url, Vec<u8>), String> {
-    let response = rss::open_response_with_policy(
-        client,
-        url.as_str(),
-        allow_loopback,
-        MAX_PAGE_BYTES,
-        |candidate| rss::is_www_equivalent_origin(root, candidate),
-    )
-    .await?;
-    finish_html_response(response).await
-}
-
-async fn fetch_page(
-    client: &FeedHttpClient,
-    url: &Url,
-    origin: Option<&url::Origin>,
-    allow_loopback: bool,
-) -> Result<(Url, Vec<u8>), String> {
-    let response =
-        rss::open_response(client, url.as_str(), allow_loopback, MAX_PAGE_BYTES, origin).await?;
-    finish_html_response(response).await
+fn is_stream_manifest(url: &Url, mime: Option<&str>) -> bool {
+    matches!(file_extension(url.path()).as_deref(), Some("mpd" | "m3u8"))
+        || matches!(
+            mime,
+            Some(
+                "application/dash+xml"
+                    | "application/vnd.apple.mpegurl"
+                    | "application/x-mpegurl"
+                    | "application/mpegurl"
+                    | "audio/mpegurl"
+                    | "audio/x-mpegurl"
+            )
+        )
 }
 
 fn unescape_attr(value: &[u8]) -> Option<String> {
@@ -461,6 +519,7 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
                 "source" => (&[b"src", b"data-src"], &[b"srcset"], "source"),
                 "video" => (&[b"src", b"data-src", b"poster"], &[], "video"),
                 "audio" => (&[b"src", b"data-src"], &[], "audio"),
+                "iframe" => (&[b"src", b"data-src"], &[], "frame"),
                 "embed" => (&[b"src"], &[], "embed"),
                 "object" => (&[b"data"], &[], "object"),
                 "script" | "style" | "textarea" | "title" => {
@@ -1016,6 +1075,22 @@ impl crate::AppState {
         let referrer = (!item.source_page.is_empty() && item.url != item.source_page)
             .then_some(item.source_page);
         let url = item.url;
+        if item.kind == "stream" || Url::parse(&url).is_ok_and(|url| is_stream_manifest(&url, None))
+        {
+            let id = self
+                .add_media_download(AddMediaDownloadRequest {
+                    url: url.clone(),
+                    save_dir,
+                    headers: referrer
+                        .into_iter()
+                        .map(|source| ("Referer".into(), source))
+                        .collect(),
+                    ..Default::default()
+                })
+                .await?;
+            self.grabber_inbox.lock().unwrap().remove(&url);
+            return Ok(id);
+        }
         let id = self
             .add_http_download(AddHttpDownloadRequest {
                 url: url.clone(),
@@ -1155,6 +1230,7 @@ mod tests {
             )),
             "/level1.html" => html("<audio src=/keep-1.zip><a href=level2.html>"),
             "/level2.html" => html("<a href=/keep-2.zip><a href=level3.html>"),
+            "/level3.html" => html("<a href=/keep-3.zip>"),
             "/go.html" => (
                 "302 Found",
                 format!("Location: {cross}/page.html\r\n"),
@@ -1168,7 +1244,7 @@ mod tests {
             let result = grab_site(&client, &request(base.clone(), depth), true)
                 .await
                 .unwrap();
-            assert_eq!(result.scanned_pages, usize::from(depth.min(2)) + 1);
+            assert_eq!(result.scanned_pages, usize::from(depth.min(3)) + 1);
             assert_eq!(result.items.len(), result.scanned_pages);
             assert_eq!(result.items[0].filename, "keep-0.zip");
         }
@@ -1186,6 +1262,46 @@ mod tests {
             .items
             .iter()
             .any(|item| item.filename == "keep-cross.zip"));
+    }
+
+    #[tokio::test]
+    async fn scans_iframes_and_classifies_direct_media() {
+        let (base, _server) = serve_routes(|path| match path {
+            "/" => html("<iframe src='/player.html'></iframe>"),
+            "/player.html" => {
+                html("<video src='/clip.mp4'></video><a href='/master.m3u8'>Stream</a>")
+            }
+            "/clip.mp4" => ("200 OK", "Content-Type: video/mp4\r\n".into(), vec![1; 12]),
+            "/stream" => (
+                "200 OK",
+                "Content-Type: application/mpegurl\r\n".into(),
+                b"#EXTM3U".to_vec(),
+            ),
+            _ => ("404 Not Found", String::new(), Vec::new()),
+        })
+        .await;
+        let client = rss::feed_http_client(true).unwrap();
+        let scan = |url| SiteGrabRequest {
+            url,
+            max_depth: 1,
+            same_origin_only: true,
+            extensions: Vec::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+        };
+        let result = grab_site(&client, &scan(base.clone()), true).await.unwrap();
+        assert_eq!(result.scanned_pages, 2);
+        assert!(result.items.iter().any(|item| item.filename == "clip.mp4"));
+        assert!(result.items.iter().any(|item| item.kind == "stream"));
+        let clip = grab_site(&client, &scan(format!("{base}/clip.mp4")), true)
+            .await
+            .unwrap();
+        assert_eq!(clip.items[0].filename, "clip.mp4");
+        assert_eq!(clip.items[0].size_bytes, Some(12));
+        let manifest = grab_site(&client, &scan(format!("{base}/stream")), true)
+            .await
+            .unwrap();
+        assert_eq!(manifest.items[0].kind, "stream");
     }
 
     #[tokio::test]

@@ -34,11 +34,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
+use slipstream_media::probe::PLAYLIST_PAGE_SIZE;
 use slipstream_protocol::{
     default_download_queues, AccentMode, AddHttpDownloadRequest, AddMediaDownloadRequest,
     AddTorrentRequest, AppSettings, AudioPreset, BrowserKind, ConfirmPendingDownloadRequest,
     CreateTorrentRequest, DownloadCategory, DownloadQueueSpec, LogEntry, MediaContainer,
-    MediaFormatOption, MediaProbeResult, PendingDownloadPreview, ProxyMode,
+    MediaFormatOption, MediaProbeResult, PendingDownloadPreview, PlaylistEntry, ProxyMode,
     RefreshDownloadUrlRequest, RssFeedRule, ScheduleMode, SegmentState, SelectedPlaylistEntry,
     SiteAuthScheme, SiteGrabRequest, SiteLoginEntry, SpeedSample, TelemetryBatch, ThemeMode,
     ToolSource, TorrentFileEntry, TorrentPeerSummary, TorrentPreviewResult,
@@ -48,7 +49,7 @@ use slipstream_protocol::{
 use slipstream_torrent::{parse_magnet_uri, CancellationToken};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -294,6 +295,15 @@ impl UiBridge for NativeUi {
         self.dispatch(move || with_controller(|ctrl| ctrl.open_progress_dialog(&id)))
     }
 
+    fn open_automatic_progress_dialog(&self, id: &str) -> Result<(), String> {
+        let id = id.to_owned();
+        self.dispatch(move || {
+            with_controller(|ctrl| {
+                ctrl.open_transfer_dialog(&id, TransferDialog::AutomaticProgress)
+            })
+        })
+    }
+
     fn close_progress_dialog(&self, id: &str) {
         let id = id.to_owned();
         self.dispatch_logged(move || with_controller(|ctrl| ctrl.close_progress_dialog(&id)));
@@ -405,7 +415,21 @@ impl DesktopModels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TransferDialog {
     Progress,
+    AutomaticProgress,
     Complete,
+}
+
+impl TransferDialog {
+    fn skip_completed(
+        self,
+        fresh: TransferStatus,
+        cached: Option<TransferStatus>,
+        auto_close: bool,
+    ) -> bool {
+        self == Self::AutomaticProgress
+            && auto_close
+            && (fresh == TransferStatus::Completed || cached == Some(TransferStatus::Completed))
+    }
 }
 
 struct CompleteWindowState {
@@ -423,13 +447,42 @@ struct AddDialogRuntime {
     seeded_headers: HashMap<String, String>,
     seeded_origin: Option<String>,
     selected_format_id: Option<String>,
-    checked_playlist: HashSet<u32>,
+    checked_playlist: BTreeMap<u32, SelectedPlaylistEntry>,
+    whole_playlist: bool,
+    playlist_page_start: u32,
+    playlist_page_probe: Option<Arc<MediaProbeResult>>,
+    playlist_page_cancel: Option<CancellationToken>,
     checked_subtitles: HashSet<String>,
     torrent_preview: Option<TorrentPreviewResult>,
     torrent_preview_token: Option<String>,
     torrent_preview_cancel: Option<CancellationToken>,
     checked_preview_files: HashSet<usize>,
     preview_disk_free: Option<u64>,
+}
+
+impl AddDialogRuntime {
+    fn page_start(&self) -> u32 {
+        self.playlist_page_start.max(1)
+    }
+
+    fn playlist_page_items(&self) -> impl Iterator<Item = &PlaylistEntry> {
+        let first = self.page_start();
+        let end = first.saturating_add(PLAYLIST_PAGE_SIZE);
+        self.playlist_page_probe
+            .as_deref()
+            .or(self.probe.as_ref())
+            .into_iter()
+            .flat_map(|probe| &probe.playlist_items)
+            .filter(move |item| (first..end).contains(&item.index))
+    }
+}
+
+fn select_playlist_entry(item: &PlaylistEntry) -> SelectedPlaylistEntry {
+    SelectedPlaylistEntry {
+        index: item.index,
+        title: item.title.clone(),
+        url: item.url.clone(),
+    }
 }
 
 enum PickerRequest {
@@ -657,8 +710,13 @@ fn apply_native_window_chrome(window: &slint::Window) {
 fn foreground_dialog(window: &slint::Window, cascade: i32) {
     apply_native_window_chrome(window);
     let hwnd = hwnd_of(window);
-    win32::bring_window_to_front(hwnd);
     win32::center_window_on_active_monitor(hwnd, cascade);
+    if win32::bring_dialog_to_front(hwnd) {
+        slint::Timer::single_shot(Duration::from_millis(750), move || {
+            win32::release_dialog_topmost(hwnd);
+        });
+    }
+    window.with_winit_window(|window| window.focus_window());
 }
 
 fn drag_slint_window(window: &slint::Window) {
@@ -2467,7 +2525,11 @@ impl ControllerState {
                         .set_peers_summary_text(format!("Live: {}", transfer.active_peers).into());
                 }
                 entry.snapshot = transfer.clone();
-                if !was_completed && entry.window.get_is_completed() {
+                // The daemon dispatches completion actions for HTTP and media.
+                if transfer.kind == TransferKind::Torrent
+                    && !was_completed
+                    && entry.window.get_is_completed()
+                {
                     if entry.window.get_opt_open_folder() {
                         reveal_folders.push(transfer.id.clone());
                     }
@@ -3197,6 +3259,14 @@ impl ControllerState {
         self.add_state.probe = None;
         self.add_state.selected_format_id = None;
         self.add_state.checked_playlist.clear();
+        self.add_state.whole_playlist = false;
+        self.add_state.playlist_page_start = 1;
+        self.add_state.playlist_page_probe = None;
+        if let Some(cancel) = self.add_state.playlist_page_cancel.take() {
+            cancel.cancel();
+        }
+        self.main.set_add_whole_playlist(false);
+        self.main.set_add_playlist_page_loading(false);
         self.add_state.checked_subtitles.clear();
         self.main.set_add_probing(false);
         self.main.set_add_error_text("".into());
@@ -3204,6 +3274,7 @@ impl ControllerState {
         self.main.set_add_is_playlist(false);
         self.main.set_add_playlist_quality_index(0);
         self.main.set_add_playlist_filter("".into());
+        self.main.set_add_playlist_video_numbers("".into());
         self.main
             .set_add_audio_languages(ModelRc::from(Rc::new(VecModel::from(vec![
                 SharedString::from("Default audio"),
@@ -3219,6 +3290,7 @@ impl ControllerState {
             return;
         }
         self.add_state.source = source.to_owned();
+        self.main.set_add_force_direct_http(false);
         self.add_state.generation = self.add_state.generation.wrapping_add(1);
         self.clear_add_probe_ui();
         if should_clear_seeded_headers(self.add_state.seeded_origin.as_deref(), source) {
@@ -3617,15 +3689,18 @@ impl ControllerState {
                     return;
                 }
             }
+            TransferDialog::AutomaticProgress => {}
         }
-        if let Some(transfer) = self
-            .last_batch
-            .as_ref()
-            .and_then(|batch| batch.transfers.iter().find(|t| t.id == transfer_id))
-            .cloned()
-        {
-            self.show_transfer_dialog(dialog, transfer);
-            return;
+        if dialog != TransferDialog::AutomaticProgress {
+            if let Some(transfer) = self
+                .last_batch
+                .as_ref()
+                .and_then(|batch| batch.transfers.iter().find(|t| t.id == transfer_id))
+                .cloned()
+            {
+                self.show_transfer_dialog(dialog, transfer);
+                return;
+            }
         }
         let Some(app) = self.app.clone() else { return };
         let id = transfer_id.to_owned();
@@ -3641,13 +3716,26 @@ impl ControllerState {
                     }
                     match result {
                         Ok(snapshot) => {
-                            let snapshot = ctrl
+                            let cached = ctrl
                                 .last_batch
                                 .as_ref()
-                                .and_then(|batch| batch.transfers.iter().find(|t| t.id == id))
-                                .cloned()
-                                .unwrap_or(snapshot);
-                            ctrl.show_transfer_dialog(dialog, snapshot);
+                                .and_then(|batch| batch.transfers.iter().find(|t| t.id == id));
+                            if dialog == TransferDialog::AutomaticProgress {
+                                let auto_close = app.completion_options(&id).auto_close_progress;
+                                if dialog.skip_completed(
+                                    snapshot.status,
+                                    cached.map(|item| item.status),
+                                    auto_close,
+                                ) {
+                                    return;
+                                }
+                                ctrl.show_transfer_dialog(dialog, snapshot);
+                            } else {
+                                ctrl.show_transfer_dialog(
+                                    dialog,
+                                    cached.cloned().unwrap_or(snapshot),
+                                );
+                            }
                         }
                         Err(error) => {
                             ctrl.show_toast(format!("Could not load transfer: {error}"), true)
@@ -3660,7 +3748,9 @@ impl ControllerState {
 
     fn show_transfer_dialog(&mut self, dialog: TransferDialog, transfer: TransferSnapshot) {
         match dialog {
-            TransferDialog::Progress => self.show_progress_dialog(transfer),
+            TransferDialog::Progress | TransferDialog::AutomaticProgress => {
+                self.show_progress_dialog(transfer)
+            }
             TransferDialog::Complete => self.show_complete_dialog(transfer),
         }
     }
@@ -3878,6 +3968,8 @@ impl ControllerState {
     fn close_progress_dialog(&mut self, transfer_id: &str) {
         self.pending_transfer_dialogs
             .remove(&(transfer_id.to_owned(), TransferDialog::Progress));
+        self.pending_transfer_dialogs
+            .remove(&(transfer_id.to_owned(), TransferDialog::AutomaticProgress));
         if let Some(entry) = self.progress_windows.remove(transfer_id) {
             let _ = entry.window.hide();
         }
@@ -4559,6 +4651,9 @@ impl ControllerState {
         }
         self.add_state.media_probe_cancel = None;
         self.main.set_add_probing(false);
+        if self.main.get_add_tab() == 0 && self.main.get_add_force_direct_http() {
+            return;
+        }
         match res {
             Ok(probe) => {
                 let audio_languages = view_model::audio_languages(&probe);
@@ -4597,18 +4692,8 @@ impl ControllerState {
                     })
                     .collect();
 
-                self.add_state.checked_playlist =
-                    probe.playlist_items.iter().map(|i| i.index).collect();
-                let pl_models: Vec<PlaylistItemModel> = probe
-                    .playlist_items
-                    .iter()
-                    .map(|i| PlaylistItemModel {
-                        index: i.index as i32,
-                        title: i.title.clone().into(),
-                        duration_text: format_duration(i.duration_seconds).into(),
-                        checked: true,
-                    })
-                    .collect();
+                self.add_state.checked_playlist.clear();
+                self.add_state.whole_playlist = probe.is_playlist;
 
                 let dur = format_duration(probe.duration_seconds);
                 let meta = if dur.is_empty() {
@@ -4621,20 +4706,14 @@ impl ControllerState {
                 self.main.set_add_probe_title(probe.title.clone().into());
                 self.main.set_add_probe_meta(meta.into());
                 self.main.set_add_is_playlist(probe.is_playlist);
-                self.main.set_add_playlist_count(
-                    probe.playlist_count.unwrap_or(pl_models.len() as u32) as i32,
-                );
-                self.main
-                    .set_add_playlist_selected_count(self.add_state.checked_playlist.len() as i32);
                 self.main
                     .set_add_playlist_folder_name(probe.title.clone().into());
-                self.main
-                    .set_add_playlist_items(ModelRc::from(Rc::new(VecModel::from(pl_models))));
                 self.main
                     .set_add_format_options(ModelRc::from(Rc::new(VecModel::from(fmt_models))));
                 self.main
                     .set_add_subtitles(ModelRc::from(Rc::new(VecModel::from(sub_models))));
                 self.add_state.probe = Some(probe);
+                self.refresh_playlist_items_ui();
             }
             Err(err) => {
                 self.main
@@ -4652,21 +4731,103 @@ impl ControllerState {
             .get_add_playlist_filter()
             .to_string()
             .to_ascii_lowercase();
-        let models: Vec<PlaylistItemModel> = probe
-            .playlist_items
-            .iter()
+        let models: Vec<PlaylistItemModel> = self
+            .add_state
+            .playlist_page_items()
             .filter(|item| filter.is_empty() || item.title.to_ascii_lowercase().contains(&filter))
             .map(|item| PlaylistItemModel {
                 index: item.index as i32,
                 title: item.title.clone().into(),
                 duration_text: format_duration(item.duration_seconds).into(),
-                checked: self.add_state.checked_playlist.contains(&item.index),
+                checked: self.add_state.whole_playlist
+                    || self.add_state.checked_playlist.contains_key(&item.index),
             })
             .collect();
+        let loaded = probe.playlist_items.len() as i32;
+        self.main.set_add_playlist_count(
+            probe
+                .playlist_count
+                .map_or(loaded, |count| i32::try_from(count).unwrap_or(i32::MAX)),
+        );
+        let first = self.add_state.page_start();
+        let total = probe.playlist_count.unwrap_or(loaded as u32);
+        let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1).min(total);
+        self.main.set_add_playlist_page_text(if total == 0 {
+            "No playlist entries found".into()
+        } else {
+            format!("Videos {first}–{last} of {total}").into()
+        });
+        self.main.set_add_playlist_has_previous_page(first > 1);
+        self.main.set_add_playlist_has_next_page(last < total);
+        self.main
+            .set_add_whole_playlist(self.add_state.whole_playlist);
         self.main
             .set_add_playlist_selected_count(self.add_state.checked_playlist.len() as i32);
         self.main
             .set_add_playlist_items(ModelRc::from(Rc::new(VecModel::from(models))));
+    }
+
+    fn change_playlist_page(&mut self, next: bool) {
+        if self.main.get_add_playlist_page_loading() || self.main.get_add_submitting() {
+            return;
+        }
+        let (Some(probe), Some(app)) = (self.add_state.probe.as_ref(), self.app.clone()) else {
+            return;
+        };
+        let current = self.add_state.page_start();
+        let first = if next {
+            current.saturating_add(PLAYLIST_PAGE_SIZE)
+        } else {
+            current.saturating_sub(PLAYLIST_PAGE_SIZE).max(1)
+        };
+        let cached_end = probe.playlist_items.last().map_or(0, |item| item.index);
+        let total = probe.playlist_count.unwrap_or(cached_end);
+        if first == current || first > total || !probe.is_playlist {
+            return;
+        }
+        self.main.set_add_error_text("".into());
+        let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1).min(total);
+        if first == 1 || last <= cached_end {
+            self.add_state.playlist_page_start = first;
+            self.add_state.playlist_page_probe = None;
+            self.refresh_playlist_items_ui();
+            return;
+        }
+        let expected_gen = self.add_state.generation;
+        let source = self.add_state.source.clone();
+        let headers = self.add_state.seeded_headers.clone();
+        let cancel = CancellationToken::new();
+        self.add_state.playlist_page_cancel = Some(cancel.clone());
+        self.main.set_add_playlist_page_loading(true);
+        self.runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = app.probe_playlist_page(&source, first, &headers) => result,
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| {
+                    if ctrl.add_state.generation != expected_gen || !ctrl.main.get_add_open() {
+                        return;
+                    }
+                    ctrl.add_state.playlist_page_cancel = None;
+                    ctrl.main.set_add_playlist_page_loading(false);
+                    match result {
+                        Ok(probe) if probe.is_playlist => {
+                            ctrl.add_state.playlist_page_start = first;
+                            ctrl.add_state.playlist_page_probe = Some(probe);
+                            ctrl.refresh_playlist_items_ui();
+                        }
+                        Ok(_) => ctrl
+                            .main
+                            .set_add_error_text("Could not load this playlist page.".into()),
+                        Err(error) => ctrl
+                            .main
+                            .set_add_error_text(view_model::display_message(&error).into()),
+                    }
+                });
+            });
+        });
     }
 
     fn submit_add_download(&mut self) {
@@ -4677,7 +4838,9 @@ impl ControllerState {
             self.submit_batch_urls();
             return;
         }
-        if self.main.get_add_probing() {
+        if self.main.get_add_probing()
+            && (self.main.get_add_tab() != 0 || !self.main.get_add_force_direct_http())
+        {
             return;
         }
         let Some(app) = &self.app else { return };
@@ -4841,7 +5004,9 @@ impl ControllerState {
             || tab == 2
             || !looks_like_direct_file_url(&source);
 
-        if use_media && !self.main.get_add_is_direct_http() && mirror_urls.is_empty() {
+        let direct_file = tab == 0
+            && (self.main.get_add_is_direct_http() || self.main.get_add_force_direct_http());
+        if use_media && !direct_file && mirror_urls.is_empty() {
             let (clip_start_seconds, clip_end_seconds) = match view_model::parse_clip_range(
                 &self.main.get_add_media_clip_start(),
                 &self.main.get_add_media_clip_end(),
@@ -4899,35 +5064,23 @@ impl ControllerState {
             } else {
                 Vec::new()
             };
-            let (download_playlist, selected_entries, playlist_folder_name) =
-                if let Some(probe) = &self.add_state.probe {
-                    if probe.is_playlist {
-                        let sel: Vec<SelectedPlaylistEntry> = probe
-                            .playlist_items
-                            .iter()
-                            .filter(|i| self.add_state.checked_playlist.contains(&i.index))
-                            .map(|i| SelectedPlaylistEntry {
-                                index: i.index,
-                                title: i.title.clone(),
-                                url: i.url.clone(),
-                            })
-                            .collect();
-                        let folder = self.main.get_add_playlist_folder_name().to_string();
-                        (
-                            true,
-                            Some(sel),
-                            if folder.trim().is_empty() {
-                                None
-                            } else {
-                                Some(folder)
-                            },
-                        )
-                    } else {
-                        (false, None, None)
-                    }
-                } else {
-                    (false, None, None)
-                };
+            let playlist = self
+                .add_state
+                .probe
+                .as_ref()
+                .filter(|probe| probe.is_playlist);
+            let download_playlist = playlist.is_some();
+            let playlist_items = playlist.and_then(|_| {
+                let numbers = self.main.get_add_playlist_video_numbers();
+                (!numbers.trim().is_empty()).then(|| numbers.trim().to_owned())
+            });
+            let selected_entries = playlist
+                .filter(|_| !self.add_state.whole_playlist && playlist_items.is_none())
+                .map(|_| self.add_state.checked_playlist.values().cloned().collect());
+            let playlist_folder_name = playlist.and_then(|_| {
+                let folder = self.main.get_add_playlist_folder_name().to_string();
+                (!folder.trim().is_empty()).then_some(folder)
+            });
 
             let req = AddMediaDownloadRequest {
                 url: source,
@@ -4939,7 +5092,7 @@ impl ControllerState {
                 normalize_audio: self.main.get_add_normalize_audio(),
                 save_dir,
                 filename,
-                playlist_items: None,
+                playlist_items,
                 download_playlist,
                 max_height: if tab == 0 && download_playlist {
                     playlist_max_height(self.main.get_add_playlist_quality_index())
@@ -5615,6 +5768,8 @@ impl ControllerState {
             self.main
                 .set_set_show_progress_dialog(s.show_progress_dialog);
             self.main
+                .set_set_auto_close_progress_dialog(s.auto_close_progress_dialog);
+            self.main
                 .set_set_show_complete_dialog(s.show_complete_dialog);
             self.main.set_set_update_mode_index(match s.update_mode {
                 UpdateMode::Auto => 0,
@@ -5838,6 +5993,7 @@ impl ControllerState {
         s.show_drop_basket = self.main.get_set_show_drop_basket();
         s.show_download_dialog = self.main.get_set_show_download_dialog();
         s.show_progress_dialog = self.main.get_set_show_progress_dialog();
+        s.auto_close_progress_dialog = self.main.get_set_auto_close_progress_dialog();
         s.show_complete_dialog = self.main.get_set_show_complete_dialog();
         s.update_mode = if self.main.get_set_update_mode_index() == 1 {
             UpdateMode::Manual
@@ -5991,6 +6147,8 @@ impl ControllerState {
 
     fn check_updates(&mut self, startup: bool) {
         let Some(app) = &self.app else { return };
+        let portable = slipstream_native_host::token::portable_data_directory().is_some();
+        self.main.set_set_update_portable(portable);
         self.main.set_set_update_checking(true);
         self.main.set_set_update_error("".into());
         if !startup {
@@ -6012,8 +6170,13 @@ impl ControllerState {
                                     .set_set_update_version_label(format!("v{v}").into());
                                 ctrl.main
                                     .set_set_update_notes(status.notes.unwrap_or_default().into());
+                                let action = if portable {
+                                    "download as a ZIP"
+                                } else {
+                                    "install"
+                                };
                                 ctrl.main.set_set_update_status_text(
-                                    format!("SlipStream v{v} is ready to install.").into(),
+                                    format!("SlipStream v{v} is ready to {action}.").into(),
                                 );
                             } else if !startup {
                                 ctrl.main.set_set_update_status_text(
@@ -6041,8 +6204,24 @@ impl ControllerState {
 
     fn install_update(&mut self) {
         let Some(app) = &self.app else { return };
-        self.main.set_set_update_installing(true);
         self.main.set_set_update_error("".into());
+        if slipstream_native_host::token::portable_data_directory().is_some() {
+            let release_page =
+                Path::new("https://github.com/CipherVaults/SlipStream/releases/latest");
+            if win32::open_file(release_page).is_err() {
+                self.main.set_set_update_error(
+                    "Could not open GitHub. Get the portable ZIP from the SlipStream release page."
+                        .into(),
+                );
+            } else {
+                self.main.set_set_update_status_text(
+                    "Close SlipStream before replacing the portable app files. Keep SlipStreamData in place."
+                        .into(),
+                );
+            }
+            return;
+        }
+        self.main.set_set_update_installing(true);
         let app_c = app.clone();
         self.runtime.spawn(async move {
             let res = updater::install_update(
@@ -6879,26 +7058,59 @@ fn wire_main_callbacks(main: &MainWindow) {
 
     main.on_add_playlist_item_toggled(|idx| {
         with_controller(|ctrl| {
+            ctrl.main.set_add_playlist_video_numbers("".into());
             let key = idx as u32;
-            if !ctrl.add_state.checked_playlist.remove(&key) {
-                ctrl.add_state.checked_playlist.insert(key);
+            let changed = ctrl
+                .add_state
+                .playlist_page_items()
+                .find(|item| item.index == key)
+                .map(select_playlist_entry);
+            let Some(changed) = changed else {
+                return;
+            };
+            if ctrl.add_state.whole_playlist {
+                let selected = ctrl
+                    .add_state
+                    .playlist_page_items()
+                    .map(|item| (item.index, select_playlist_entry(item)))
+                    .collect();
+                ctrl.add_state.checked_playlist = selected;
+                ctrl.add_state.whole_playlist = false;
             }
+            if ctrl.add_state.checked_playlist.remove(&key).is_none() {
+                if ctrl.add_state.checked_playlist.len()
+                    >= slipstream_media::probe::MAX_PLAYLIST_PREVIEW_ENTRIES
+                {
+                    ctrl.main.set_add_error_text(
+                        "Use video numbers or Entire playlist to select more than 512 videos."
+                            .into(),
+                    );
+                    return;
+                }
+                ctrl.add_state.checked_playlist.insert(key, changed);
+            }
+            ctrl.main.set_add_error_text("".into());
             ctrl.refresh_playlist_items_ui();
         });
     });
 
     main.on_add_playlist_select_all(|| {
         with_controller(|ctrl| {
-            if let Some(probe) = &ctrl.add_state.probe {
-                ctrl.add_state.checked_playlist =
-                    probe.playlist_items.iter().map(|i| i.index).collect();
-            }
+            ctrl.main.set_add_playlist_video_numbers("".into());
+            ctrl.add_state.whole_playlist = ctrl.add_state.probe.is_some();
+            ctrl.add_state.checked_playlist.clear();
             ctrl.refresh_playlist_items_ui();
         });
     });
 
+    main.on_add_playlist_page(|next| {
+        with_controller(|ctrl| ctrl.change_playlist_page(next));
+    });
+
     main.on_add_playlist_clear(|| {
         with_controller(|ctrl| {
+            ctrl.main.set_add_playlist_video_numbers("".into());
+            ctrl.add_state.whole_playlist = false;
             ctrl.add_state.checked_playlist.clear();
             ctrl.refresh_playlist_items_ui();
         });
@@ -7824,6 +8036,19 @@ fn with_runtime() -> Option<tokio::runtime::Handle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_downloads_skip_only_automatic_progress_with_auto_close() {
+        use TransferStatus::{Active, Completed, Failed};
+
+        let automatic = TransferDialog::AutomaticProgress;
+        assert!(automatic.skip_completed(Completed, Some(Active), true));
+        assert!(automatic.skip_completed(Active, Some(Completed), true));
+        assert!(!automatic.skip_completed(Active, None, true));
+        assert!(!automatic.skip_completed(Completed, None, false));
+        assert!(!automatic.skip_completed(Failed, None, true));
+        assert!(!TransferDialog::Progress.skip_completed(Completed, None, true));
+    }
 
     #[tokio::test]
     async fn native_ui_reports_scheduler_failure_for_window_picker_and_prompt() {

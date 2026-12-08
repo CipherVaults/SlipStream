@@ -1624,7 +1624,7 @@ async fn queue_caps_promote_waiters_and_emit_post_actions() {
         loop {
             if let EngineEvent::QueueDrained { queue_id, action } = events.recv().await.unwrap() {
                 if queue_id == "work" {
-                    assert_eq!(action, PostQueueAction::Shutdown);
+                    assert_eq!(action, PostQueueAction::None);
                     break;
                 }
             }
@@ -2509,14 +2509,16 @@ async fn probes_unknown_lengths_empty_files_and_utf8_disposition() {
 
 #[tokio::test]
 async fn adversarial_content_disposition_never_becomes_a_file_path() {
-    let server = Server::new(|req| {
+    let data = b"safe fallback filename";
+    let payload = Arc::new(data.to_vec());
+    let server = Server::new(move |req| {
         let name = match req.path.as_str() {
             "/traversal" => "../evil",
             "/device" => "CON.exe",
             "/ads" => "evil:Zone.Identifier",
             _ => "\u{202e}evil",
         };
-        let mut reply = Reply::empty("200 OK");
+        let mut reply = Reply::resource(req, &payload, "\"fallback\"");
         reply.headers.push((
             "Content-Disposition",
             format!("attachment; filename=\"{name}\""),
@@ -2532,13 +2534,15 @@ async fn adversarial_content_disposition_never_becomes_a_file_path() {
             .add_http_download(request(server.url(path), None, 1))
             .await
             .unwrap();
-        assert!(failed(&engine, &id).await.error_message.is_some());
+        let saved = completed(&engine, &id).await;
+        assert_eq!(saved.filename, path.trim_start_matches('/'));
+        dir.assert_output(&saved.filename, data).await;
     }
     assert_eq!(
         std::fs::read_dir(config.default_download_dir)
             .unwrap()
             .count(),
-        0
+        4
     );
     engine.shutdown().await.unwrap();
 }

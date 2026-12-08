@@ -49,7 +49,9 @@ impl AppState {
             });
         }
         let probe = self.probe_media_shared(key).await?;
-        let incomplete = probe.playlist_count.unwrap_or(0) as usize > probe.playlist_items.len();
+        let incomplete = probe
+            .playlist_count
+            .is_none_or(|count| count as usize > probe.playlist_items.len());
         let entries = if let Some(items) = &request.playlist_items {
             let mut indices = std::collections::BTreeSet::new();
             for index in playlist_ranges(items)?.into_iter().flatten() {
@@ -83,8 +85,10 @@ impl AppState {
                     }
                 })
                 .collect()
-        } else if incomplete
+        } else if request.download_playlist
+            || incomplete
             || probe.playlist_count.unwrap_or(0) as usize > MAX_PLAYLIST_PREVIEW_ENTRIES
+            || probe.playlist_items.len() == MAX_PLAYLIST_PREVIEW_ENTRIES
             || probe.playlist_items.iter().all(|item| item.url.is_none())
         {
             Vec::new()

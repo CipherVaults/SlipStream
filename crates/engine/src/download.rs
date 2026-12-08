@@ -986,7 +986,7 @@ impl Run<'_> {
             known.last_modified = known.last_modified.take().or(found.last_modified);
             record.protocol = protocol.into();
             if record.use_server_filename {
-                if let Some(filename) = crate::http::filename(response)? {
+                if let Some(filename) = crate::http::filename(response) {
                     record.filename = filename;
                 }
                 record.use_server_filename = false;

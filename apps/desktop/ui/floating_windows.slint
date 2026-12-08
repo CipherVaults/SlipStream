@@ -567,7 +567,7 @@ export component DownloadConfirmWindow inherits Window {
                                     spacing: 4px;
                                     CheckBoxRow {
                                         checked <=> root.remember-category;
-                                        label: "Remember this path for \"" + root.category-label + "\" category";
+                                        label: "Remember folder for this category";
                                     }
                                     Text {
                                         vertical-alignment: center;
@@ -849,9 +849,9 @@ export component DownloadProgressWindow inherits Window {
                     alignment: start;
 
                     for tab-spec in [
-                        { idx: 0, label: "Download status" },
-                        { idx: 1, label: "Speed Limiter" },
-                        { idx: 2, label: "Options on completion" },
+                        { idx: 0, label: "Status" },
+                        { idx: 1, label: "Speed limit" },
+                        { idx: 2, label: "On completion" },
                     ] : Rectangle {
                         y: 4px;
                         height: 27px;
@@ -1028,7 +1028,7 @@ export component DownloadProgressWindow inherits Window {
                     padding-top: 4px; padding-right: 14px; padding-bottom: 12px; padding-left: 14px;
                     spacing: 8px;
                     GhostButton {
-                        label: root.show-details ? "<< Hide details" : "Show details >>";
+                        label: root.show-details ? "Hide details" : "Show details";
                         btn-height: 29px;
                         clicked => { root.toggle-details-clicked(); }
                     }

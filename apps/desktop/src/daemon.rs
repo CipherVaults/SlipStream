@@ -152,6 +152,9 @@ pub trait UiBridge: Send + Sync + 'static {
     fn open_progress_dialog(&self, _id: &str) -> Result<()> {
         Ok(())
     }
+    fn open_automatic_progress_dialog(&self, id: &str) -> Result<()> {
+        self.open_progress_dialog(id)
+    }
     fn close_progress_dialog(&self, _id: &str) {}
     fn open_complete_dialog(&self, _id: &str) -> Result<()> {
         Ok(())
@@ -255,6 +258,7 @@ impl Picker {
 struct ProbeKey {
     url: String,
     playlist: bool,
+    playlist_page_start: Option<u32>,
     headers: Vec<(String, String)>,
 }
 
@@ -263,6 +267,7 @@ impl ProbeKey {
         Ok(Self {
             url: url.to_owned(),
             playlist,
+            playlist_page_start: None,
             headers: canonical_media_headers(headers).map_err(message)?,
         })
     }
@@ -273,6 +278,7 @@ impl ProbeKey {
         Self {
             url: url.to_owned(),
             playlist,
+            playlist_page_start: None,
             headers,
         }
     }
@@ -1817,9 +1823,10 @@ impl AppState {
         });
     }
 
-    async fn on_queue_drained(&self, queue_id: &str) {
+    /// Returns true while the requested action must wait for work outside this queue.
+    async fn on_queue_drained(&self, queue_id: &str, requested: PostQueueAction) -> bool {
         let Ok(_operation) = self.operation().await else {
-            return;
+            return false;
         };
         let Some(action) = self
             .settings
@@ -1830,16 +1837,11 @@ impl AppState {
             .find(|q| q.id == queue_id)
             .map(|q| q.post_action)
         else {
-            return;
+            return false;
         };
-        if action == PostQueueAction::None {
-            return;
+        if action != requested || action == PostQueueAction::None {
+            return false;
         }
-        self.log_event(
-            "info",
-            "queue",
-            format!("Queue '{queue_id}' drained (action: {action:?})"),
-        );
         match action {
             PostQueueAction::None => {}
             PostQueueAction::Notify => {
@@ -1849,12 +1851,15 @@ impl AppState {
             }
             PostQueueAction::Sleep | PostQueueAction::Shutdown if self.allow_power_actions => {
                 let busy = |status| active(status) || status == TransferStatus::Queued;
+                let http = self.engine.snapshots();
+                if http.iter().any(|item| {
+                    item.queue_id == queue_id
+                        && (busy(item.status) || item.status == TransferStatus::Paused)
+                }) {
+                    return false;
+                }
                 if self.active_extractions.load(Ordering::SeqCst) > 0
-                    || self
-                        .engine
-                        .snapshots()
-                        .into_iter()
-                        .any(|item| busy(item.status))
+                    || http.iter().any(|item| busy(item.status))
                     || self
                         .media
                         .read()
@@ -1870,12 +1875,7 @@ impl AppState {
                         .into_iter()
                         .any(|item| busy(item.status))
                 {
-                    self.log_event(
-                        "info",
-                        "queue",
-                        "Skipped power action because transfers or extractions remain active",
-                    );
-                    return;
+                    return true;
                 }
                 if let Err(error) =
                     tokio::task::spawn_blocking(move || crate::win32::execute_power_action(action))
@@ -1891,6 +1891,12 @@ impl AppState {
             }
             PostQueueAction::Sleep | PostQueueAction::Shutdown => {}
         }
+        self.log_event(
+            "info",
+            "queue",
+            format!("Queue '{queue_id}' drained (action: {action:?})"),
+        );
+        false
     }
 
     pub async fn snapshot(&self) -> TelemetryBatch {
@@ -2602,16 +2608,19 @@ impl AppState {
             .map_err(message)
     }
 
-    fn completion_options(&self, id: &str) -> TransferCompletionOptions {
+    pub(crate) fn completion_options(&self, id: &str) -> TransferCompletionOptions {
         self.completion_options
             .lock()
             .unwrap()
             .get(id)
             .cloned()
-            .unwrap_or_else(|| TransferCompletionOptions {
-                show_complete_dialog: self.settings.read().unwrap().show_complete_dialog,
-                auto_close_progress: false,
-                open_folder_on_complete: false,
+            .unwrap_or_else(|| {
+                let settings = self.settings.read().unwrap();
+                TransferCompletionOptions {
+                    show_complete_dialog: settings.show_complete_dialog,
+                    auto_close_progress: settings.auto_close_progress_dialog,
+                    open_folder_on_complete: false,
+                }
             })
     }
 
@@ -2645,7 +2654,7 @@ impl AppState {
 
     fn open_progress_if_enabled(&self, id: &str, settings: &AppSettings) {
         if settings.show_progress_dialog && self.ui.supports_dialogs() {
-            if let Err(error) = self.ui.open_progress_dialog(id) {
+            if let Err(error) = self.ui.open_automatic_progress_dialog(id) {
                 tracing::warn!(transfer_id = id, %error, "could not open progress dialog");
             }
         }
@@ -2732,6 +2741,18 @@ impl AppState {
         Ok((*self.probe_media_shared(key).await?).clone())
     }
 
+    pub(crate) async fn probe_playlist_page(
+        &self,
+        source: &str,
+        first: u32,
+        headers: &HashMap<String, String>,
+    ) -> Result<Arc<MediaProbeResult>> {
+        let url = validate_media_url(source, self.allow_loopback)?;
+        let mut key = ProbeKey::from_probe_headers(url.as_str(), true, headers);
+        key.playlist_page_start = Some(first);
+        self.probe_media_shared(key).await
+    }
+
     fn ytdlp_cache_path(&self) -> PathBuf {
         self.data_dir.join("yt-dlp-cache")
     }
@@ -2780,6 +2801,7 @@ impl AppState {
                             let (proxy, cookies_from_browser) = media_network_options(&settings, &vault, &url)?;
                             timeout(Duration::from_secs(45), run_media_probe(&toolchain_cache, settings, resource_dir, url, allow_loopback, ProbeOptions {
                                 playlist: key.playlist,
+                                playlist_page_start: key.playlist_page_start,
                                 cache_dir: Some(cache_dir),
                                 headers: key.headers.iter().cloned().collect(),
                                 proxy,
@@ -4841,10 +4863,12 @@ async fn watch_completions(
     tokio::pin!(stopped);
     let mut announced_http = seen_http.clone();
     let mut pending_http = HashMap::new();
+    let mut pending_queue_actions: HashMap<String, PostQueueAction> = HashMap::new();
     let mut next_completion_check = Instant::now();
     loop {
-        let check_completions =
-            !state.torrent_completions.lock().unwrap().is_empty() || !pending_http.is_empty();
+        let check_completions = !state.torrent_completions.lock().unwrap().is_empty()
+            || !pending_http.is_empty()
+            || !pending_queue_actions.is_empty();
         let timer = async {
             if check_completions {
                 tokio::time::sleep_until(next_completion_check).await;
@@ -4859,6 +4883,13 @@ async fn watch_completions(
             _ = timer => {
                 retry_http_completions(&state, &state.scans, &mut seen_http, &mut pending_http);
                 scan_torrent_completions(&state, &state.scans).await;
+                if pending_http.is_empty() {
+                    for (queue_id, action) in std::mem::take(&mut pending_queue_actions) {
+                        if state.on_queue_drained(&queue_id, action).await {
+                            pending_queue_actions.insert(queue_id, action);
+                        }
+                    }
+                }
                 next_completion_check = Instant::now() + Duration::from_secs(1);
                 continue;
             }
@@ -4870,8 +4901,14 @@ async fn watch_completions(
                     state.log_event("error", "http", format!("Download failed ({transfer_id})"));
                     continue;
                 }
-                Ok(EngineEvent::QueueDrained { queue_id, .. }) => {
-                    state.on_queue_drained(&queue_id).await;
+                Ok(EngineEvent::QueueDrained { queue_id, action }) => {
+                    pending_queue_actions.remove(&queue_id);
+                    if action != PostQueueAction::None
+                        && (!pending_http.is_empty()
+                            || state.on_queue_drained(&queue_id, action).await)
+                    {
+                        pending_queue_actions.insert(queue_id, action);
+                    }
                     continue;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -6205,6 +6242,36 @@ mod tests {
             std::fs::read_to_string(temp.0.join("daemon-reuse")).unwrap(),
             "probe\ndownload\n"
         );
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_playlist_asks_the_extractor_for_all_items() {
+        let temp = TestDir::new();
+        let state = start_test_daemon(&temp.0).await;
+        let url = "http://127.0.0.1/playlist";
+        let key = ProbeKey::new(url, true, &HashMap::new()).unwrap();
+        let preview = slipstream_media::parse_ytdlp_probe_json(
+            r#"{"_type":"playlist","entries":[{"title":"First","url":"https://example.org/1"}]}"#,
+            url,
+        )
+        .unwrap();
+        state
+            .probe_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::new(preview));
+        let request = AddMediaDownloadRequest {
+            url: url.into(),
+            download_playlist: true,
+            ..Default::default()
+        };
+        let selection = state
+            .select_playlist_entries(key, None, &request)
+            .await
+            .unwrap();
+        assert!(selection.entries.is_empty());
+        assert_eq!(selection.probe.unwrap().playlist_items.len(), 1);
         state.shutdown().await.unwrap();
     }
 

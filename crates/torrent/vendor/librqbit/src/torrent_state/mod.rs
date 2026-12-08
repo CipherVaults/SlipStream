@@ -119,6 +119,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub first_and_last_pieces_first: std::sync::atomic::AtomicBool,
+    pub sequential_download: std::sync::atomic::AtomicBool,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -216,6 +217,13 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    pub fn set_sequential_download(&self, enabled: bool) {
+        self.shared()
+            .options
+            .sequential_download
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_file_edge_priority(&self, enabled: bool) {
         self.shared().options.first_and_last_pieces_first.store(enabled, std::sync::atomic::Ordering::Relaxed);
     }

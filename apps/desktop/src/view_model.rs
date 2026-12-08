@@ -453,9 +453,10 @@ pub fn looks_like_direct_file_url(raw: &str) -> bool {
         return false;
     }
     let lower_path = parsed.path().to_ascii_lowercase();
-    const EXTS: [&str; 22] = [
+    const EXTS: &[&str] = &[
         ".zip", ".7z", ".rar", ".tar", ".gz", ".xz", ".bz2", ".exe", ".msi", ".msix", ".iso",
         ".img", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".pdf", ".mp4", ".mkv", ".webm", ".bin",
+        ".mov", ".avi", ".m4v", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".flac", ".wav",
     ];
     EXTS.iter().any(|ext| lower_path.ends_with(ext))
 }

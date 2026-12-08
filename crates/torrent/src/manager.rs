@@ -425,7 +425,7 @@ impl TorrentManager {
         let uri = magnet.v1_uri(&trackers).ok_or_else(unsupported_v2)?;
         if !self.inner.config.enable_dht && trackers.is_empty() {
             let reason = if self.inner.config.enable_trackers {
-                "Magnet preview requires DHT or a reachable public UDP tracker"
+                "Preview needs DHT or a reachable UDP tracker. Choose Download to start with the magnet's HTTP trackers."
             } else {
                 "DHT and trackers are disabled for magnet preview"
             };
@@ -956,6 +956,7 @@ impl TorrentManager {
             let mut state = entry.state.lock().unwrap();
             state.options.sequential = Some(sequential);
             if let Some(handle) = &state.handle {
+                handle.set_sequential_download(sequential);
                 handle.set_file_edge_priority(state.options.file_edge_priority(&self.inner.config));
             }
             state.updated_at = Utc::now();
@@ -1247,12 +1248,12 @@ impl ManagerInner {
         let Some((bytes, metadata)) = manifest else {
             fs::create_dir_all(&target_base)?;
             validate_save_directory(&target_base)?;
+            self.persist_registration_in(&entry, Some(&target_base))?;
             let mut state = entry.state.lock().unwrap();
             state.base_save_dir = target_base.clone();
             state.save_dir = target_base;
             state.updated_at = Utc::now();
-            drop(state);
-            return self.persist_registration(&entry);
+            return Ok(());
         };
         let target_dir = effective_torrent_dir(&target_base, &metadata)?;
         if claims::path_key(&old_dir)? == claims::path_key(&target_dir)? {
@@ -1297,6 +1298,15 @@ impl ManagerInner {
                 return Err(error);
             }
         };
+        if let Err(error) = self.persist_registration_in(&entry, Some(&target_base)) {
+            let error = tokio::task::spawn_blocking(move || relocation.rollback(error))
+                .await
+                .unwrap_or_else(|error| {
+                    TorrentError::Session(format!("storage rollback task failed: {error}"))
+                });
+            entry.set_error(&error);
+            return Err(error);
+        }
         let mut metadata = metadata;
         Arc::make_mut(&mut metadata).resolved_paths = target_paths;
         if let Err(error) = self
@@ -1314,11 +1324,17 @@ impl ManagerInner {
                 .unwrap_or_else(|error| {
                     TorrentError::Session(format!("storage rollback task failed: {error}"))
                 });
+            let error = match self.persist_registration(&entry) {
+                Ok(()) => error,
+                Err(persist) => TorrentError::Session(format!(
+                    "{error}. Could not restore the original torrent location: {persist}"
+                )),
+            };
             entry.set_error(&error);
             return Err(error);
         }
         relocation.cleanup();
-        self.persist_registration(&entry)
+        Ok(())
     }
 
     async fn attach(
@@ -1378,6 +1394,7 @@ impl ManagerInner {
             only_files: options.selected_file_indices.clone(),
             overwrite: options.overwrite && !reuse_files,
             first_and_last_pieces_first: Some(options.file_edge_priority(&self.config)),
+            sequential_download: options.sequential.unwrap_or(self.config.default_sequential),
             initial_peers: (!metadata.private).then_some(options.initial_peers),
             ratelimits: limits(options.download_limit_bps, options.upload_limit_bps)?,
             ..Default::default()

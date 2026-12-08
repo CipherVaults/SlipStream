@@ -187,15 +187,23 @@ impl MediaStore {
                 tx.prepare("SELECT id, request, private_details, state FROM media_jobs")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let saved: SavedRequest = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                let mut state: MediaState = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                let decoded = (|| -> Result<_> {
+                    let id: String = row.get(0)?;
+                    let saved: SavedRequest = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                    let state: MediaState = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                    let protected: Option<Vec<u8>> = row.get(2)?;
+                    Ok((id, saved, state, protected))
+                })();
+                let Ok((id, saved, mut state, protected)) = decoded else {
+                    tracing::warn!("Skipped an unreadable media job. Its saved data was retained.");
+                    continue;
+                };
                 if state.snapshot.id != id
                     || state.snapshot.kind != slipstream_protocol::TransferKind::Media
                 {
-                    return Err("Invalid saved media transfer identity".into());
+                    tracing::warn!("Skipped a media job with an invalid saved identity. Its saved data was retained.");
+                    continue;
                 }
-                let protected: Option<Vec<u8>> = row.get(2)?;
                 let mut request = saved.request;
                 let details = protected
                     .as_deref()
@@ -233,9 +241,14 @@ impl MediaStore {
             let mut query = tx.prepare("SELECT id, state FROM media_playlists")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                playlists.insert(
-                    row.get(0)?,
-                    serde_json::from_str(&row.get::<_, String>(1)?)?,
+                if let (Ok(id), Ok(state)) = (row.get(0), row.get::<_, String>(1)) {
+                    if let Ok(coordinator) = serde_json::from_str(&state) {
+                        playlists.insert(id, coordinator);
+                        continue;
+                    }
+                }
+                tracing::warn!(
+                    "Skipped an unreadable media playlist. Its saved data was retained."
                 );
             }
         }
@@ -381,6 +394,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(record, r#"{"status":"completed"}"#);
+    }
+
+    #[test]
+    fn unreadable_media_rows_do_not_block_healthy_downloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MediaStore::open(&directory.path().join("fixture.sqlite")).unwrap();
+        let record = job(directory.path()).record();
+        let expected = record.1.snapshot.id.clone();
+        store.insert([record], None).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO media_jobs VALUES ('invalid-job', '{', NULL, '{');
+             INSERT INTO media_playlists VALUES ('invalid-playlist', '{');",
+            )
+            .unwrap();
+        let (jobs, playlists) = store.load().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state.snapshot.id, expected);
+        assert!(playlists.is_empty());
+        let retained: usize = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(retained, 2);
     }
 
     #[test]

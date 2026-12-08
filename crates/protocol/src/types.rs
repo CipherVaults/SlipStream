@@ -913,6 +913,8 @@ pub struct AppSettings {
     #[serde(default = "default_show_dialog")]
     pub show_progress_dialog: bool,
     #[serde(default = "default_show_dialog")]
+    pub auto_close_progress_dialog: bool,
+    #[serde(default = "default_show_dialog")]
     pub show_complete_dialog: bool,
     #[serde(default = "default_download_categories")]
     pub categories: Vec<DownloadCategory>,
@@ -1000,6 +1002,7 @@ impl Default for AppSettings {
             update_mode: UpdateMode::Auto,
             show_download_dialog: default_show_dialog(),
             show_progress_dialog: default_show_dialog(),
+            auto_close_progress_dialog: default_show_dialog(),
             show_complete_dialog: default_show_dialog(),
             categories: default_download_categories(),
             launch_on_startup: false,

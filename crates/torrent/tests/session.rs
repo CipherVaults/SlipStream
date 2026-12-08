@@ -1129,7 +1129,9 @@ async fn magnet_preview_skips_http_and_nonpublic_udp_trackers() {
         manager
             .preview_source(&magnet, None, CancellationToken::new())
             .await,
-        Err(TorrentError::InvalidState(reason)) if reason.contains("public UDP tracker")
+        Err(TorrentError::InvalidState(reason))
+            if reason.contains("needs DHT or a reachable UDP tracker")
+                && reason.contains("Choose Download to start with the magnet's HTTP trackers")
     ));
     manager.shutdown().await;
 }

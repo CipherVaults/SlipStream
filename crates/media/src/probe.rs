@@ -25,6 +25,7 @@ use crate::{
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
     pub playlist: bool,
+    pub playlist_page_start: Option<u32>,
     pub cache_dir: Option<PathBuf>,
     pub headers: HashMap<String, String>,
     pub proxy: Option<String>,
@@ -34,6 +35,7 @@ pub struct ProbeOptions {
 // Keep the preview comfortably below the native IPC frame limit. The count
 // is calculated from the full probe before taking the preview.
 pub const MAX_PLAYLIST_PREVIEW_ENTRIES: usize = 512;
+pub const PLAYLIST_PAGE_SIZE: u32 = 64;
 pub const MAX_PLAYLIST_TITLE_CHARS: usize = 160;
 const MAX_FORMATS: usize = 64;
 const MAX_SUBTITLES: usize = 64;
@@ -172,12 +174,34 @@ pub(crate) fn probe_builder(
     options: &ProbeOptions,
     runtime: Option<&crate::jsruntime::JsRuntime>,
 ) -> Result<BuildYtDlpArgs, MediaError> {
-    apply_probe_options(
-        BuildYtDlpArgs::probe(options.playlist),
-        url,
-        options,
-        runtime,
-    )
+    let mut builder = BuildYtDlpArgs::probe(options.playlist);
+    if let Some(first) = options.playlist_page_start {
+        if !options.playlist || first == 0 {
+            return Err(MediaError::argument(
+                "playlist page",
+                "requires playlist mode and a positive first item",
+            ));
+        }
+        let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1);
+        builder = builder.playlist_items(&format!("{first}-{last}"))?;
+    } else if options.playlist && is_youtube_url(url) {
+        builder = builder.playlist_items(&format!("1-{MAX_PLAYLIST_PREVIEW_ENTRIES}"))?;
+    }
+    apply_probe_options(builder, url, options, runtime)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_invalid_playlist_page_options() {
+    let url = "https://www.youtube.com/playlist?list=abcdefgh";
+    for (playlist, first) in [(false, 1), (true, 0)] {
+        let options = ProbeOptions {
+            playlist,
+            playlist_page_start: Some(first),
+            ..Default::default()
+        };
+        assert!(probe_builder(url, &options, None).is_err());
+    }
 }
 
 pub(crate) fn apply_probe_options(
@@ -211,7 +235,15 @@ pub(crate) async fn run_probe(
 ) -> Result<Vec<u8>, MediaError> {
     let mut cmd = command(&binary.path, "yt-dlp");
     cmd.args(builder.build(url)?);
-    capture(cmd, &binary.path, "yt-dlp", timeout, 8 * 1024 * 1024).await
+    const MAX_PROBE_BYTES: usize = 32 * 1024 * 1024;
+    capture(cmd, &binary.path, "yt-dlp", timeout, MAX_PROBE_BYTES)
+        .await
+        .map_err(|err| match err {
+            MediaError::InvalidToolOutput { kind: "stdout", .. } => {
+                MediaError::ProbeMetadataTooLarge
+            }
+            other => other,
+        })
 }
 
 pub(crate) async fn probe_with_runtime(
@@ -226,9 +258,16 @@ pub(crate) async fn probe_with_runtime(
             Ok(probe) => !options.playlist && !probe.is_playlist && probe.formats.is_empty(),
             Err(error) => crate::jsruntime::is_runtime_error(error),
         }
-        && runtime.enable_fallback().await
     {
-        result = probe_once(binary, url, options, runtime).await;
+        if let Err(error) = &result {
+            runtime.record_failure(error);
+        }
+        if runtime.enable_fallback().await {
+            match probe_once(binary, url, options, runtime).await {
+                Err(error) if result.is_ok() => runtime.record_failure(&error),
+                retry => result = retry,
+            }
+        }
     }
     let missing = is_youtube_url(url) && runtime.selected().is_none();
     match result {
@@ -274,7 +313,7 @@ async fn probe_once(
         tool: "yt-dlp",
         kind: "UTF-8 JSON",
     })?;
-    parse_ytdlp_probe_json(json, url)
+    parse_ytdlp_probe_json_at(json, url, options.playlist_page_start.unwrap_or(1))
 }
 
 pub(crate) fn runtime_diagnostic(mut error: MediaError, missing: bool) -> MediaError {
@@ -290,6 +329,14 @@ pub(crate) fn runtime_diagnostic(mut error: MediaError, missing: bool) -> MediaE
 pub fn parse_ytdlp_probe_json(
     json: &str,
     source_url: &str,
+) -> Result<MediaProbeResult, MediaError> {
+    parse_ytdlp_probe_json_at(json, source_url, 1)
+}
+
+fn parse_ytdlp_probe_json_at(
+    json: &str,
+    source_url: &str,
+    first_entry: u32,
 ) -> Result<MediaProbeResult, MediaError> {
     let source_url = validate_http_url(source_url)?.to_string();
     let value: Value = serde_json::from_str(json)?;
@@ -322,7 +369,12 @@ pub fn parse_ytdlp_probe_json(
     {
         let title = playlist_entry_title(entry);
         if entry.is_object() && playlist_items_bytes < MAX_PLAYLIST_ITEMS_BYTES {
-            let item = parse_playlist_entry(entry, (position + 1) as u32, &title, youtube_playlist);
+            let item = parse_playlist_entry(
+                entry,
+                first_entry.saturating_add(position as u32),
+                &title,
+                youtube_playlist,
+            );
             playlist_items_bytes += serde_json::to_vec(&item)?.len() + 1;
             if playlist_items_bytes <= MAX_PLAYLIST_ITEMS_BYTES {
                 playlist_items.push(item);
@@ -1324,6 +1376,25 @@ mod tests {
         }));
         let response = serde_json::to_vec(&NativeBridgeResponse::MediaProbed { probe }).unwrap();
         assert!(response.len() < MAX_NATIVE_MESSAGE_BYTES / 2);
+    }
+
+    #[test]
+    fn playlist_page_preserves_absolute_entry_numbers() {
+        let probe = parse_ytdlp_probe_json_at(
+            r#"{"_type":"playlist","playlist_count":2455,"entries":[{"title":"First"},{"title":"Second"}]}"#,
+            "https://www.youtube.com/playlist?list=playlist",
+            513,
+        )
+        .unwrap();
+        assert_eq!(probe.playlist_count, Some(2455));
+        assert_eq!(
+            probe
+                .playlist_items
+                .iter()
+                .map(|entry| entry.index)
+                .collect::<Vec<_>>(),
+            [513, 514],
+        );
     }
 
     #[test]

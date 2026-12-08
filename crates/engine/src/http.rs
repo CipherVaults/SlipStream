@@ -890,7 +890,7 @@ impl Http {
                     && !is_html(response)
                     && !browserlike::is_refusal(response)
             }) {
-                head_name = filename(&response)?;
+                head_name = filename(&response);
                 let total = length(&response)?;
                 let range_hint = response
                     .headers()
@@ -963,7 +963,7 @@ impl Http {
                     total,
                     ranges: true,
                     validators: Validators::from_response(&response),
-                    filename: filename(&response)?.or(head_name),
+                    filename: filename(&response).or(head_name),
                     protocol: protocol(&response),
                     response: None,
                     connect_rtt_ms: initial_rtt,
@@ -1277,7 +1277,7 @@ pub(crate) fn full_metadata(
         total: full_length(&response)?,
         ranges: false,
         validators: Validators::from_response(&response),
-        filename: filename(&response)?.or(head_name),
+        filename: filename(&response).or(head_name),
         protocol: protocol(&response),
         connect_rtt_ms: initial_rtt.or_else(|| connect_rtt_ms(&response)),
         connection: observed_connection(&response),
@@ -1475,20 +1475,15 @@ pub(crate) fn content_range(response: &Response, start: u64, last: u64) -> Resul
         .ok_or_else(malformed)
 }
 
-pub(crate) fn filename(response: &Response) -> Result<Option<String>> {
+pub(crate) fn filename(response: &Response) -> Option<String> {
     response
         .headers()
         .get(CONTENT_DISPOSITION)
-        .map(|value| {
-            let value = std::str::from_utf8(value.as_bytes())
-                .map_err(|_| EngineError::InvalidResponse("invalid Content-Disposition text"))?;
-            disposition_filename(value)
-        })
-        .transpose()
-        .map(Option::flatten)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .and_then(disposition_filename)
 }
 
-fn disposition_filename(value: &str) -> Result<Option<String>> {
+fn disposition_filename(value: &str) -> Option<String> {
     let mut quoted = false;
     let mut escaped = false;
     let mut plain = None;
@@ -1530,10 +1525,11 @@ fn disposition_filename(value: &str) -> Result<Option<String>> {
             );
         }
     }
-    match extended.as_deref().or(plain) {
-        Some(raw) => sanitize_filename(raw).map(Some).map_err(Into::into),
-        None => Ok(None),
-    }
+    extended
+        .as_deref()
+        .into_iter()
+        .chain(plain)
+        .find_map(|name| sanitize_filename(name).ok())
 }
 
 fn decode_percent(value: &str) -> Option<String> {
@@ -1612,20 +1608,27 @@ mod tests {
             disposition_filename(
                 "attachment; filename=\"fallback\"; filename*=UTF-8'en'caf%C3%A9.zip"
             )
-            .unwrap()
             .as_deref(),
             Some("café.zip")
         );
         assert_eq!(
-            disposition_filename("attachment; filename=\"a;b.zip\"")
-                .unwrap()
-                .as_deref(),
+            disposition_filename("attachment; filename=\"a;b.zip\"").as_deref(),
             Some("a;b.zip")
         );
         for bad in ["../evil", "CON.exe", "x:Zone.Identifier", "\u{202e}evil"] {
-            assert!(disposition_filename(&format!("attachment; filename=\"{bad}\"")).is_err());
+            assert!(disposition_filename(&format!("attachment; filename=\"{bad}\"")).is_none());
         }
-        assert!(disposition_filename("attachment; filename*=UTF-8''..%2Fevil").is_err());
+        assert!(disposition_filename("attachment; filename*=UTF-8''..%2Fevil").is_none());
+        assert!(
+            disposition_filename("attachment; filename=media-source/webm/test-vp9.webm").is_none()
+        );
+        assert_eq!(
+            disposition_filename(
+                "attachment; filename=fallback.zip; filename*=UTF-8''dir%2Ffile.zip"
+            )
+            .as_deref(),
+            Some("fallback.zip")
+        );
     }
 
     #[test]

@@ -270,6 +270,7 @@ struct State {
     queues: HashMap<String, QueueConfig>,
     queue_limiters: HashMap<String, Arc<Limiter>>,
     armed_queues: HashSet<String>,
+    incomplete_queues: HashSet<String>,
     running: HashMap<String, RunControl>,
     concurrency: usize,
     scheduling_paused: bool,
@@ -451,6 +452,7 @@ impl DownloadEngine {
                 queues,
                 queue_limiters,
                 armed_queues,
+                incomplete_queues: HashSet::new(),
                 running: HashMap::new(),
                 concurrency: config.max_concurrent_downloads.max(1),
                 scheduling_paused: false,
@@ -1334,6 +1336,10 @@ impl DownloadEngine {
             } else {
                 let (db, job) = state.job_mut(id)?;
                 save_status(db, job, target, None)?;
+                if target == TransferStatus::Canceled {
+                    let queue = job.record.queue_id.clone();
+                    state.incomplete_queues.insert(queue);
+                }
                 self.inner.status(id, target);
                 self.inner.wake.notify_one();
                 return Ok(());
@@ -1676,7 +1682,11 @@ impl Inner {
         let drained: Vec<_> = state.armed_queues.difference(&pending).cloned().collect();
         for queue_id in drained {
             state.armed_queues.remove(&queue_id);
-            let action = state.queues[&queue_id].post_action;
+            let action = if state.incomplete_queues.remove(&queue_id) {
+                PostQueueAction::None
+            } else {
+                state.queues[&queue_id].post_action
+            };
             let _ = self
                 .events
                 .send(EngineEvent::QueueDrained { queue_id, action });
@@ -1724,6 +1734,10 @@ impl Inner {
         if let Err(err) = saved {
             let _ = run.done.send_replace(Some(Err(err.to_string())));
             return Err(err);
+        }
+        if matches!(status, TransferStatus::Canceled | TransferStatus::Failed) {
+            let queue = state.jobs[&id].record.queue_id.clone();
+            state.incomplete_queues.insert(queue);
         }
         self.status(&id, status);
         if state.running.is_empty() && self.telemetry.receiver_count() > 0 {

@@ -33,6 +33,40 @@ function fixture() {
 
 afterEach(() => vi.useRealTimers());
 
+it("recovers regular browser downloads after session storage is cleared", async () => {
+  const { send, downloads, attention } = fixture();
+  const storage = () => {
+    const records: Record<string, unknown> = {};
+    return {
+      records,
+      api: {
+        get: async (key: string | null) => key === null ? { ...records } : { [key]: records[key] },
+        set: async (entries: Record<string, unknown>) => { Object.assign(records, entries); },
+        remove: async (key: string) => { delete records[key]; },
+      } as unknown as chrome.storage.StorageArea,
+    };
+  };
+  const durable = storage();
+  const initial = storage();
+  const reopen = (session: chrome.storage.StorageArea) => new BrowserDownloadHandoffs(
+    session, downloads as unknown as typeof chrome.downloads, send, attention, durable.api,
+  );
+  send.mockImplementation(async (message) => message.type === "commit_http_handoff" ? disconnected : ack);
+  await reopen(initial.api).run(42, Date.now() + BROWSER_DEADLINE_MS,
+    new AbortController().signal, async () => request, () => {});
+  expect(initial.records).toEqual({});
+  expect(durable.records).toMatchObject({ "downloadHandoff:42": { phase: "committing" } });
+  expect(JSON.stringify(durable.records)).not.toContain(request.url);
+
+  send.mockImplementation(async (message) => message.type === "commit_http_handoff"
+    ? { type: "transfer_created", transfer_id: message.handoff_id }
+    : ack);
+  await reopen(storage().api).reconcile();
+  expect(downloads.cancel).toHaveBeenCalledTimes(1);
+  expect(downloads.erase).toHaveBeenCalledWith({ id: 42 });
+  expect(durable.records).toEqual({});
+});
+
 it("keeps the browser download when a reservation reply arrives beyond 3500 ms", async () => {
   vi.useFakeTimers();
   const { run, send, downloads, saved } = fixture();

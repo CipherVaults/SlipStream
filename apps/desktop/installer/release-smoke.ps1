@@ -5,7 +5,8 @@ param(
     [string]$Version,
     [string]$AssetDirectory = 'release-assets',
     [string]$StagedExecutable = 'target/release/stage/SlipStream.exe',
-    [switch]$PortableOnly
+    [switch]$PortableOnly,
+    [switch]$TestUpgrade
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,12 +90,13 @@ function Assert-Bundle([string]$Root) {
     if ($actual -cne $expected) { throw "Packaged executable differs from the manifest-checked binary: $image" }
 }
 
-function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge) {
+function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge, [string]$PreviousSetup) {
     # NSIS requires /D= and _?= to be last and unquoted, even for paths with spaces.
-    Invoke-SmokeProcess $Setup "/S /D=$Root"
-    Assert-Bundle $Root
-    $ownership = Join-Path $Root 'install-manifest.json'
-    if (-not [IO.File]::Exists($ownership)) { throw 'Installer did not record package ownership.' }
+    if ($PreviousSetup) {
+        Invoke-SmokeProcess $PreviousSetup "/S /D=$Root"
+    } else {
+        Invoke-SmokeProcess $Setup "/S /D=$Root"
+    }
     $privateData = Join-Path $Root 'settings.json'
     $unrelated = Join-Path $Root 'unrelated.txt'
     $personal = Join-Path $Root 'downloads\settings.json'
@@ -102,6 +104,17 @@ function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge) {
     [IO.File]::WriteAllText($privateData, '{}')
     [IO.File]::WriteAllText($unrelated, 'unrelated fixture')
     [IO.File]::WriteAllText($personal, 'personal download fixture')
+    if ($PreviousSetup) {
+        Invoke-SmokeProcess $Setup '/S /UPDATE'
+        if ([IO.File]::ReadAllText($privateData) -cne '{}' -or
+            [IO.File]::ReadAllText($personal) -cne 'personal download fixture') {
+            throw 'The installed upgrade did not preserve settings and existing downloads.'
+        }
+        Write-Output 'PASS silent_installer_upgrade_retains_files'
+    }
+    Assert-Bundle $Root
+    $ownership = Join-Path $Root 'install-manifest.json'
+    if (-not [IO.File]::Exists($ownership)) { throw 'Installer did not record package ownership.' }
 
     # Run a copy so the uninstaller can remove its installed executable and we can wait for it.
     $uninstaller = Join-Path $scratch 'uninstall-fixture.exe'
@@ -120,6 +133,15 @@ function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge) {
     }
 }
 
+function Save-PreviousAsset([string]$Name, [string]$ExpectedHash) {
+    $path = Join-Path $scratch $Name
+    Invoke-WebRequest -Uri "https://github.com/CipherVaults/SlipStream/releases/download/v4.0.2/$Name" -OutFile $path
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedHash) {
+        throw "Unexpected SHA-256 for the v4.0.2 upgrade fixture $Name."
+    }
+    return $path
+}
+
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
 try {
     $env:LOCALAPPDATA = Join-Path $scratch 'local app data'
@@ -127,10 +149,26 @@ try {
     [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
     $assets = (Resolve-Path -LiteralPath $AssetDirectory).Path
     $portable = Join-Path $scratch 'portable package'
-    Expand-Archive -LiteralPath (Join-Path $assets "SlipStream-$Version-windows-x64-portable.zip") -DestinationPath $portable
+    $portableZip = Join-Path $assets "SlipStream-$Version-windows-x64-portable.zip"
+    Expand-Archive -LiteralPath $portableZip -DestinationPath $portable
     if (-not [IO.File]::Exists((Join-Path $portable 'portable.flag'))) { throw 'Portable marker is missing.' }
     Assert-Bundle $portable
     Write-Output 'PASS packaged_portable_zip'
+    if ($TestUpgrade) {
+        $portable = Join-Path $scratch 'portable upgrade'
+        $previousPortable = Save-PreviousAsset 'SlipStream-4.0.2-windows-x64-portable.zip' '139d6e3f696e6d10440640d8582521c1a6bc6f46693dded3645243a2796145dd'
+        Expand-Archive -LiteralPath $previousPortable -DestinationPath $portable
+        $portableData = Join-Path $portable 'SlipStreamData'
+        [IO.Directory]::CreateDirectory($portableData) | Out-Null
+        $portableSettings = Join-Path $portableData 'settings.json'
+        [IO.File]::WriteAllText($portableSettings, '{"theme":"dark"}')
+        Expand-Archive -LiteralPath $portableZip -DestinationPath $portable -Force
+        Assert-Bundle $portable
+        if ([IO.File]::ReadAllText($portableSettings) -cne '{"theme":"dark"}') {
+            throw 'The portable upgrade did not preserve its settings.'
+        }
+        Write-Output 'PASS portable_upgrade_retains_files'
+    }
 
     if (-not $PortableOnly) {
         # The real installer also changes per-user registry keys and shortcut locations.
@@ -142,6 +180,10 @@ try {
         Write-Output 'PASS silent_installer_standard_uninstall'
         Test-Installer $setup (Join-Path $scratch "purge O'Brien [test]") -Purge
         Write-Output 'PASS silent_installer_complete_removal'
+        if ($TestUpgrade) {
+            $previousSetup = Save-PreviousAsset 'SlipStream_4.0.2_x64-setup.exe' '2e3f1cf6d45e6e4a6e421a1f4109928a177003c70e9923053d1383d6ed2c81de'
+            Test-Installer $setup (Join-Path $scratch "upgrade O'Brien [test]") -PreviousSetup $previousSetup
+        }
     }
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData

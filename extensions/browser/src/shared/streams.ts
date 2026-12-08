@@ -5,7 +5,10 @@ import { formatBytes, type PillFormat } from "./state";
 export interface Header { name: string; value?: string }
 export interface HlsVariant { url: string; height?: number; bandwidth?: number; label: string }
 
-const hlsTypes = new Set(["application/vnd.apple.mpegurl", "application/x-mpegurl"]);
+const hlsTypes = new Set([
+  "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl",
+  "audio/mpegurl", "audio/x-mpegurl",
+]);
 const forwardedNames = new Map([
   ["cookie", "Cookie"], ["referer", "Referer"], ["origin", "Origin"],
   ["user-agent", "User-Agent"], ["accept-language", "Accept-Language"],
@@ -55,7 +58,7 @@ export function isMediaStream(value: string, mime = "", contentLengthBytes?: num
   if (type === "video/mp2t" || /\.(ts|m4s|m4f)$/i.test(url.pathname) || /\/seg-/i.test(url.pathname)
     || [...url.searchParams.keys()].some((param) => /^(range|bytestart|byteend)$/i.test(param))) return false;
   if (isManifest(url, type)) return true;
-  if (contentLengthBytes !== undefined && contentLengthBytes < 300_000) return false;
+  if (contentLengthBytes !== undefined && contentLengthBytes < 64 * 1024) return false;
   return /\.(mp4|webm|mkv|mov|m4v)$/i.test(url.pathname) || /^(video|audio)\/[\w.+-]+$/.test(type);
 }
 
