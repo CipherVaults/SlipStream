@@ -835,9 +835,26 @@ async fn native_http_dialog_flow_stages_redacts_resumes_and_completes() {
         state.get_transfer_completion_options(&id).await.unwrap(),
         TransferCompletionOptions {
             show_complete_dialog: true,
-            auto_close_progress: false,
+            auto_close_progress: true,
             open_folder_on_complete: false,
         }
+    );
+    state
+        .set_transfer_completion_options(
+            &id,
+            TransferCompletionOptions {
+                auto_close_progress: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !state
+            .get_transfer_completion_options(&id)
+            .await
+            .unwrap()
+            .auto_close_progress
     );
     let completion = TransferCompletionOptions {
         show_complete_dialog: true,
