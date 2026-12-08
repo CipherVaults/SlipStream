@@ -397,6 +397,35 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_media_rows_do_not_block_healthy_downloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MediaStore::open(&directory.path().join("fixture.sqlite")).unwrap();
+        let record = job(directory.path()).record();
+        let expected = record.1.snapshot.id.clone();
+        store.insert([record], None).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO media_jobs VALUES ('invalid-job', '{', NULL, '{');
+             INSERT INTO media_playlists VALUES ('invalid-playlist', '{');",
+            )
+            .unwrap();
+        let (jobs, playlists) = store.load().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state.snapshot.id, expected);
+        assert!(playlists.is_empty());
+        let retained: usize = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(retained, 2);
+    }
+
+    #[test]
     fn crash_recovers_active_phases_and_validates_saved_checkpoints() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("slipstream.sqlite");

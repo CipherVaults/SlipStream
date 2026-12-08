@@ -2660,7 +2660,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                 }
                 DialogField {
                     vertical-stretch: 0;
-                    label: "Page URL";
+                    label: "Page, file, or stream URL";
                     StyledLineEdit {
                         mono: true;
                         text <=> root.target-url;
@@ -2723,7 +2723,7 @@ export component SiteGrabberOverlay inherits Rectangle {
                     }
                     CheckBoxRow {
                         horizontal-stretch: 1;
-                        label: "Hide images located on this web page";
+                        label: "Hide page images";
                         checked <=> root.hide-images;
                         enabled: !root.busy;
                         toggled => { root.filters-changed(); }

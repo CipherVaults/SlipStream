@@ -143,6 +143,7 @@ async fn crawl(
     let mut visited = HashSet::new();
     let mut items_seen = HashSet::new();
     let mut pages = VecDeque::from([(root, 0)]);
+    let mut page_limit_reached = false;
     let mut result = SiteGrabResult {
         scanned_pages: 0,
         items: Vec::new(),
@@ -306,12 +307,12 @@ async fn crawl(
                                 "html" | "htm" | "xhtml" | "php" | "asp" | "aspx" | "jsp"
                             )
                         })));
-            if page_link
-                && depth < depth_limit
-                && queued.len() < MAX_PAGES
-                && queued.insert(url.clone())
-            {
-                pages.push_back((url.clone(), depth + 1));
+            if page_link && depth < depth_limit && !queued.contains(&url) {
+                if queued.len() >= MAX_PAGES {
+                    page_limit_reached = true;
+                } else if queued.insert(url.clone()) {
+                    pages.push_back((url.clone(), depth + 1));
+                }
             }
             let Some(filename) = filename else { continue };
             if !passes_filters(&url, &filename) || !items_seen.insert(url.clone()) {
@@ -363,6 +364,7 @@ async fn crawl(
             break;
         }
     }
+    result.truncated |= page_limit_reached;
     assign_packages(&mut result.items);
     Ok(result)
 }
@@ -1260,6 +1262,46 @@ mod tests {
             .items
             .iter()
             .any(|item| item.filename == "keep-cross.zip"));
+    }
+
+    #[tokio::test]
+    async fn scans_iframes_and_classifies_direct_media() {
+        let (base, _server) = serve_routes(|path| match path {
+            "/" => html("<iframe src='/player.html'></iframe>"),
+            "/player.html" => {
+                html("<video src='/clip.mp4'></video><a href='/master.m3u8'>Stream</a>")
+            }
+            "/clip.mp4" => ("200 OK", "Content-Type: video/mp4\r\n".into(), vec![1; 12]),
+            "/stream" => (
+                "200 OK",
+                "Content-Type: application/mpegurl\r\n".into(),
+                b"#EXTM3U".to_vec(),
+            ),
+            _ => ("404 Not Found", String::new(), Vec::new()),
+        })
+        .await;
+        let client = rss::feed_http_client(true).unwrap();
+        let scan = |url| SiteGrabRequest {
+            url,
+            max_depth: 1,
+            same_origin_only: true,
+            extensions: Vec::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+        };
+        let result = grab_site(&client, &scan(base.clone()), true).await.unwrap();
+        assert_eq!(result.scanned_pages, 2);
+        assert!(result.items.iter().any(|item| item.filename == "clip.mp4"));
+        assert!(result.items.iter().any(|item| item.kind == "stream"));
+        let clip = grab_site(&client, &scan(format!("{base}/clip.mp4")), true)
+            .await
+            .unwrap();
+        assert_eq!(clip.items[0].filename, "clip.mp4");
+        assert_eq!(clip.items[0].size_bytes, Some(12));
+        let manifest = grab_site(&client, &scan(format!("{base}/stream")), true)
+            .await
+            .unwrap();
+        assert_eq!(manifest.items[0].kind, "stream");
     }
 
     #[tokio::test]

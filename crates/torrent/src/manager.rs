@@ -425,7 +425,7 @@ impl TorrentManager {
         let uri = magnet.v1_uri(&trackers).ok_or_else(unsupported_v2)?;
         if !self.inner.config.enable_dht && trackers.is_empty() {
             let reason = if self.inner.config.enable_trackers {
-                "Magnet preview requires DHT or a reachable public UDP tracker"
+                "Preview needs DHT or a reachable UDP tracker. Choose Download to start with the magnet's HTTP trackers."
             } else {
                 "DHT and trackers are disabled for magnet preview"
             };
