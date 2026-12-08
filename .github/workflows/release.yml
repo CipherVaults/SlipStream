@@ -513,17 +513,24 @@ jobs:
           $notesPath = Join-Path $env:RUNNER_TEMP 'slipstream-release-notes.md'
           [IO.File]::WriteAllText($notesPath, $notes)
 
-          # Get all matching releases including drafts. API failures stop publication.
-          $releases = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' |
-            ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag
-          if (@($releases).Count -gt 1) { throw "Multiple releases use $tag." }
-          $release = $releases
+          function Find-ReleaseForTag {
+            $releases = @(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' |
+              ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag)
+            if ($releases.Count -gt 1) { throw "Multiple releases use $tag." }
+            $releases
+          }
+
+          $release = Find-ReleaseForTag
           if (-not $release) {
             Assert-TaggedCommit
             gh release create $tag --repo $repo --draft --verify-tag --title "SlipStream $tag" --notes-file $notesPath
-            $release = gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' |
-              ForEach-Object { $_ | ConvertFrom-Json } | Where-Object tag_name -CEQ $tag
-            if (@($release).Count -ne 1 -or -not $release.draft) { throw "Could not resolve the new draft." }
+            # GitHub may take a moment to include the new draft in release listings.
+            foreach ($delay in @(0, 1, 2, 4, 8, 16)) {
+              if ($delay) { Start-Sleep -Seconds $delay }
+              $release = Find-ReleaseForTag
+              if ($release) { break }
+            }
+            if (-not $release -or -not $release.draft) { throw "Could not resolve the new draft." }
           }
 
           function Get-MissingVerifiedAssets {
