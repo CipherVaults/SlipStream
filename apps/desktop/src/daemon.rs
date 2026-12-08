@@ -6253,6 +6253,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whole_playlist_asks_the_extractor_for_all_items() {
+        let temp = TestDir::new();
+        let state = start_test_daemon(&temp.0).await;
+        let url = "http://127.0.0.1/playlist";
+        let key = ProbeKey::new(url, true, &HashMap::new()).unwrap();
+        let preview = slipstream_media::parse_ytdlp_probe_json(
+            r#"{"_type":"playlist","entries":[{"title":"First","url":"https://example.org/1"}]}"#,
+            url,
+        )
+        .unwrap();
+        state
+            .probe_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::new(preview));
+        let request = AddMediaDownloadRequest {
+            url: url.into(),
+            download_playlist: true,
+            ..Default::default()
+        };
+        let selection = state
+            .select_playlist_entries(key, None, &request)
+            .await
+            .unwrap();
+        assert!(selection.entries.is_empty());
+        assert_eq!(selection.probe.unwrap().playlist_items.len(), 1);
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn playlist_preserves_quality_and_advances_after_start_and_download_failures() {
         let temp = TestDir::new();
         let state = start_test_daemon(&temp.0).await;

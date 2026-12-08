@@ -843,8 +843,9 @@ async fn native_http_dialog_flow_stages_redacts_resumes_and_completes() {
         .set_transfer_completion_options(
             &id,
             TransferCompletionOptions {
+                show_complete_dialog: true,
                 auto_close_progress: false,
-                ..Default::default()
+                open_folder_on_complete: false,
             },
         )
         .await

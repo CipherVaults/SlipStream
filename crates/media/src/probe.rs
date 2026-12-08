@@ -176,12 +176,32 @@ pub(crate) fn probe_builder(
 ) -> Result<BuildYtDlpArgs, MediaError> {
     let mut builder = BuildYtDlpArgs::probe(options.playlist);
     if let Some(first) = options.playlist_page_start {
+        if !options.playlist || first == 0 {
+            return Err(MediaError::argument(
+                "playlist page",
+                "requires playlist mode and a positive first item",
+            ));
+        }
         let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1);
         builder = builder.playlist_items(&format!("{first}-{last}"))?;
     } else if options.playlist && is_youtube_url(url) {
         builder = builder.playlist_items(&format!("1-{MAX_PLAYLIST_PREVIEW_ENTRIES}"))?;
     }
     apply_probe_options(builder, url, options, runtime)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_invalid_playlist_page_options() {
+    let url = "https://www.youtube.com/playlist?list=abcdefgh";
+    for (playlist, first) in [(false, 1), (true, 0)] {
+        let options = ProbeOptions {
+            playlist,
+            playlist_page_start: Some(first),
+            ..Default::default()
+        };
+        assert!(probe_builder(url, &options, None).is_err());
+    }
 }
 
 pub(crate) fn apply_probe_options(
@@ -243,7 +263,10 @@ pub(crate) async fn probe_with_runtime(
             runtime.record_failure(error);
         }
         if runtime.enable_fallback().await {
-            result = probe_once(binary, url, options, runtime).await;
+            match probe_once(binary, url, options, runtime).await {
+                Err(error) if result.is_ok() => runtime.record_failure(&error),
+                retry => result = retry,
+            }
         }
     }
     let missing = is_youtube_url(url) && runtime.selected().is_none();
