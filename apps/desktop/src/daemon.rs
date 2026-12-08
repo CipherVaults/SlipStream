@@ -152,6 +152,9 @@ pub trait UiBridge: Send + Sync + 'static {
     fn open_progress_dialog(&self, _id: &str) -> Result<()> {
         Ok(())
     }
+    fn open_automatic_progress_dialog(&self, id: &str) -> Result<()> {
+        self.open_progress_dialog(id)
+    }
     fn close_progress_dialog(&self, _id: &str) {}
     fn open_complete_dialog(&self, _id: &str) -> Result<()> {
         Ok(())
@@ -2605,7 +2608,7 @@ impl AppState {
             .map_err(message)
     }
 
-    fn completion_options(&self, id: &str) -> TransferCompletionOptions {
+    pub(crate) fn completion_options(&self, id: &str) -> TransferCompletionOptions {
         self.completion_options
             .lock()
             .unwrap()
@@ -2651,17 +2654,7 @@ impl AppState {
 
     fn open_progress_if_enabled(&self, id: &str, settings: &AppSettings) {
         if settings.show_progress_dialog && self.ui.supports_dialogs() {
-            if settings.auto_close_progress_dialog
-                && (self
-                    .http_snapshot(id)
-                    .is_some_and(|item| item.status == TransferStatus::Completed)
-                    || self
-                        .media_job(id)
-                        .is_some_and(|job| job.status() == TransferStatus::Completed))
-            {
-                return;
-            }
-            if let Err(error) = self.ui.open_progress_dialog(id) {
+            if let Err(error) = self.ui.open_automatic_progress_dialog(id) {
                 tracing::warn!(transfer_id = id, %error, "could not open progress dialog");
             }
         }

@@ -295,6 +295,15 @@ impl UiBridge for NativeUi {
         self.dispatch(move || with_controller(|ctrl| ctrl.open_progress_dialog(&id)))
     }
 
+    fn open_automatic_progress_dialog(&self, id: &str) -> Result<(), String> {
+        let id = id.to_owned();
+        self.dispatch(move || {
+            with_controller(|ctrl| {
+                ctrl.open_transfer_dialog(&id, TransferDialog::AutomaticProgress)
+            })
+        })
+    }
+
     fn close_progress_dialog(&self, id: &str) {
         let id = id.to_owned();
         self.dispatch_logged(move || with_controller(|ctrl| ctrl.close_progress_dialog(&id)));
@@ -406,7 +415,21 @@ impl DesktopModels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TransferDialog {
     Progress,
+    AutomaticProgress,
     Complete,
+}
+
+impl TransferDialog {
+    fn skip_completed(
+        self,
+        fresh: TransferStatus,
+        cached: Option<TransferStatus>,
+        auto_close: bool,
+    ) -> bool {
+        self == Self::AutomaticProgress
+            && auto_close
+            && (fresh == TransferStatus::Completed || cached == Some(TransferStatus::Completed))
+    }
 }
 
 struct CompleteWindowState {
@@ -2502,7 +2525,11 @@ impl ControllerState {
                         .set_peers_summary_text(format!("Live: {}", transfer.active_peers).into());
                 }
                 entry.snapshot = transfer.clone();
-                if !was_completed && entry.window.get_is_completed() {
+                // The daemon dispatches completion actions for HTTP and media.
+                if transfer.kind == TransferKind::Torrent
+                    && !was_completed
+                    && entry.window.get_is_completed()
+                {
                     if entry.window.get_opt_open_folder() {
                         reveal_folders.push(transfer.id.clone());
                     }
@@ -3662,15 +3689,18 @@ impl ControllerState {
                     return;
                 }
             }
+            TransferDialog::AutomaticProgress => {}
         }
-        if let Some(transfer) = self
-            .last_batch
-            .as_ref()
-            .and_then(|batch| batch.transfers.iter().find(|t| t.id == transfer_id))
-            .cloned()
-        {
-            self.show_transfer_dialog(dialog, transfer);
-            return;
+        if dialog != TransferDialog::AutomaticProgress {
+            if let Some(transfer) = self
+                .last_batch
+                .as_ref()
+                .and_then(|batch| batch.transfers.iter().find(|t| t.id == transfer_id))
+                .cloned()
+            {
+                self.show_transfer_dialog(dialog, transfer);
+                return;
+            }
         }
         let Some(app) = self.app.clone() else { return };
         let id = transfer_id.to_owned();
@@ -3686,13 +3716,26 @@ impl ControllerState {
                     }
                     match result {
                         Ok(snapshot) => {
-                            let snapshot = ctrl
+                            let cached = ctrl
                                 .last_batch
                                 .as_ref()
-                                .and_then(|batch| batch.transfers.iter().find(|t| t.id == id))
-                                .cloned()
-                                .unwrap_or(snapshot);
-                            ctrl.show_transfer_dialog(dialog, snapshot);
+                                .and_then(|batch| batch.transfers.iter().find(|t| t.id == id));
+                            if dialog == TransferDialog::AutomaticProgress {
+                                let auto_close = app.completion_options(&id).auto_close_progress;
+                                if dialog.skip_completed(
+                                    snapshot.status,
+                                    cached.map(|item| item.status),
+                                    auto_close,
+                                ) {
+                                    return;
+                                }
+                                ctrl.show_transfer_dialog(dialog, snapshot);
+                            } else {
+                                ctrl.show_transfer_dialog(
+                                    dialog,
+                                    cached.cloned().unwrap_or(snapshot),
+                                );
+                            }
                         }
                         Err(error) => {
                             ctrl.show_toast(format!("Could not load transfer: {error}"), true)
@@ -3705,7 +3748,9 @@ impl ControllerState {
 
     fn show_transfer_dialog(&mut self, dialog: TransferDialog, transfer: TransferSnapshot) {
         match dialog {
-            TransferDialog::Progress => self.show_progress_dialog(transfer),
+            TransferDialog::Progress | TransferDialog::AutomaticProgress => {
+                self.show_progress_dialog(transfer)
+            }
             TransferDialog::Complete => self.show_complete_dialog(transfer),
         }
     }
@@ -3923,6 +3968,8 @@ impl ControllerState {
     fn close_progress_dialog(&mut self, transfer_id: &str) {
         self.pending_transfer_dialogs
             .remove(&(transfer_id.to_owned(), TransferDialog::Progress));
+        self.pending_transfer_dialogs
+            .remove(&(transfer_id.to_owned(), TransferDialog::AutomaticProgress));
         if let Some(entry) = self.progress_windows.remove(transfer_id) {
             let _ = entry.window.hide();
         }
@@ -7989,6 +8036,19 @@ fn with_runtime() -> Option<tokio::runtime::Handle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_downloads_skip_only_automatic_progress_with_auto_close() {
+        use TransferStatus::{Active, Completed, Failed};
+
+        let automatic = TransferDialog::AutomaticProgress;
+        assert!(automatic.skip_completed(Completed, Some(Active), true));
+        assert!(automatic.skip_completed(Active, Some(Completed), true));
+        assert!(!automatic.skip_completed(Active, None, true));
+        assert!(!automatic.skip_completed(Completed, None, false));
+        assert!(!automatic.skip_completed(Failed, None, true));
+        assert!(!TransferDialog::Progress.skip_completed(Completed, None, true));
+    }
 
     #[tokio::test]
     async fn native_ui_reports_scheduler_failure_for_window_picker_and_prompt() {
