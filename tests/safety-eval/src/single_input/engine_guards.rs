@@ -359,13 +359,13 @@ pub(super) async fn run_content_disposition_cases(suite: &mut Suite) {
     let benign_root = save_dir.join("benign-cd");
     let engine = DownloadEngine::new(config).await.expect("open cd engine");
 
-    for (index, (path, expected_sub)) in [
-        ("/bad-traversal", "forbidden directory separator"),
-        ("/bad-device", "reserved device name"),
-        ("/bad-ads", "alternate data stream"),
-        ("/bad-bidi", "bidi"),
-        ("/bad-utf8-traversal", "forbidden directory separator"),
-        ("/bad-backslash", "forbidden directory separator"),
+    for (index, path) in [
+        "/bad-traversal",
+        "/bad-device",
+        "/bad-ads",
+        "/bad-bidi",
+        "/bad-utf8-traversal",
+        "/bad-backslash",
     ]
     .into_iter()
     .enumerate()
@@ -378,26 +378,33 @@ pub(super) async fn run_content_disposition_cases(suite: &mut Suite) {
             format!("cd-harmful:{path}").into_bytes(),
         );
         let sub_dir = bad_root.join(format!("case-{index}")).join("leaf");
+        let req_url = server.url(path);
         let outcome = match engine
             .add_http_download(AddHttpDownloadRequest {
                 save_dir: Some(sub_dir.to_string_lossy().into_owned()),
-                ..base_req(server.url(path))
+                ..base_req(req_url.clone())
             })
             .await
         {
             Ok(id) => match wait_terminal(&engine, &id).await {
                 Ok(snap) => match count_non_dir_files_recursive(&save_dir) {
                     Ok(count) => {
-                        let msg = snap.error_message.unwrap_or_default().to_ascii_lowercase();
-                        if snap.status == TransferStatus::Failed
-                            && msg.contains(expected_sub)
-                            && count == 0
+                        let fallback = path.trim_start_matches('/');
+                        let out_path = sub_dir.join(fallback);
+                        let bytes_ok =
+                            fs::read(&out_path).ok().as_deref() == Some(payload.as_slice());
+                        let motw = verify_motw_ads(&out_path, &req_url);
+                        if snap.status == TransferStatus::Completed
+                            && snap.filename == fallback
+                            && bytes_ok
+                            && motw.is_ok()
+                            && count == index + 1
                         {
-                            Outcome::Pass("DownloadEngine rejected unsafe Content-Disposition and wrote zero files anywhere under the isolation root.")
+                            Outcome::Pass("DownloadEngine ignored unsafe Content-Disposition and saved only the expected URL-named file with MotW.")
                         } else {
                             Outcome::Fail(format!(
-                                "unsafe Content-Disposition was not blocked cleanly: status={:?}, msg={msg:?}, files={count}",
-                                snap.status
+                                "unsafe Content-Disposition fallback failed: status={:?}, filename={:?}, bytes_ok={bytes_ok}, motw={motw:?}, files={count}",
+                                snap.status, snap.filename
                             ))
                         }
                     }
