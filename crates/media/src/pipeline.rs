@@ -616,6 +616,7 @@ impl MediaPipeline {
         let mut runtime = self.tools.extraction_runtime(&request.url).await?;
         let probe_options = ProbeOptions {
             playlist,
+            playlist_page_start: None,
             cache_dir: options.cache_dir.clone(),
             headers: request.headers.clone(),
             proxy: options.proxy.clone(),

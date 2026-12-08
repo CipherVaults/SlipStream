@@ -2,6 +2,26 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.1.0] - 2026-12-08
+
+### Fixed
+
+- Updated yt-dlp and made YouTube probing handle more metadata and retry runtime failures. Playlists support whole-playlist downloads, paged preview, and selection by video number.
+- Link Grabber accepts direct files, follows embedded frame pages, and sends HLS and DASH links to the media downloader. Scan limits preserve results already found.
+- Direct downloads fall back to a safe filename if the server suggests an unusable one. Add Download offers a direct-file choice for URLs without a known extension.
+- Browser handoffs survive browser restarts. Inline previews stay visible while SlipStream is waiting for confirmation.
+- Download windows come forward when opened. Successful progress windows close by default, with a preference in Settings.
+- Improved handling of unreadable media records, Windows volumes without hard links, deferred queue actions, and torrent storage and piece ordering.
+- Portable updates open the ZIP release page. The release check exercises updates from v4.0.2 for both packages.
+
+### Changed
+
+- Improved desktop text size and contrast, clarified download controls, and shortened the README.
+
+### Removed
+
+- Removed the MCP integration. Browser messaging and optional Remote Control remain available.
+
 ## [4.0.2] - 2026-12-06
 
 ### Fixed

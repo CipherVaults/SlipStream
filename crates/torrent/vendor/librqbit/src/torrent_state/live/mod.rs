@@ -1253,6 +1253,7 @@ impl PeerHandler {
                             &g.file_priorities,
                             &self.state.metadata.file_infos,
                             self.state.shared.options.first_and_last_pieces_first.load(std::sync::atomic::Ordering::Relaxed),
+                            self.state.shared.options.sequential_download.load(std::sync::atomic::Ordering::Relaxed),
                         );
                     for n in priority_streamed_pieces.chain(natural_order_pieces) {
                         if bf.get(n.get() as usize).map(|v| *v) == Some(true) {

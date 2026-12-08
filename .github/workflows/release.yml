@@ -163,6 +163,17 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - *download_media_tools
+
+      - name: Put the pinned media helpers on PATH for tests
+        shell: pwsh
+        run: |
+          $downloadDir = Join-Path $env:RUNNER_TEMP "slipstream-media"
+          $ffmpegName = "ffmpeg-$env:FFMPEG_VERSION-essentials_build"
+          Expand-Archive -LiteralPath "$downloadDir/$ffmpegName.zip" -DestinationPath $downloadDir
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $downloadDir
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $downloadDir "$ffmpegName/bin")
+
       - name: Test the exact tagged Rust workspace
         env:
           CARGO_NET_OFFLINE: 'true'
@@ -224,8 +235,6 @@ jobs:
           }
           Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination $stage
 
-      - *download_media_tools
-
       - name: Stage verified media tools and required notices
         run: |
           $bin = "target/release/stage/bin"
@@ -234,7 +243,6 @@ jobs:
           $ffmpegDir = Join-Path $downloadDir $ffmpegName
           tar.exe -xf "$downloadDir/yt-dlp.tar.gz" -C $downloadDir yt-dlp/LICENSE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath "$downloadDir/$ffmpegName.zip" -DestinationPath $downloadDir
           Copy-Item -LiteralPath "$downloadDir/yt-dlp.exe", "$ffmpegDir/bin/ffmpeg.exe", "$ffmpegDir/bin/ffprobe.exe" -Destination $bin
 
           function Copy-RequiredNotice($path, $name) {
@@ -410,10 +418,10 @@ jobs:
 
       - name: Smoke-test the packaged portable ZIP and NSIS installer
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 12
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: ./apps/desktop/installer/release-smoke.ps1 -Version $env:RELEASE_VERSION
+        run: ./apps/desktop/installer/release-smoke.ps1 -Version $env:RELEASE_VERSION -TestUpgrade
 
       - name: Upload verified assets for the publisher
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

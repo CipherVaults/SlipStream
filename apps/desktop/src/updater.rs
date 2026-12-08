@@ -330,6 +330,9 @@ pub async fn install_update<F>(
 where
     F: FnMut(UpdateProgress),
 {
+    if slipstream_native_host::token::portable_data_directory().is_some() {
+        return Err("Download the portable ZIP from the SlipStream release page.".into());
+    }
     let _install = INSTALL
         .try_lock()
         .map_err(|_| "An update is already in progress.")?;

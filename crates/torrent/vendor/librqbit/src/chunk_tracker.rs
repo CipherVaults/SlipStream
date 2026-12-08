@@ -218,6 +218,7 @@ impl ChunkTracker {
         file_priorities: &'a FilePriorities,
         file_infos: &'a FileInfos,
         edges_first: bool,
+        sequential: bool,
     ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
         let files = move || {
             file_priorities.iter().filter_map(|&id| {
@@ -231,8 +232,13 @@ impl ChunkTracker {
             let last = (pieces.len() > 1).then(|| pieces.end - 1);
             first.into_iter().chain(last)
         });
+        let ordered = self
+            .queue_pieces
+            .iter_ones()
+            .filter(move |_| sequential && !edges_first);
         edges
-            .chain(files().flat_map(move |file| {
+            .chain(ordered)
+            .chain(files().filter(move |_| !sequential || edges_first).flat_map(move |file| {
                 let pieces = file.piece_range_usize();
                 let trim = usize::from(edges_first && !pieces.is_empty());
                 (pieces.start + trim)..(pieces.end - trim)

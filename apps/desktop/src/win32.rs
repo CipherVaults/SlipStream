@@ -271,8 +271,16 @@ pub fn is_shift_pressed() -> bool {
 }
 
 pub fn bring_window_to_front(hwnd: isize) {
+    raise_window(hwnd, false);
+}
+
+pub fn bring_dialog_to_front(hwnd: isize) -> bool {
+    raise_window(hwnd, true)
+}
+
+fn raise_window(hwnd: isize, keep_visible_if_denied: bool) -> bool {
     if hwnd == 0 {
-        return;
+        return false;
     }
 
     let hwnd = hwnd as HWND;
@@ -283,7 +291,10 @@ pub fn bring_window_to_front(hwnd: isize) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         let activated = SetForegroundWindow(hwnd);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        let release_later = activated == 0 && keep_visible_if_denied;
+        if !release_later {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
         BringWindowToTop(hwnd);
         if activated == 0 {
             FlashWindowEx(&FLASHWINFO {
@@ -293,6 +304,26 @@ pub fn bring_window_to_front(hwnd: isize) {
                 uCount: 0,
                 dwTimeout: 0,
             });
+        }
+        release_later
+    }
+}
+
+pub fn release_dialog_topmost(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    let mut process = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut process);
+        if process == std::process::id() {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 }

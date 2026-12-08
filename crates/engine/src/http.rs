@@ -1475,7 +1475,7 @@ pub(crate) fn content_range(response: &Response, start: u64, last: u64) -> Resul
         .ok_or_else(malformed)
 }
 
-fn filename(response: &Response) -> Option<String> {
+pub(crate) fn filename(response: &Response) -> Option<String> {
     response
         .headers()
         .get(CONTENT_DISPOSITION)

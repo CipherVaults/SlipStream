@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -37,6 +37,14 @@ pub(super) struct Usage {
 
 impl ManagerInner {
     pub(super) fn persist_registration(&self, entry: &Entry) -> Result<(), TorrentError> {
+        self.persist_registration_in(entry, None)
+    }
+
+    pub(super) fn persist_registration_in(
+        &self,
+        entry: &Entry,
+        target_base: Option<&Path>,
+    ) -> Result<(), TorrentError> {
         let state = entry.state.lock().unwrap();
         if let Some(bytes) = &state.bytes {
             let path = self.ownership.path(&entry.id, "manifest.torrent")?;
@@ -51,7 +59,7 @@ impl ManagerInner {
         }
         let registration = Registration {
             source: entry.source.clone(),
-            base_save_dir: state.base_save_dir.clone(),
+            base_save_dir: target_base.unwrap_or(&state.base_save_dir).to_owned(),
             options: state.options.clone(),
             extra_trackers: state.extra_trackers.clone(),
             resolved: state.bytes.is_some(),
@@ -198,12 +206,18 @@ impl ManagerInner {
         entry.state.lock().unwrap().extra_trackers = saved.extra_trackers;
         self.insert(&entry)?;
         if let Some((bytes, metadata)) = manifest {
+            let claims = self.reserve_paths(&entry, &metadata, &metadata.resolved_paths);
             {
                 let mut state = entry.state.lock().unwrap();
                 state.bytes = Some(bytes.clone());
                 state.metadata = Some(metadata.clone());
-                state.claims =
-                    Some(self.reserve_paths(&entry, &metadata, &metadata.resolved_paths)?);
+            }
+            match claims {
+                Ok(claims) => entry.state.lock().unwrap().claims = Some(claims),
+                Err(error) => {
+                    entry.set_error(&error);
+                    return Ok(());
+                }
             }
             if let Err(error) = self.attach(&entry, bytes, metadata, false, None).await {
                 entry.set_error(&error);

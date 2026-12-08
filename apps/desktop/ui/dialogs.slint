@@ -66,8 +66,12 @@ export component AddDownloadOverlay inherits Rectangle {
     in property <bool> can-load-playlist: false;
     in-out property <int> playlist-quality-index: 0;
     in property <int> playlist-count: 0;
-    in property <int> playlist-loaded-count: 0;
     in property <bool> whole-playlist: false;
+    in-out property <string> playlist-video-numbers: "";
+    in property <string> playlist-page-text: "";
+    in property <bool> playlist-page-loading: false;
+    in property <bool> playlist-has-previous-page: false;
+    in property <bool> playlist-has-next-page: false;
     in property <int> playlist-selected-count: 0;
     in-out property <string> playlist-folder-name: "";
     in-out property <string> playlist-filter: "";
@@ -133,6 +137,7 @@ export component AddDownloadOverlay inherits Rectangle {
     callback format-selected(string);
     callback playlist-item-toggled(int);
     callback playlist-select-all();
+    callback playlist-page(bool);
     callback playlist-clear();
     callback subtitle-toggled(string);
     callback submit-clicked();
@@ -459,7 +464,7 @@ export component AddDownloadOverlay inherits Rectangle {
                             background: Theme.add-raised;
                             border-width: 1px;
                             border-color: Theme.add-border;
-                            height: 205px;
+                            height: 241px;
 
                             VerticalLayout {
                                 padding: 10px;
@@ -471,7 +476,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                         min-width: 0px;
                                         overflow: elide;
                                         horizontal-stretch: 1;
-                                        text: root.whole-playlist
+                                        text: root.playlist-video-numbers != "" ? "Download by video number" : root.whole-playlist
                                             ? "Entire playlist selected"
                                             : root.playlist-selected-count + " of " + root.playlist-count + " videos selected";
                                         font-size: 12px;
@@ -495,10 +500,29 @@ export component AddDownloadOverlay inherits Rectangle {
                                     }
                                 }
 
-                                if root.playlist-loaded-count < root.playlist-count : Text {
-                                    text: "Preview shows " + root.playlist-loaded-count + " of " + root.playlist-count + " videos.";
-                                    font-size: Theme.caption-size;
-                                    color: Theme.add-muted;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.playlist-page-loading ? "Loading playlist page..." : root.playlist-page-text;
+                                        font-size: Theme.caption-size;
+                                        color: Theme.add-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    GhostButton {
+                                        label: "Previous";
+                                        porcelain: true;
+                                        btn-height: 24px;
+                                        enabled: !root.playlist-page-loading && root.playlist-has-previous-page;
+                                        clicked => { root.playlist-page(false); }
+                                    }
+                                    GhostButton {
+                                        label: "Next";
+                                        porcelain: true;
+                                        btn-height: 24px;
+                                        enabled: !root.playlist-page-loading && root.playlist-has-next-page;
+                                        clicked => { root.playlist-page(true); }
+                                    }
                                 }
 
                                 HorizontalLayout {
@@ -515,8 +539,15 @@ export component AddDownloadOverlay inherits Rectangle {
                                         porcelain: true;
                                         box-height: 27px;
                                         text <=> root.playlist-filter;
-                                        placeholder: "Filter entries...";
+                                        placeholder: "Filter this page...";
                                     }
+                                }
+
+                                StyledLineEdit {
+                                    porcelain: true;
+                                    box-height: 27px;
+                                    text <=> root.playlist-video-numbers;
+                                    placeholder: "Video numbers, e.g. 1,4-7,513";
                                 }
 
                                 ScrollView {
@@ -1277,6 +1308,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <bool> update-checking: false;
     in property <bool> update-installing: false;
     in property <bool> update-available: false;
+    in property <bool> update-portable: false;
     in property <string> update-version-label: "";
     in property <string> update-notes: "";
     in property <float> update-progress-percent: 0;
@@ -1554,7 +1586,7 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
-                                Text { vertical-alignment: center; text: "Max Concurrent"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
+                                Text { vertical-alignment: center; text: "Concurrent per type"; font-size: Theme.caption-size; font-weight: 600; color: Theme.text-2; }
                                 StyledLineEdit { mono: true; text <=> root.max-concurrent; }
                             }
                             VerticalLayout {
@@ -1828,7 +1860,7 @@ export component SettingsOverlay inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     PrimaryButton {
-                                        label: root.update-installing ? "Installing..." : "Install Update & Restart";
+                                        label: root.update-portable ? "Get portable ZIP" : root.update-installing ? "Installing..." : "Install update and restart";
                                         enabled: !root.update-installing;
                                         clicked => { root.install-update-clicked(); }
                                     }

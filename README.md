@@ -12,6 +12,8 @@ SlipStream is a Windows 10 and 11 download manager for direct files, videos, pla
 2. Run the Windows x64 installer, or extract the portable ZIP and run `SlipStream.exe`. Keep `portable.flag`, `bin`, and `extensions` beside the portable executable.
 3. For browser capture, open **Settings → Browser Integration**. Chrome, Edge, and Brave use **Load unpacked** in Developer mode. Firefox uses **Load Temporary Add-on** and unloads the extension when it closes. Pick the extension folder shown in SlipStream, then check the toolbar popup for the connection status.
 
+To update a portable copy, quit SlipStream, extract the new ZIP over the app files, and keep the adjacent `SlipStreamData` folder.
+
 ## Downloads
 
 - **Files and archives** — Paste a link in **Add Download**. SlipStream supports parallel connections, pause and resume when the server allows it, queues, and ZIP preview.

@@ -74,6 +74,7 @@ impl ControllerState {
             .into(),
         );
         let portable = slipstream_native_host::token::portable_data_directory();
+        main.set_set_update_portable(portable.is_some());
         main.set_set_portable_status(portable.map_or_else(
             || "Add portable.flag or slipstream.portable next to the executable and restart to use the adjacent SlipStreamData folder.".into(),
             |dir| format!("Portable mode is active · {}", display_path(&dir.to_string_lossy())),

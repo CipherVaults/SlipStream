@@ -715,9 +715,13 @@ export component MainWindow inherits Window {
     in property <bool> add-can-load-playlist: false;
     in-out property <int> add-playlist-quality-index: 0;
     in property <int> add-playlist-count: 0;
-    in property <int> add-playlist-loaded-count: 0;
     in property <bool> add-whole-playlist: false;
     in-out property <bool> add-force-direct-http: false;
+    in-out property <string> add-playlist-video-numbers: "";
+    in property <string> add-playlist-page-text: "";
+    in property <bool> add-playlist-page-loading: false;
+    in property <bool> add-playlist-has-previous-page: false;
+    in property <bool> add-playlist-has-next-page: false;
     in property <int> add-playlist-selected-count: 0;
     in-out property <string> add-playlist-folder-name: "";
     in-out property <string> add-playlist-filter: "";
@@ -838,6 +842,7 @@ export component MainWindow inherits Window {
     in property <bool> set-update-checking: false;
     in property <bool> set-update-installing: false;
     in property <bool> set-update-available: false;
+    in property <bool> set-update-portable: false;
     in property <string> set-update-version-label: "";
     in property <string> set-update-notes: "";
     in property <float> set-update-progress-percent: 0;
@@ -1047,6 +1052,7 @@ export component MainWindow inherits Window {
     callback add-format-selected(string);
     callback add-playlist-item-toggled(int);
     callback add-playlist-select-all();
+    callback add-playlist-page(bool);
     callback add-playlist-clear();
     callback add-subtitle-toggled(string);
     callback add-submit-clicked();
@@ -2835,6 +2841,7 @@ export component MainWindow inherits Window {
                 update-checking: root.set-update-checking;
                 update-installing: root.set-update-installing;
                 update-available: root.set-update-available;
+                update-portable: root.set-update-portable;
                 update-version-label: root.set-update-version-label;
                 update-notes: root.set-update-notes;
                 update-progress-percent: root.set-update-progress-percent;
@@ -2977,16 +2984,20 @@ export component MainWindow inherits Window {
                 active-tab <=> root.add-tab;
                 has-probe: root.add-has-probe;
                 is-torrent-input: root.add-is-torrent-input;
-                is-direct-http: root.add-is-direct-http || root.add-force-direct-http;
+                is-direct-http: root.add-tab == 0 && (root.add-is-direct-http || root.add-force-direct-http);
                 probe-title: root.add-probe-title;
                 probe-meta: root.add-probe-meta;
                 is-playlist: root.add-is-playlist;
                 can-load-playlist: root.add-can-load-playlist;
                 playlist-quality-index <=> root.add-playlist-quality-index;
                 playlist-count: root.add-playlist-count;
-                playlist-loaded-count: root.add-playlist-loaded-count;
                 whole-playlist: root.add-whole-playlist;
                 force-direct-http <=> root.add-force-direct-http;
+                playlist-video-numbers <=> root.add-playlist-video-numbers;
+                playlist-page-text: root.add-playlist-page-text;
+                playlist-page-loading: root.add-playlist-page-loading;
+                playlist-has-previous-page: root.add-playlist-has-previous-page;
+                playlist-has-next-page: root.add-playlist-has-next-page;
                 playlist-selected-count: root.add-playlist-selected-count;
                 playlist-folder-name <=> root.add-playlist-folder-name;
                 playlist-filter <=> root.add-playlist-filter;
@@ -3045,6 +3056,7 @@ export component MainWindow inherits Window {
                 format-selected(id) => { root.add-format-selected(id); }
                 playlist-item-toggled(idx) => { root.add-playlist-item-toggled(idx); }
                 playlist-select-all => { root.add-playlist-select-all(); }
+                playlist-page(next) => { root.add-playlist-page(next); }
                 playlist-clear => { root.add-playlist-clear(); }
                 subtitle-toggled(lang) => { root.add-subtitle-toggled(lang); }
                 submit-clicked => { root.add-submit-clicked(); }

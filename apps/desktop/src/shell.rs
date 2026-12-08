@@ -34,11 +34,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
     ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
+use slipstream_media::probe::PLAYLIST_PAGE_SIZE;
 use slipstream_protocol::{
     default_download_queues, AccentMode, AddHttpDownloadRequest, AddMediaDownloadRequest,
     AddTorrentRequest, AppSettings, AudioPreset, BrowserKind, ConfirmPendingDownloadRequest,
     CreateTorrentRequest, DownloadCategory, DownloadQueueSpec, LogEntry, MediaContainer,
-    MediaFormatOption, MediaProbeResult, PendingDownloadPreview, ProxyMode,
+    MediaFormatOption, MediaProbeResult, PendingDownloadPreview, PlaylistEntry, ProxyMode,
     RefreshDownloadUrlRequest, RssFeedRule, ScheduleMode, SegmentState, SelectedPlaylistEntry,
     SiteAuthScheme, SiteGrabRequest, SiteLoginEntry, SpeedSample, TelemetryBatch, ThemeMode,
     ToolSource, TorrentFileEntry, TorrentPeerSummary, TorrentPreviewResult,
@@ -48,7 +49,7 @@ use slipstream_protocol::{
 use slipstream_torrent::{parse_magnet_uri, CancellationToken};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -423,14 +424,42 @@ struct AddDialogRuntime {
     seeded_headers: HashMap<String, String>,
     seeded_origin: Option<String>,
     selected_format_id: Option<String>,
-    checked_playlist: HashSet<u32>,
+    checked_playlist: BTreeMap<u32, SelectedPlaylistEntry>,
     whole_playlist: bool,
+    playlist_page_start: u32,
+    playlist_page_probe: Option<Arc<MediaProbeResult>>,
+    playlist_page_cancel: Option<CancellationToken>,
     checked_subtitles: HashSet<String>,
     torrent_preview: Option<TorrentPreviewResult>,
     torrent_preview_token: Option<String>,
     torrent_preview_cancel: Option<CancellationToken>,
     checked_preview_files: HashSet<usize>,
     preview_disk_free: Option<u64>,
+}
+
+impl AddDialogRuntime {
+    fn page_start(&self) -> u32 {
+        self.playlist_page_start.max(1)
+    }
+
+    fn playlist_page_items(&self) -> impl Iterator<Item = &PlaylistEntry> {
+        let first = self.page_start();
+        let end = first.saturating_add(PLAYLIST_PAGE_SIZE);
+        self.playlist_page_probe
+            .as_deref()
+            .or(self.probe.as_ref())
+            .into_iter()
+            .flat_map(|probe| &probe.playlist_items)
+            .filter(move |item| (first..end).contains(&item.index))
+    }
+}
+
+fn select_playlist_entry(item: &PlaylistEntry) -> SelectedPlaylistEntry {
+    SelectedPlaylistEntry {
+        index: item.index,
+        title: item.title.clone(),
+        url: item.url.clone(),
+    }
 }
 
 enum PickerRequest {
@@ -659,7 +688,11 @@ fn foreground_dialog(window: &slint::Window, cascade: i32) {
     apply_native_window_chrome(window);
     let hwnd = hwnd_of(window);
     win32::center_window_on_active_monitor(hwnd, cascade);
-    win32::bring_window_to_front(hwnd);
+    if win32::bring_dialog_to_front(hwnd) {
+        slint::Timer::single_shot(Duration::from_millis(750), move || {
+            win32::release_dialog_topmost(hwnd);
+        });
+    }
     window.with_winit_window(|window| window.focus_window());
 }
 
@@ -3200,7 +3233,13 @@ impl ControllerState {
         self.add_state.selected_format_id = None;
         self.add_state.checked_playlist.clear();
         self.add_state.whole_playlist = false;
+        self.add_state.playlist_page_start = 1;
+        self.add_state.playlist_page_probe = None;
+        if let Some(cancel) = self.add_state.playlist_page_cancel.take() {
+            cancel.cancel();
+        }
         self.main.set_add_whole_playlist(false);
+        self.main.set_add_playlist_page_loading(false);
         self.add_state.checked_subtitles.clear();
         self.main.set_add_probing(false);
         self.main.set_add_error_text("".into());
@@ -3208,6 +3247,7 @@ impl ControllerState {
         self.main.set_add_is_playlist(false);
         self.main.set_add_playlist_quality_index(0);
         self.main.set_add_playlist_filter("".into());
+        self.main.set_add_playlist_video_numbers("".into());
         self.main
             .set_add_audio_languages(ModelRc::from(Rc::new(VecModel::from(vec![
                 SharedString::from("Default audio"),
@@ -4564,7 +4604,7 @@ impl ControllerState {
         }
         self.add_state.media_probe_cancel = None;
         self.main.set_add_probing(false);
-        if self.main.get_add_force_direct_http() {
+        if self.main.get_add_tab() == 0 && self.main.get_add_force_direct_http() {
             return;
         }
         match res {
@@ -4605,8 +4645,7 @@ impl ControllerState {
                     })
                     .collect();
 
-                self.add_state.checked_playlist =
-                    probe.playlist_items.iter().map(|i| i.index).collect();
+                self.add_state.checked_playlist.clear();
                 self.add_state.whole_playlist = probe.is_playlist;
 
                 let dur = format_duration(probe.duration_seconds);
@@ -4645,15 +4684,16 @@ impl ControllerState {
             .get_add_playlist_filter()
             .to_string()
             .to_ascii_lowercase();
-        let models: Vec<PlaylistItemModel> = probe
-            .playlist_items
-            .iter()
+        let models: Vec<PlaylistItemModel> = self
+            .add_state
+            .playlist_page_items()
             .filter(|item| filter.is_empty() || item.title.to_ascii_lowercase().contains(&filter))
             .map(|item| PlaylistItemModel {
                 index: item.index as i32,
                 title: item.title.clone().into(),
                 duration_text: format_duration(item.duration_seconds).into(),
-                checked: self.add_state.checked_playlist.contains(&item.index),
+                checked: self.add_state.whole_playlist
+                    || self.add_state.checked_playlist.contains_key(&item.index),
             })
             .collect();
         let loaded = probe.playlist_items.len() as i32;
@@ -4662,13 +4702,85 @@ impl ControllerState {
                 .playlist_count
                 .map_or(loaded, |count| i32::try_from(count).unwrap_or(i32::MAX)),
         );
-        self.main.set_add_playlist_loaded_count(loaded);
+        let first = self.add_state.page_start();
+        let total = probe.playlist_count.unwrap_or(loaded as u32);
+        let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1).min(total);
+        self.main.set_add_playlist_page_text(if total == 0 {
+            "No playlist entries found".into()
+        } else {
+            format!("Videos {first}–{last} of {total}").into()
+        });
+        self.main.set_add_playlist_has_previous_page(first > 1);
+        self.main.set_add_playlist_has_next_page(last < total);
         self.main
             .set_add_whole_playlist(self.add_state.whole_playlist);
         self.main
             .set_add_playlist_selected_count(self.add_state.checked_playlist.len() as i32);
         self.main
             .set_add_playlist_items(ModelRc::from(Rc::new(VecModel::from(models))));
+    }
+
+    fn change_playlist_page(&mut self, next: bool) {
+        if self.main.get_add_playlist_page_loading() || self.main.get_add_submitting() {
+            return;
+        }
+        let (Some(probe), Some(app)) = (self.add_state.probe.as_ref(), self.app.clone()) else {
+            return;
+        };
+        let current = self.add_state.page_start();
+        let first = if next {
+            current.saturating_add(PLAYLIST_PAGE_SIZE)
+        } else {
+            current.saturating_sub(PLAYLIST_PAGE_SIZE).max(1)
+        };
+        let cached_end = probe.playlist_items.last().map_or(0, |item| item.index);
+        let total = probe.playlist_count.unwrap_or(cached_end);
+        if first == current || first > total || !probe.is_playlist {
+            return;
+        }
+        self.main.set_add_error_text("".into());
+        let last = first.saturating_add(PLAYLIST_PAGE_SIZE - 1).min(total);
+        if first == 1 || last <= cached_end {
+            self.add_state.playlist_page_start = first;
+            self.add_state.playlist_page_probe = None;
+            self.refresh_playlist_items_ui();
+            return;
+        }
+        let expected_gen = self.add_state.generation;
+        let source = self.add_state.source.clone();
+        let headers = self.add_state.seeded_headers.clone();
+        let cancel = CancellationToken::new();
+        self.add_state.playlist_page_cancel = Some(cancel.clone());
+        self.main.set_add_playlist_page_loading(true);
+        self.runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = app.probe_playlist_page(&source, first, &headers) => result,
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| {
+                    if ctrl.add_state.generation != expected_gen || !ctrl.main.get_add_open() {
+                        return;
+                    }
+                    ctrl.add_state.playlist_page_cancel = None;
+                    ctrl.main.set_add_playlist_page_loading(false);
+                    match result {
+                        Ok(probe) if probe.is_playlist => {
+                            ctrl.add_state.playlist_page_start = first;
+                            ctrl.add_state.playlist_page_probe = Some(probe);
+                            ctrl.refresh_playlist_items_ui();
+                        }
+                        Ok(_) => ctrl
+                            .main
+                            .set_add_error_text("Could not load this playlist page.".into()),
+                        Err(error) => ctrl
+                            .main
+                            .set_add_error_text(view_model::display_message(&error).into()),
+                    }
+                });
+            });
+        });
     }
 
     fn submit_add_download(&mut self) {
@@ -4679,7 +4791,9 @@ impl ControllerState {
             self.submit_batch_urls();
             return;
         }
-        if self.main.get_add_probing() && !self.main.get_add_force_direct_http() {
+        if self.main.get_add_probing()
+            && (self.main.get_add_tab() != 0 || !self.main.get_add_force_direct_http())
+        {
             return;
         }
         let Some(app) = &self.app else { return };
@@ -4843,8 +4957,8 @@ impl ControllerState {
             || tab == 2
             || !looks_like_direct_file_url(&source);
 
-        let direct_file = self.main.get_add_is_direct_http()
-            || (tab == 0 && self.main.get_add_force_direct_http());
+        let direct_file = tab == 0
+            && (self.main.get_add_is_direct_http() || self.main.get_add_force_direct_http());
         if use_media && !direct_file && mirror_urls.is_empty() {
             let (clip_start_seconds, clip_end_seconds) = match view_model::parse_clip_range(
                 &self.main.get_add_media_clip_start(),
@@ -4903,35 +5017,23 @@ impl ControllerState {
             } else {
                 Vec::new()
             };
-            let (download_playlist, selected_entries, playlist_folder_name) =
-                if let Some(probe) = &self.add_state.probe {
-                    if probe.is_playlist {
-                        let sel: Vec<SelectedPlaylistEntry> = probe
-                            .playlist_items
-                            .iter()
-                            .filter(|i| self.add_state.checked_playlist.contains(&i.index))
-                            .map(|i| SelectedPlaylistEntry {
-                                index: i.index,
-                                title: i.title.clone(),
-                                url: i.url.clone(),
-                            })
-                            .collect();
-                        let folder = self.main.get_add_playlist_folder_name().to_string();
-                        (
-                            true,
-                            (!self.add_state.whole_playlist).then_some(sel),
-                            if folder.trim().is_empty() {
-                                None
-                            } else {
-                                Some(folder)
-                            },
-                        )
-                    } else {
-                        (false, None, None)
-                    }
-                } else {
-                    (false, None, None)
-                };
+            let playlist = self
+                .add_state
+                .probe
+                .as_ref()
+                .filter(|probe| probe.is_playlist);
+            let download_playlist = playlist.is_some();
+            let playlist_items = playlist.and_then(|_| {
+                let numbers = self.main.get_add_playlist_video_numbers();
+                (!numbers.trim().is_empty()).then(|| numbers.trim().to_owned())
+            });
+            let selected_entries = playlist
+                .filter(|_| !self.add_state.whole_playlist && playlist_items.is_none())
+                .map(|_| self.add_state.checked_playlist.values().cloned().collect());
+            let playlist_folder_name = playlist.and_then(|_| {
+                let folder = self.main.get_add_playlist_folder_name().to_string();
+                (!folder.trim().is_empty()).then_some(folder)
+            });
 
             let req = AddMediaDownloadRequest {
                 url: source,
@@ -4943,7 +5045,7 @@ impl ControllerState {
                 normalize_audio: self.main.get_add_normalize_audio(),
                 save_dir,
                 filename,
-                playlist_items: None,
+                playlist_items,
                 download_playlist,
                 max_height: if tab == 0 && download_playlist {
                     playlist_max_height(self.main.get_add_playlist_quality_index())
@@ -5998,6 +6100,8 @@ impl ControllerState {
 
     fn check_updates(&mut self, startup: bool) {
         let Some(app) = &self.app else { return };
+        let portable = slipstream_native_host::token::portable_data_directory().is_some();
+        self.main.set_set_update_portable(portable);
         self.main.set_set_update_checking(true);
         self.main.set_set_update_error("".into());
         if !startup {
@@ -6019,8 +6123,13 @@ impl ControllerState {
                                     .set_set_update_version_label(format!("v{v}").into());
                                 ctrl.main
                                     .set_set_update_notes(status.notes.unwrap_or_default().into());
+                                let action = if portable {
+                                    "download as a ZIP"
+                                } else {
+                                    "install"
+                                };
                                 ctrl.main.set_set_update_status_text(
-                                    format!("SlipStream v{v} is ready to install.").into(),
+                                    format!("SlipStream v{v} is ready to {action}.").into(),
                                 );
                             } else if !startup {
                                 ctrl.main.set_set_update_status_text(
@@ -6048,8 +6157,24 @@ impl ControllerState {
 
     fn install_update(&mut self) {
         let Some(app) = &self.app else { return };
-        self.main.set_set_update_installing(true);
         self.main.set_set_update_error("".into());
+        if slipstream_native_host::token::portable_data_directory().is_some() {
+            let release_page =
+                Path::new("https://github.com/CipherVaults/SlipStream/releases/latest");
+            if win32::open_file(release_page).is_err() {
+                self.main.set_set_update_error(
+                    "Could not open GitHub. Get the portable ZIP from the SlipStream release page."
+                        .into(),
+                );
+            } else {
+                self.main.set_set_update_status_text(
+                    "Close SlipStream before replacing the portable app files. Keep SlipStreamData in place."
+                        .into(),
+                );
+            }
+            return;
+        }
+        self.main.set_set_update_installing(true);
         let app_c = app.clone();
         self.runtime.spawn(async move {
             let res = updater::install_update(
@@ -6886,28 +7011,58 @@ fn wire_main_callbacks(main: &MainWindow) {
 
     main.on_add_playlist_item_toggled(|idx| {
         with_controller(|ctrl| {
-            ctrl.add_state.whole_playlist = false;
+            ctrl.main.set_add_playlist_video_numbers("".into());
             let key = idx as u32;
-            if !ctrl.add_state.checked_playlist.remove(&key) {
-                ctrl.add_state.checked_playlist.insert(key);
+            let changed = ctrl
+                .add_state
+                .playlist_page_items()
+                .find(|item| item.index == key)
+                .map(select_playlist_entry);
+            let Some(changed) = changed else {
+                return;
+            };
+            if ctrl.add_state.whole_playlist {
+                let selected = ctrl
+                    .add_state
+                    .playlist_page_items()
+                    .map(|item| (item.index, select_playlist_entry(item)))
+                    .collect();
+                ctrl.add_state.checked_playlist = selected;
+                ctrl.add_state.whole_playlist = false;
             }
+            if ctrl.add_state.checked_playlist.remove(&key).is_none() {
+                if ctrl.add_state.checked_playlist.len()
+                    >= slipstream_media::probe::MAX_PLAYLIST_PREVIEW_ENTRIES
+                {
+                    ctrl.main.set_add_error_text(
+                        "Use video numbers or Entire playlist to select more than 512 videos."
+                            .into(),
+                    );
+                    return;
+                }
+                ctrl.add_state.checked_playlist.insert(key, changed);
+            }
+            ctrl.main.set_add_error_text("".into());
             ctrl.refresh_playlist_items_ui();
         });
     });
 
     main.on_add_playlist_select_all(|| {
         with_controller(|ctrl| {
-            if let Some(probe) = &ctrl.add_state.probe {
-                ctrl.add_state.whole_playlist = true;
-                ctrl.add_state.checked_playlist =
-                    probe.playlist_items.iter().map(|i| i.index).collect();
-            }
+            ctrl.main.set_add_playlist_video_numbers("".into());
+            ctrl.add_state.whole_playlist = ctrl.add_state.probe.is_some();
+            ctrl.add_state.checked_playlist.clear();
             ctrl.refresh_playlist_items_ui();
         });
     });
 
+    main.on_add_playlist_page(|next| {
+        with_controller(|ctrl| ctrl.change_playlist_page(next));
+    });
+
     main.on_add_playlist_clear(|| {
         with_controller(|ctrl| {
+            ctrl.main.set_add_playlist_video_numbers("".into());
             ctrl.add_state.whole_playlist = false;
             ctrl.add_state.checked_playlist.clear();
             ctrl.refresh_playlist_items_ui();

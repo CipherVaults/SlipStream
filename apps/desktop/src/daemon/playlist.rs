@@ -85,6 +85,7 @@ impl AppState {
                 .collect()
         } else if incomplete
             || probe.playlist_count.unwrap_or(0) as usize > MAX_PLAYLIST_PREVIEW_ENTRIES
+            || probe.playlist_items.len() == MAX_PLAYLIST_PREVIEW_ENTRIES
             || probe.playlist_items.iter().all(|item| item.url.is_none())
         {
             Vec::new()
