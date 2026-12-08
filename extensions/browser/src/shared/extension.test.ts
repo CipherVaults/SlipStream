@@ -745,8 +745,10 @@ describe("download handoff", () => {
     });
     const search = vi.fn(async (): Promise<Array<typeof item & { error?: string }>> => [item]);
     const values: Record<string, unknown> = {};
+    const localValues: Record<string, unknown> = { [SETTINGS_KEY]: preferences };
     const sessionGet = vi.fn(async (key: string | null) => key === null ? { ...values } : { [key]: values[key] });
     const sessionRemove = vi.fn(async (key: string) => { delete values[key]; });
+    const localRemove = vi.fn(async (key: string) => { delete localValues[key]; });
     const permission = vi.fn(async () => false);
     const getCookies = vi.fn(async ({ url, storeId }: { url: string; storeId?: string }) => {
       if (new URL(url).origin !== new URL(start).origin) return [];
@@ -770,7 +772,11 @@ describe("download handoff", () => {
       tabs: { get: vi.fn(async () => tab), query: vi.fn(async () => [tab]), onUpdated: listener(), onRemoved: listener(), sendMessage, goBack },
       webRequest: { onBeforeRequest, onSendHeaders: onHeaders, onHeadersReceived: onResponse },
       storage: {
-        onChanged: listener(), local: { get: vi.fn(async () => ({ [SETTINGS_KEY]: preferences })), set: vi.fn(async () => {}) },
+        onChanged: listener(), local: {
+          get: vi.fn(async (key: string | null) => key === null ? { ...localValues } : { [key]: localValues[key] }),
+          set: vi.fn(async (entries: Record<string, unknown>) => { Object.assign(localValues, entries); }),
+          remove: localRemove,
+        },
         session: { get: sessionGet, set: vi.fn(async (entries) => { Object.assign(values, entries); }), remove: sessionRemove },
       },
     };
@@ -806,8 +812,10 @@ describe("download handoff", () => {
       await vi.waitFor(() => expect(port.posted.at(-1)).toEqual({ type: "commit_http_handoff", handoff_id: posted.handoff_id }));
       port.emitMessage({ type: "transfer_created", transfer_id: posted.handoff_id });
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledWith(item.id));
-      await vi.waitFor(() => expect(sessionRemove).toHaveBeenCalledWith("downloadHandoff:" + item.id));
+      const removed = posted.request.browser?.private_window ? sessionRemove : localRemove;
+      await vi.waitFor(() => expect(removed).toHaveBeenCalledWith("downloadHandoff:" + item.id));
       sessionRemove.mockClear();
+      localRemove.mockClear();
       cancel.mockClear();
       return { type: posted.type, request: posted.request };
     }
@@ -1599,7 +1607,7 @@ describe("frame-scoped media handoff", () => {
       webRequest: { onSendHeaders: listener(), onHeadersReceived: onResponse },
       storage: {
         onChanged: listener(),
-        local: { get: vi.fn(async () => ({ [SETTINGS_KEY]: { shareCookies: true } })), set: vi.fn(async () => {}) },
+        local: { get: vi.fn(async () => ({ [SETTINGS_KEY]: { shareCookies: true } })), set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
         session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
       },
     };

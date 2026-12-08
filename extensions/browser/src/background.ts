@@ -64,7 +64,7 @@ const handoffs = new BrowserDownloadHandoffs(api.storage.session, api.downloads,
   (request, options) => native.send(request, options), (attention) => {
     handoffNeedsAttention = attention;
     updateBadge();
-  });
+  }, api.extension?.inIncognitoContext ? undefined : api.storage.local);
 void handoffs.reconcile().catch(report);
 api.downloads.onChanged?.addListener(() => void handoffs.reconcile().catch(report));
 api.downloads.onErased?.addListener(() => void handoffs.reconcile().catch(report));
@@ -459,12 +459,15 @@ async function interceptInline(details: RequestOrigin & {
   const context = httpHandoffContext(initial, tab, safeReferrer(initial, source));
   const browser = await replayContext(initial, url, trace, source, tab, !!details.incognito, undefined, !top);
   if (top && !currentRequest()) return;
-  const accepted = result(await handoffHttp(initial, context, safeFilename(url.pathname), size, browser));
+  const response = await handoffHttp(initial, context, safeFilename(url.pathname), size, browser);
+  const accepted = result(response);
   if (!accepted.ok) {
     diagnostics.set(details.tabId, "Desktop did not accept the inline file");
     return;
   }
   diagnostics.delete(details.tabId);
+  // An acknowledgement can mean the desktop is still asking for confirmation.
+  if (response.type !== "transfer_created") return;
   if (top) {
     const current = await api.tabs.get(details.tabId).catch(() => undefined);
     if (currentRequest() && cleanUrl(current?.url)?.href === url.href
@@ -620,9 +623,9 @@ async function grabLinks(links: unknown[], page?: URL, tab?: chrome.tabs.Tab): P
         return { url: raw, referrer: safeReferrer(url, page)?.href, browser: { cookies, private_window } };
       }));
       const response = result(await native.send({ type: "grab_browser_links", links: requests }));
-      if (!response.ok) return response;
+      if (!response.ok) return { ok: false, message: `Sent ${offset} of ${urls.length} links. ${response.message ?? "SlipStream could not accept the remaining links."}` };
     }
-    return { ok: true };
+    return { ok: true, message: `Sent ${urls.length} links to SlipStream.` };
   }
   // At most 100 URLs of up to 8192 bytes each fit comfortably in a native frame.
   for (let offset = 0; offset < urls.length; offset += 100) {
@@ -1140,7 +1143,10 @@ api.contextMenus.onClicked.addListener((info, tab) => {
       if (page) {
         const kind = info.menuItemId === "selected-links" ? "collect-selected" : info.menuItemId === "page-images" ? "collect-images" : "collect-links";
         const links = await api.tabs.sendMessage(tab.id, { kind }, { frameId: info.frameId ?? 0 });
-        if (Array.isArray(links)) await grabLinks(links, page, tab);
+        if (Array.isArray(links)) {
+          const outcome = await grabLinks(links, page, tab);
+          if (outcome.message) diagnostics.set(tab.id, outcome.message);
+        }
       }
     } else if (info.menuItemId === "refresh" && url) {
       const id = crypto.randomUUID();
@@ -1155,7 +1161,11 @@ api.contextMenus.onClicked.addListener((info, tab) => {
       try {
         await api.tabs.create({ url: targetUrl, ...(tab?.windowId !== undefined && { windowId: tab.windowId }) });
       } catch {
-        // Chrome spanning mode disallows extension tabs inside incognito windows.
+        if (incognito) {
+          await api.storage.session.remove(key);
+          if (tab?.id !== undefined) diagnostics.set(tab.id, "Open the extension's refresh page in the same private window or refresh the link in SlipStream.");
+          return;
+        }
         await api.tabs.create({ url: targetUrl });
       }
     }

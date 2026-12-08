@@ -53,8 +53,9 @@ describe("media streams", () => {
       expect(isMediaStream("https://media.example/" + path, "video/mp4", 500_000)).toBe(false);
     }
     expect(isMediaStream("https://media.example/chunk", "video/MP2T", 500_000)).toBe(false);
-    expect(isMediaStream("https://media.example/file.mp4", "", 299_999)).toBe(false);
-    expect(isMediaStream("https://media.example/file.mp4", "", 300_000)).toBe(true);
+    expect(isMediaStream("https://media.example/file.mp4", "", 65_535)).toBe(false);
+    expect(isMediaStream("https://media.example/file.mp4", "", 65_536)).toBe(true);
+    expect(isMediaStream("https://media.example/api/stream", "application/mpegurl", 100)).toBe(true);
     expect(isMediaStream("https://media.example/movie.mkv", "", 500_000)).toBe(true);
     expect(isMediaStream("https://media.example/clip.mov", "", 500_000)).toBe(true);
     expect(isMediaStream("https://media.example/master.m3u8", "", 100)).toBe(true);

@@ -424,6 +424,7 @@ struct AddDialogRuntime {
     seeded_origin: Option<String>,
     selected_format_id: Option<String>,
     checked_playlist: HashSet<u32>,
+    whole_playlist: bool,
     checked_subtitles: HashSet<String>,
     torrent_preview: Option<TorrentPreviewResult>,
     torrent_preview_token: Option<String>,
@@ -657,8 +658,9 @@ fn apply_native_window_chrome(window: &slint::Window) {
 fn foreground_dialog(window: &slint::Window, cascade: i32) {
     apply_native_window_chrome(window);
     let hwnd = hwnd_of(window);
-    win32::bring_window_to_front(hwnd);
     win32::center_window_on_active_monitor(hwnd, cascade);
+    win32::bring_window_to_front(hwnd);
+    window.with_winit_window(|window| window.focus_window());
 }
 
 fn drag_slint_window(window: &slint::Window) {
@@ -3197,6 +3199,8 @@ impl ControllerState {
         self.add_state.probe = None;
         self.add_state.selected_format_id = None;
         self.add_state.checked_playlist.clear();
+        self.add_state.whole_playlist = false;
+        self.main.set_add_whole_playlist(false);
         self.add_state.checked_subtitles.clear();
         self.main.set_add_probing(false);
         self.main.set_add_error_text("".into());
@@ -3219,6 +3223,7 @@ impl ControllerState {
             return;
         }
         self.add_state.source = source.to_owned();
+        self.main.set_add_force_direct_http(false);
         self.add_state.generation = self.add_state.generation.wrapping_add(1);
         self.clear_add_probe_ui();
         if should_clear_seeded_headers(self.add_state.seeded_origin.as_deref(), source) {
@@ -4559,6 +4564,9 @@ impl ControllerState {
         }
         self.add_state.media_probe_cancel = None;
         self.main.set_add_probing(false);
+        if self.main.get_add_force_direct_http() {
+            return;
+        }
         match res {
             Ok(probe) => {
                 let audio_languages = view_model::audio_languages(&probe);
@@ -4599,16 +4607,7 @@ impl ControllerState {
 
                 self.add_state.checked_playlist =
                     probe.playlist_items.iter().map(|i| i.index).collect();
-                let pl_models: Vec<PlaylistItemModel> = probe
-                    .playlist_items
-                    .iter()
-                    .map(|i| PlaylistItemModel {
-                        index: i.index as i32,
-                        title: i.title.clone().into(),
-                        duration_text: format_duration(i.duration_seconds).into(),
-                        checked: true,
-                    })
-                    .collect();
+                self.add_state.whole_playlist = probe.is_playlist;
 
                 let dur = format_duration(probe.duration_seconds);
                 let meta = if dur.is_empty() {
@@ -4621,20 +4620,14 @@ impl ControllerState {
                 self.main.set_add_probe_title(probe.title.clone().into());
                 self.main.set_add_probe_meta(meta.into());
                 self.main.set_add_is_playlist(probe.is_playlist);
-                self.main.set_add_playlist_count(
-                    probe.playlist_count.unwrap_or(pl_models.len() as u32) as i32,
-                );
-                self.main
-                    .set_add_playlist_selected_count(self.add_state.checked_playlist.len() as i32);
                 self.main
                     .set_add_playlist_folder_name(probe.title.clone().into());
-                self.main
-                    .set_add_playlist_items(ModelRc::from(Rc::new(VecModel::from(pl_models))));
                 self.main
                     .set_add_format_options(ModelRc::from(Rc::new(VecModel::from(fmt_models))));
                 self.main
                     .set_add_subtitles(ModelRc::from(Rc::new(VecModel::from(sub_models))));
                 self.add_state.probe = Some(probe);
+                self.refresh_playlist_items_ui();
             }
             Err(err) => {
                 self.main
@@ -4663,6 +4656,15 @@ impl ControllerState {
                 checked: self.add_state.checked_playlist.contains(&item.index),
             })
             .collect();
+        let loaded = probe.playlist_items.len() as i32;
+        self.main.set_add_playlist_count(
+            probe
+                .playlist_count
+                .map_or(loaded, |count| i32::try_from(count).unwrap_or(i32::MAX)),
+        );
+        self.main.set_add_playlist_loaded_count(loaded);
+        self.main
+            .set_add_whole_playlist(self.add_state.whole_playlist);
         self.main
             .set_add_playlist_selected_count(self.add_state.checked_playlist.len() as i32);
         self.main
@@ -4677,7 +4679,7 @@ impl ControllerState {
             self.submit_batch_urls();
             return;
         }
-        if self.main.get_add_probing() {
+        if self.main.get_add_probing() && !self.main.get_add_force_direct_http() {
             return;
         }
         let Some(app) = &self.app else { return };
@@ -4841,7 +4843,9 @@ impl ControllerState {
             || tab == 2
             || !looks_like_direct_file_url(&source);
 
-        if use_media && !self.main.get_add_is_direct_http() && mirror_urls.is_empty() {
+        let direct_file = self.main.get_add_is_direct_http()
+            || (tab == 0 && self.main.get_add_force_direct_http());
+        if use_media && !direct_file && mirror_urls.is_empty() {
             let (clip_start_seconds, clip_end_seconds) = match view_model::parse_clip_range(
                 &self.main.get_add_media_clip_start(),
                 &self.main.get_add_media_clip_end(),
@@ -4915,7 +4919,7 @@ impl ControllerState {
                         let folder = self.main.get_add_playlist_folder_name().to_string();
                         (
                             true,
-                            Some(sel),
+                            (!self.add_state.whole_playlist).then_some(sel),
                             if folder.trim().is_empty() {
                                 None
                             } else {
@@ -5615,6 +5619,8 @@ impl ControllerState {
             self.main
                 .set_set_show_progress_dialog(s.show_progress_dialog);
             self.main
+                .set_set_auto_close_progress_dialog(s.auto_close_progress_dialog);
+            self.main
                 .set_set_show_complete_dialog(s.show_complete_dialog);
             self.main.set_set_update_mode_index(match s.update_mode {
                 UpdateMode::Auto => 0,
@@ -5838,6 +5844,7 @@ impl ControllerState {
         s.show_drop_basket = self.main.get_set_show_drop_basket();
         s.show_download_dialog = self.main.get_set_show_download_dialog();
         s.show_progress_dialog = self.main.get_set_show_progress_dialog();
+        s.auto_close_progress_dialog = self.main.get_set_auto_close_progress_dialog();
         s.show_complete_dialog = self.main.get_set_show_complete_dialog();
         s.update_mode = if self.main.get_set_update_mode_index() == 1 {
             UpdateMode::Manual
@@ -6879,6 +6886,7 @@ fn wire_main_callbacks(main: &MainWindow) {
 
     main.on_add_playlist_item_toggled(|idx| {
         with_controller(|ctrl| {
+            ctrl.add_state.whole_playlist = false;
             let key = idx as u32;
             if !ctrl.add_state.checked_playlist.remove(&key) {
                 ctrl.add_state.checked_playlist.insert(key);
@@ -6890,6 +6898,7 @@ fn wire_main_callbacks(main: &MainWindow) {
     main.on_add_playlist_select_all(|| {
         with_controller(|ctrl| {
             if let Some(probe) = &ctrl.add_state.probe {
+                ctrl.add_state.whole_playlist = true;
                 ctrl.add_state.checked_playlist =
                     probe.playlist_items.iter().map(|i| i.index).collect();
             }
@@ -6899,6 +6908,7 @@ fn wire_main_callbacks(main: &MainWindow) {
 
     main.on_add_playlist_clear(|| {
         with_controller(|ctrl| {
+            ctrl.add_state.whole_playlist = false;
             ctrl.add_state.checked_playlist.clear();
             ctrl.refresh_playlist_items_ui();
         });

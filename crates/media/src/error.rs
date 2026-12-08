@@ -54,6 +54,8 @@ pub enum MediaError {
         tool: &'static str,
         kind: &'static str,
     },
+    #[error("The site returned more media metadata than SlipStream can read. Try a single video link or a smaller playlist.")]
+    ProbeMetadataTooLarge,
     #[error("{action} {path:?}: {source}")]
     Io {
         action: &'static str,

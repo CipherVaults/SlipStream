@@ -2608,10 +2608,13 @@ impl AppState {
             .unwrap()
             .get(id)
             .cloned()
-            .unwrap_or_else(|| TransferCompletionOptions {
-                show_complete_dialog: self.settings.read().unwrap().show_complete_dialog,
-                auto_close_progress: false,
-                open_folder_on_complete: false,
+            .unwrap_or_else(|| {
+                let settings = self.settings.read().unwrap();
+                TransferCompletionOptions {
+                    show_complete_dialog: settings.show_complete_dialog,
+                    auto_close_progress: settings.auto_close_progress_dialog,
+                    open_folder_on_complete: false,
+                }
             })
     }
 
@@ -4870,8 +4873,10 @@ async fn watch_completions(
                     state.log_event("error", "http", format!("Download failed ({transfer_id})"));
                     continue;
                 }
-                Ok(EngineEvent::QueueDrained { queue_id, .. }) => {
-                    state.on_queue_drained(&queue_id).await;
+                Ok(EngineEvent::QueueDrained { queue_id, action }) => {
+                    if action != PostQueueAction::None {
+                        state.on_queue_drained(&queue_id).await;
+                    }
                     continue;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {

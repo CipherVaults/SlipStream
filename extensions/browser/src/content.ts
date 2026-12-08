@@ -179,9 +179,9 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.kind === "collect-images") reply(pageImages(document));
   if (message.kind === "inline-viewer") reply({ viewer: isJsPdfViewer(document) });
   if (message.kind === "inline-close-frame" && !isJsPdfViewer(document)) {
-    for (const frame of document.querySelectorAll<HTMLIFrameElement>("iframe[src], frame[src]")) {
-      if (frame.src === message.url) frame.src = "about:blank";
-    }
+    const matches = Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe[src], frame[src]"))
+      .filter((frame) => frame.src === message.url);
+    if (matches.length === 1) matches[0].src = "about:blank";
   }
   if (message.kind === "pill-formats") {
     const update = message as PillFormatsMessage;

@@ -554,9 +554,12 @@ impl MediaJobState {
                 self.progress(MediaProgressEvent::Phase(MediaPhase::Verifying));
                 let directory = self.directory.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    publish(&directory, stage, &paths, |source, target| {
-                        fs::hard_link(source, target)
-                    })
+                    publish(
+                        &directory,
+                        stage,
+                        &paths,
+                        slipstream_media::motw::publish_staged_file,
+                    )
                 })
                 .await
                 .unwrap_or_else(|error| (Vec::new(), Err(io::Error::other(error))));

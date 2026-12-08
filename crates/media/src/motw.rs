@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use slipstream_protocol::validate_http_url;
 
@@ -21,16 +21,64 @@ pub fn write_mark_of_the_web(path: &Path, source_url: &str) -> Result<(), MediaE
     {
         let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
-        fs::write(
+        if let Err(err) = fs::write(
             std::path::PathBuf::from(stream),
             format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={url}\r\n"),
-        )
-        .map_err(|err| MediaError::io("write Mark-of-the-Web", path, err))?;
+        ) {
+            // FAT32 and exFAT reject alternate data stream names.
+            if !matches!(err.raw_os_error(), Some(1 | 50 | 123)) {
+                return Err(MediaError::io("write Mark-of-the-Web", path, err));
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = url;
 
     Ok(())
+}
+
+/// Publishes a file from an owned staging directory on the destination volume.
+/// The destination must have been validated by the caller.
+pub fn publish_staged_file(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let source = wide(source);
+        let target = wide(destination);
+        // Write through without replacing an existing destination or copying across volumes.
+        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0x8) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::PermissionDenied
+            && fs::symlink_metadata(destination).is_ok()
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Err(error)
+    }
+    #[cfg(not(windows))]
+    fs::hard_link(source, destination)
+}
+
+pub(crate) async fn publish_staged_file_async(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = source.to_owned();
+    let destination = destination.to_owned();
+    tokio::task::spawn_blocking(move || publish_staged_file(&source, &destination))
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn sanitize_motw_url(source_url: &str) -> Result<String, MediaError> {

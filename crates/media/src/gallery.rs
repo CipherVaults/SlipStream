@@ -420,7 +420,7 @@ async fn download_once(
             if !options.skip_download_mark {
                 write_mark_of_the_web(&path, url)?;
             }
-            fs::hard_link(&path, &dest)
+            crate::motw::publish_staged_file_async(&path, &dest)
                 .await
                 .map_err(|error| MediaError::io("publish gallery image", &dest, error))
         }

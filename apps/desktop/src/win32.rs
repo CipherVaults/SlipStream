@@ -282,8 +282,8 @@ pub fn bring_window_to_front(hwnd: isize) {
         }
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         let activated = SetForegroundWindow(hwnd);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         BringWindowToTop(hwnd);
         if activated == 0 {
             FlashWindowEx(&FLASHWINFO {

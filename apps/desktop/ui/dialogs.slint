@@ -59,12 +59,15 @@ export component AddDownloadOverlay inherits Rectangle {
     in property <bool> has-probe: false;
     in property <bool> is-torrent-input: false;
     in property <bool> is-direct-http: false;
+    in-out property <bool> force-direct-http: false;
     in property <string> probe-title: "";
     in property <string> probe-meta: "";
     in property <bool> is-playlist: false;
     in property <bool> can-load-playlist: false;
     in-out property <int> playlist-quality-index: 0;
     in property <int> playlist-count: 0;
+    in property <int> playlist-loaded-count: 0;
+    in property <bool> whole-playlist: false;
     in property <int> playlist-selected-count: 0;
     in-out property <string> playlist-folder-name: "";
     in-out property <string> playlist-filter: "";
@@ -451,7 +454,7 @@ export component AddDownloadOverlay inherits Rectangle {
                         }
 
                         // Playlist Picker when playlist probed
-                        if root.is-playlist && (root.active-tab == 0 || root.active-tab == 1) : Rectangle {
+                        if root.is-playlist && !root.is-direct-http && (root.active-tab == 0 || root.active-tab == 1) : Rectangle {
                             border-radius: 10px;
                             background: Theme.add-raised;
                             border-width: 1px;
@@ -468,14 +471,16 @@ export component AddDownloadOverlay inherits Rectangle {
                                         min-width: 0px;
                                         overflow: elide;
                                         horizontal-stretch: 1;
-                                        text: "Playlist Items (" + root.playlist-selected-count + "/" + root.playlist-count + ")";
+                                        text: root.whole-playlist
+                                            ? "Entire playlist selected"
+                                            : root.playlist-selected-count + " of " + root.playlist-count + " videos selected";
                                         font-size: 12px;
                                         font-weight: 600;
                                         color: Theme.add-text;
                                         vertical-alignment: center;
                                     }
                                     GhostButton {
-                                        label: "All";
+                                        label: "Entire playlist";
                                         porcelain: true;
                                         btn-height: 24px;
                                         pad-x: 8px;
@@ -488,6 +493,12 @@ export component AddDownloadOverlay inherits Rectangle {
                                         pad-x: 8px;
                                         clicked => { root.playlist-clear(); }
                                     }
+                                }
+
+                                if root.playlist-loaded-count < root.playlist-count : Text {
+                                    text: "Preview shows " + root.playlist-loaded-count + " of " + root.playlist-count + " videos.";
+                                    font-size: Theme.caption-size;
+                                    color: Theme.add-muted;
                                 }
 
                                 HorizontalLayout {
@@ -566,6 +577,12 @@ export component AddDownloadOverlay inherits Rectangle {
                                     }
                                 }
                             }
+                        }
+
+                        if root.active-tab == 0 && !root.is-torrent-input && (!root.is-direct-http || root.force-direct-http) : CheckBoxRow {
+                            porcelain: true;
+                            label: "Download as a direct file";
+                            checked <=> root.force-direct-http;
                         }
 
                         if root.active-tab == 0 && !root.is-torrent-input && (!root.has-probe || root.is-direct-http) : VerticalLayout {
@@ -1233,6 +1250,7 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <bool> show-drop-basket: false;
     in-out property <bool> show-download-dialog: true;
     in-out property <bool> show-progress-dialog: true;
+    in-out property <bool> auto-close-progress-dialog: true;
     in-out property <bool> show-complete-dialog: true;
     // 0=Auto, 1=Manual
     in-out property <int> update-mode-index: 0;
@@ -1255,7 +1273,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <[BrowserCardModel]> browsers: [];
     in property <string> browser-notice: "";
     in property <string> browser-error: "";
-    in property <string> about-version: "4.0.2";
+    in property <string> about-version: "4.1.0";
     in property <bool> update-checking: false;
     in property <bool> update-installing: false;
     in property <bool> update-available: false;
@@ -1616,18 +1634,22 @@ export component SettingsOverlay inherits Rectangle {
                             VerticalLayout {
                                 padding-top: 11px; padding-right: 13px; padding-bottom: 11px; padding-left: 13px;
                                 spacing: 7px;
-                                Text { vertical-alignment: center; text: "Floating Download Boxes"; font-size: 12px; font-weight: 600; color: Theme.text-1; }
+                                Text { vertical-alignment: center; text: "Download windows"; font-size: Theme.text-size; font-weight: 600; color: Theme.text-1; }
                                 PillSwitch {
                                     checked <=> root.show-download-dialog;
-                                    label: "Show download info / duplicate dialog for browser downloads";
+                                    label: "Ask before starting browser downloads";
                                 }
                                 PillSwitch {
                                     checked <=> root.show-progress-dialog;
-                                    label: "Show floating download progress window";
+                                    label: "Show the download progress window";
+                                }
+                                PillSwitch {
+                                    checked <=> root.auto-close-progress-dialog;
+                                    label: "Close the progress window after a successful download";
                                 }
                                 PillSwitch {
                                     checked <=> root.show-complete-dialog;
-                                    label: "Show floating download complete dialog";
+                                    label: "Show a separate download completion window";
                                 }
                             }
                         }

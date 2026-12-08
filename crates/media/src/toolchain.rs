@@ -322,7 +322,7 @@ impl<'a> ExtractionRuntime<'a> {
     }
 
     pub(crate) fn needs_fallback(&self) -> bool {
-        self.youtube && !self.explicit && !self.tried_fallback && self.runtime.is_none()
+        self.youtube && !self.explicit && !self.tried_fallback
     }
 
     pub(crate) async fn enable_fallback(&mut self) -> bool {
@@ -330,7 +330,7 @@ impl<'a> ExtractionRuntime<'a> {
             return false;
         }
         self.tried_fallback = true;
-        (self.runtime, self.lease) = resolve_js_runtime(
+        let (runtime, lease) = resolve_js_runtime(
             &RuntimeKind::FALLBACK,
             self.store,
             self.auto_update,
@@ -338,7 +338,12 @@ impl<'a> ExtractionRuntime<'a> {
             &self.directories,
         )
         .await;
-        self.runtime.is_some()
+        if let Some(runtime) = runtime {
+            self.runtime = Some(runtime);
+            self.lease = lease;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn startup_timeout(&self) -> Option<Duration> {

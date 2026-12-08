@@ -50,15 +50,14 @@ impl ReadBuf {
         mut conn: impl AsyncReadExt + Unpin,
         timeout: Duration,
     ) -> anyhow::Result<Handshake<ByteBuf<'_>>> {
-        self.filled = with_timeout(timeout, conn.read(&mut self.buf))
+        const HANDSHAKE_BYTES: usize = 1 + b"BitTorrent protocol".len() + 8 + 20 + 20;
+        with_timeout(timeout, conn.read_exact(&mut self.buf[..HANDSHAKE_BYTES]))
             .await
             .context("error reading handshake")?;
-        if self.filled == 0 {
-            anyhow::bail!("peer disconnected while reading handshake");
-        }
+        self.filled = HANDSHAKE_BYTES;
         let (h, size) = Handshake::deserialize(&self.buf[..self.filled]).map_err(|e| {
             anyhow::anyhow!(
-                "error deserializing handshake: {:?} hadshake data {:?}",
+                "error deserializing handshake: {:?} handshake data {:?}",
                 e,
                 &self.buf[..self.filled.min(19)]
             )

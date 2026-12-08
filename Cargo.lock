@@ -6433,7 +6433,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-desktop"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6482,7 +6482,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-engine"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "async-compression",
  "chrono",
@@ -6509,7 +6509,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-media"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-native-host"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "chrono",
  "hex 0.4.3",
@@ -6550,7 +6550,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-protocol"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -6562,7 +6562,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-safety-eval"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -6580,7 +6580,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-services"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "axum",
  "crc32fast",
@@ -6607,7 +6607,7 @@ dependencies = [
 
 [[package]]
 name = "slipstream-torrent"
-version = "4.0.2"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "bytes",

@@ -599,7 +599,7 @@ export component MainWindow inherits Window {
     callback zip-preview-extract-clicked();
     callback zip-preview-close-clicked();
 
-    in property <string> version-label: "4.0.2";
+    in property <string> version-label: "4.1.0";
     // "all" | "active" | "completed" | "queued" | "torrents" | "paused"
     in-out property <string> active-nav: "all";
     in-out property <string> search-query: "";
@@ -715,6 +715,9 @@ export component MainWindow inherits Window {
     in property <bool> add-can-load-playlist: false;
     in-out property <int> add-playlist-quality-index: 0;
     in property <int> add-playlist-count: 0;
+    in property <int> add-playlist-loaded-count: 0;
+    in property <bool> add-whole-playlist: false;
+    in-out property <bool> add-force-direct-http: false;
     in property <int> add-playlist-selected-count: 0;
     in-out property <string> add-playlist-folder-name: "";
     in-out property <string> add-playlist-filter: "";
@@ -810,6 +813,7 @@ export component MainWindow inherits Window {
     in-out property <bool> set-show-drop-basket: false;
     in-out property <bool> set-show-download-dialog: true;
     in-out property <bool> set-show-progress-dialog: true;
+    in-out property <bool> set-auto-close-progress-dialog: true;
     in-out property <bool> set-show-complete-dialog: true;
     in-out property <int> set-update-mode-index: 0;
     in-out property <string> set-ytdlp-override: "";
@@ -2805,6 +2809,7 @@ export component MainWindow inherits Window {
                 show-drop-basket <=> root.set-show-drop-basket;
                 show-download-dialog <=> root.set-show-download-dialog;
                 show-progress-dialog <=> root.set-show-progress-dialog;
+                auto-close-progress-dialog <=> root.set-auto-close-progress-dialog;
                 show-complete-dialog <=> root.set-show-complete-dialog;
                 update-mode-index <=> root.set-update-mode-index;
                 ytdlp-override <=> root.set-ytdlp-override;
@@ -2972,13 +2977,16 @@ export component MainWindow inherits Window {
                 active-tab <=> root.add-tab;
                 has-probe: root.add-has-probe;
                 is-torrent-input: root.add-is-torrent-input;
-                is-direct-http: root.add-is-direct-http;
+                is-direct-http: root.add-is-direct-http || root.add-force-direct-http;
                 probe-title: root.add-probe-title;
                 probe-meta: root.add-probe-meta;
                 is-playlist: root.add-is-playlist;
                 can-load-playlist: root.add-can-load-playlist;
                 playlist-quality-index <=> root.add-playlist-quality-index;
                 playlist-count: root.add-playlist-count;
+                playlist-loaded-count: root.add-playlist-loaded-count;
+                whole-playlist: root.add-whole-playlist;
+                force-direct-http <=> root.add-force-direct-http;
                 playlist-selected-count: root.add-playlist-selected-count;
                 playlist-folder-name <=> root.add-playlist-folder-name;
                 playlist-filter <=> root.add-playlist-filter;

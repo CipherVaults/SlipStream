@@ -211,7 +211,15 @@ pub(crate) async fn run_probe(
 ) -> Result<Vec<u8>, MediaError> {
     let mut cmd = command(&binary.path, "yt-dlp");
     cmd.args(builder.build(url)?);
-    capture(cmd, &binary.path, "yt-dlp", timeout, 8 * 1024 * 1024).await
+    const MAX_PROBE_BYTES: usize = 32 * 1024 * 1024;
+    capture(cmd, &binary.path, "yt-dlp", timeout, MAX_PROBE_BYTES)
+        .await
+        .map_err(|err| match err {
+            MediaError::InvalidToolOutput { kind: "stdout", .. } => {
+                MediaError::ProbeMetadataTooLarge
+            }
+            other => other,
+        })
 }
 
 pub(crate) async fn probe_with_runtime(
@@ -226,9 +234,13 @@ pub(crate) async fn probe_with_runtime(
             Ok(probe) => !options.playlist && !probe.is_playlist && probe.formats.is_empty(),
             Err(error) => crate::jsruntime::is_runtime_error(error),
         }
-        && runtime.enable_fallback().await
     {
-        result = probe_once(binary, url, options, runtime).await;
+        if let Err(error) = &result {
+            runtime.record_failure(error);
+        }
+        if runtime.enable_fallback().await {
+            result = probe_once(binary, url, options, runtime).await;
+        }
     }
     let missing = is_youtube_url(url) && runtime.selected().is_none();
     match result {
