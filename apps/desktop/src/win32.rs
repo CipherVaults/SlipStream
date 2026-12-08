@@ -310,6 +310,9 @@ fn raise_window(hwnd: isize, keep_visible_if_denied: bool) -> bool {
 }
 
 pub fn release_dialog_topmost(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
     let hwnd = hwnd as HWND;
     let mut process = 0;
     unsafe {

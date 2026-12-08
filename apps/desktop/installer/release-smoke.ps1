@@ -105,7 +105,7 @@ function Test-Installer([string]$Setup, [string]$Root, [switch]$Purge, [string]$
     [IO.File]::WriteAllText($unrelated, 'unrelated fixture')
     [IO.File]::WriteAllText($personal, 'personal download fixture')
     if ($PreviousSetup) {
-        Invoke-SmokeProcess $Setup "/S /UPDATE /D=$Root"
+        Invoke-SmokeProcess $Setup '/S /UPDATE'
         if ([IO.File]::ReadAllText($privateData) -cne '{}' -or
             [IO.File]::ReadAllText($personal) -cne 'personal download fixture') {
             throw 'The installed upgrade did not preserve settings and existing downloads.'
@@ -149,19 +149,21 @@ try {
     [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
     $assets = (Resolve-Path -LiteralPath $AssetDirectory).Path
     $portable = Join-Path $scratch 'portable package'
+    $portableZip = Join-Path $assets "SlipStream-$Version-windows-x64-portable.zip"
+    Expand-Archive -LiteralPath $portableZip -DestinationPath $portable
+    if (-not [IO.File]::Exists((Join-Path $portable 'portable.flag'))) { throw 'Portable marker is missing.' }
+    Assert-Bundle $portable
+    Write-Output 'PASS packaged_portable_zip'
     if ($TestUpgrade) {
+        $portable = Join-Path $scratch 'portable upgrade'
         $previousPortable = Save-PreviousAsset 'SlipStream-4.0.2-windows-x64-portable.zip' '139d6e3f696e6d10440640d8582521c1a6bc6f46693dded3645243a2796145dd'
         Expand-Archive -LiteralPath $previousPortable -DestinationPath $portable
         $portableData = Join-Path $portable 'SlipStreamData'
         [IO.Directory]::CreateDirectory($portableData) | Out-Null
         $portableSettings = Join-Path $portableData 'settings.json'
         [IO.File]::WriteAllText($portableSettings, '{"theme":"dark"}')
-    }
-    Expand-Archive -LiteralPath (Join-Path $assets "SlipStream-$Version-windows-x64-portable.zip") -DestinationPath $portable -Force
-    if (-not [IO.File]::Exists((Join-Path $portable 'portable.flag'))) { throw 'Portable marker is missing.' }
-    Assert-Bundle $portable
-    Write-Output 'PASS packaged_portable_zip'
-    if ($TestUpgrade) {
+        Expand-Archive -LiteralPath $portableZip -DestinationPath $portable -Force
+        Assert-Bundle $portable
         if ([IO.File]::ReadAllText($portableSettings) -cne '{"theme":"dark"}') {
             throw 'The portable upgrade did not preserve its settings.'
         }
@@ -174,13 +176,14 @@ try {
             throw 'Installer smoke requires a disposable GitHub-hosted Windows runner. Use -PortableOnly for local validation.'
         }
         $setup = Join-Path $assets "SlipStream_${Version}_x64-setup.exe"
-        $previousSetup = if ($TestUpgrade) {
-            Save-PreviousAsset 'SlipStream_4.0.2_x64-setup.exe' '2e3f1cf6d45e6e4a6e421a1f4109928a177003c70e9923053d1383d6ed2c81de'
-        } else { $null }
-        Test-Installer $setup (Join-Path $scratch "standard O'Brien [test]") -PreviousSetup $previousSetup
+        Test-Installer $setup (Join-Path $scratch "standard O'Brien [test]")
         Write-Output 'PASS silent_installer_standard_uninstall'
         Test-Installer $setup (Join-Path $scratch "purge O'Brien [test]") -Purge
         Write-Output 'PASS silent_installer_complete_removal'
+        if ($TestUpgrade) {
+            $previousSetup = Save-PreviousAsset 'SlipStream_4.0.2_x64-setup.exe' '2e3f1cf6d45e6e4a6e421a1f4109928a177003c70e9923053d1383d6ed2c81de'
+            Test-Installer $setup (Join-Path $scratch "upgrade O'Brien [test]") -PreviousSetup $previousSetup
+        }
     }
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
