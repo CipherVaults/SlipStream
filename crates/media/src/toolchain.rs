@@ -552,7 +552,8 @@ async fn inspect_binary(
     let sha256 = verify_sha256(tool.name, path, expected_sha256).await?;
     let mut cmd = command(path, tool.name);
     cmd.arg(tool.version_flag);
-    let output = capture(cmd, path, tool.name, Duration::from_secs(8), 64 * 1024).await?;
+    // Cold-starting a bundled executable can take longer while Windows scans it.
+    let output = capture(cmd, path, tool.name, Duration::from_secs(20), 64 * 1024).await?;
     let version = String::from_utf8_lossy(&output)
         .lines()
         .map(str::trim)
