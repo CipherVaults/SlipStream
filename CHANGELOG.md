@@ -2,6 +2,39 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.2.0] - 2026-12-16
+
+### Added
+
+- **HTTP Engine (`crates/engine`, `crates/protocol`):**
+  - Added simultaneous multi-mirror striped downloading with ETag-free head and tail byte-range CDN verification.
+  - Added live connection-count adjustment (`1–32`) on active HTTP transfers.
+  - Added an SSRF-safe WeTransfer link resolver and upgraded the MediaFire resolver to use the MediaFire API.
+- **Media & Video (`crates/media`):**
+  - Added a native fast Rust DASH (`.mpd`) manifest reader.
+  - Added validated Netscape `cookies.txt` file import for authenticated media extraction.
+  - Added preview-while-downloading readiness with sequential head priority.
+  - Added Windows metered-connection deferral for automatic background helper updates.
+- **BitTorrent (`crates/torrent`, `crates/protocol`):**
+  - Added per-file and per-folder download priorities (`Skip`, `Normal`, `High`, `Maximum`).
+  - Added live file and folder renaming inside running torrents with atomic ownership updates.
+  - Added manual peer management (Add/Ban peers by `IP:port` plus magnet `x.pe` peer hints).
+  - Added a seed-count stop cap (`max_other_seeds`), BEP 19 `url-list` web-seed parsing and verification, and **Save `.torrent` file as**.
+- **Desktop UX & Recovery (`apps/desktop`):**
+  - Changed file deletion to move items to the Windows Recycle Bin by default, with an explicit permanent-delete option.
+  - Added compact always-on-top **Mini Mode** and a persistent **Statistics** dialog backed by SQLite.
+  - Added portable unfinished transfer packages (`.sspart`), full download list backup/restore, and granular settings import.
+  - Added an **Exit when done** 10-second cancelable countdown, `MB/s` ↔ `Mbit/s` speed unit toggle, dimming and cleanup of missing completed files, drag-and-drop `.url` shortcut support, and startup health self-check with network diagnostics.
+- **Browser Extension (`extensions/browser`):**
+  - Added session-scoped **"Pause on this site (until browser closes)"**.
+  - Added a best-quality label on the floating media pill and **Video-only (no audio)** adaptive format entries.
+
+### Fixed
+
+- **Installer & Antivirus Compatibility:** Eliminated runtime PowerShell `Add-Type` / `%TEMP%\*.dll` compilation in installer maintenance and replaced it with native signed Windows CIM/WMI `Win32_Process` lookup, resolving antivirus false positives that blocked setup and uninstall while preserving strict owned-executable and path-safety checks.
+- **Queues:** Fixed stale `incomplete_queues` state suppressing `PostQueueAction` execution when a queue finishes.
+- **Desktop UI:** Allowed submitting direct-HTTP downloads while URL probing is still running, hid media-only options in direct-HTTP mode, and opened the **Download Complete** dialog for completed torrents.
+
 ## [4.1.0] - 2026-12-08
 
 ### Fixed
