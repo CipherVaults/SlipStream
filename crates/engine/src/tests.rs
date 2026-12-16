@@ -2976,3 +2976,592 @@ async fn pause_resume_and_remove_queue_persist_and_reassign_transfers() {
     assert!(!reopened.queue_configs().iter().any(|q| q.id == "custom"));
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn v42_multi_mirror_striped_download_isolates_credentials() {
+    let data = payload(1024 * KIB, 81);
+    let primary_data = Arc::clone(&data);
+    let mirror_data = Arc::clone(&data);
+    let primary = Server::new(move |req| {
+        Reply::resource(req, &primary_data, "\"same-v42\"").with_delay(Duration::from_millis(4))
+    })
+    .await;
+    let mirror = Server::new(move |req| {
+        Reply::resource(req, &mirror_data, "\"same-v42\"").with_delay(Duration::from_millis(4))
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let mut req = request(primary.url("/striped.bin"), Some("striped.bin"), 4);
+    req.mirror_urls = vec![mirror.url("/striped.bin")];
+    req.headers
+        .insert("Authorization".into(), "Bearer primary-secret".into());
+    req.headers
+        .insert("Cookie".into(), "sid=primary-only".into());
+    req.headers.insert("X-Api-Key".into(), "primary-key".into());
+    req.expected_sha256 = Some(hex::encode(Sha256::digest(&*data)));
+
+    let id = engine.add_http_download(req).await.unwrap();
+    let done = completed(&engine, &id).await;
+    assert_eq!(done.sha256_verified, Some(true));
+    dir.assert_output("striped.bin", &data).await;
+
+    let primary_gets = primary
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.header("Range").is_some())
+        .count();
+    let mirror_reqs = mirror.requests();
+    let mirror_gets = mirror_reqs
+        .iter()
+        .filter(|r| r.method == "GET" && r.header("Range").is_some())
+        .count();
+    assert!(primary_gets > 0, "expected primary to serve striped ranges");
+    assert!(mirror_gets > 0, "expected mirror to serve striped ranges");
+    assert!(
+        mirror_reqs.iter().all(|r| {
+            ["Authorization", "Cookie", "X-Api-Key"]
+                .into_iter()
+                .all(|name| r.header(name).is_none())
+        }),
+        "primary credentials must never be sent to a different mirror origin"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v42_multi_mirror_demotes_failing_mirror_and_completes_via_primary() {
+    let data = payload(1024 * KIB, 82);
+    let primary_data = Arc::clone(&data);
+    let mirror_data = Arc::clone(&data);
+    let mirror_get_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits_clone = Arc::clone(&mirror_get_hits);
+
+    let primary = Server::new(move |req| {
+        Reply::resource(req, &primary_data, "\"demote-v42\"").with_delay(Duration::from_millis(2))
+    })
+    .await;
+    let mirror = Server::new(move |req| {
+        if req.method == "GET" && req.header("Range").is_some() {
+            let hit = mirror_hits_clone.fetch_add(1, Ordering::SeqCst);
+            if hit >= 1 {
+                return Reply::empty("503 Service Unavailable");
+            }
+        }
+        Reply::resource(req, &mirror_data, "\"demote-v42\"")
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let mut req = request(primary.url("/demote.bin"), Some("demote.bin"), 4);
+    req.mirror_urls = vec![mirror.url("/demote.bin")];
+    req.expected_sha256 = Some(hex::encode(Sha256::digest(&*data)));
+
+    let id = engine.add_http_download(req).await.unwrap();
+    let done = completed(&engine, &id).await;
+    assert_eq!(done.sha256_verified, Some(true));
+    dir.assert_output("demote.bin", &data).await;
+    assert!(mirror_get_hits.load(Ordering::SeqCst) >= 1);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v42_cdn_byte_compare_without_etag_accepts_matching_and_rejects_mismatched_mirrors() {
+    let data = payload(1024 * KIB, 83);
+    let mut corrupted_vec = (*data).clone();
+    let last_idx = corrupted_vec.len() - 1;
+    corrupted_vec[last_idx] ^= 0xFF;
+    let corrupted = Arc::new(corrupted_vec);
+
+    let primary_data = Arc::clone(&data);
+    let matching_data = Arc::clone(&data);
+    let mismatched_data = Arc::clone(&corrupted);
+
+    let primary = Server::new(move |req| {
+        let mut reply =
+            Reply::resource(req, &primary_data, "\"unused\"").with_delay(Duration::from_millis(3));
+        reply.headers.retain(|(name, _)| *name != "ETag");
+        reply
+    })
+    .await;
+    let matching_mirror = Server::new(move |req| {
+        let mut reply = Reply::resource(req, &matching_data, "\"cdn-different-etag\"")
+            .with_delay(Duration::from_millis(3));
+        reply.headers.retain(|(name, _)| *name != "ETag");
+        reply
+    })
+    .await;
+    let mismatched_mirror =
+        Server::new(move |req| Reply::resource(req, &mismatched_data, "\"cdn-bad-etag\"")).await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let mut req = request(primary.url("/cdn.bin"), Some("cdn.bin"), 4);
+    req.mirror_urls = vec![
+        matching_mirror.url("/cdn.bin"),
+        mismatched_mirror.url("/cdn.bin"),
+    ];
+    req.expected_sha256 = Some(hex::encode(Sha256::digest(&*data)));
+
+    let id = engine.add_http_download(req).await.unwrap();
+    let done = completed(&engine, &id).await;
+    assert_eq!(done.sha256_verified, Some(true));
+    dir.assert_output("cdn.bin", &data).await;
+
+    let matching_large_ranges = matching_mirror
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.method == "GET"
+                && r.header("Range").is_some_and(|range| {
+                    range != "bytes=0-4095" && !range.starts_with("bytes=1044480-")
+                })
+        })
+        .count();
+    let mismatched_large_ranges = mismatched_mirror
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.method == "GET"
+                && r.header("Range").is_some_and(|range| {
+                    range != "bytes=0-4095" && !range.starts_with("bytes=1044480-")
+                })
+        })
+        .count();
+    assert!(
+        matching_large_ranges > 0,
+        "matching mirror without ETag should be verified via byte-compare and striped from"
+    );
+    assert_eq!(
+        mismatched_large_ranges, 0,
+        "mismatched mirror must be rejected by byte-compare and never striped from"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn v42_mirror_pool_health_and_sample_ranges_unit() {
+    use crate::http::{Source, Validators};
+    use crate::mirrors::{sample_ranges, MirrorPool, VerifiedMirror, SAMPLE_WINDOW_BYTES};
+
+    assert_eq!(sample_ranges(0), None);
+    assert_eq!(sample_ranges(100), Some(((0, 99), None)));
+    assert_eq!(
+        sample_ranges(SAMPLE_WINDOW_BYTES),
+        Some(((0, SAMPLE_WINDOW_BYTES - 1), None))
+    );
+    assert_eq!(
+        sample_ranges(SAMPLE_WINDOW_BYTES + 10),
+        Some((
+            (0, SAMPLE_WINDOW_BYTES - 1),
+            Some((SAMPLE_WINDOW_BYTES, SAMPLE_WINDOW_BYTES + 9))
+        ))
+    );
+    assert_eq!(
+        sample_ranges(100_000),
+        Some(((0, 4095), Some((95_904, 99_999))))
+    );
+
+    let primary = Source::new(
+        "https://primary.example/file.bin",
+        &HashMap::new(),
+        None,
+        false,
+    )
+    .unwrap();
+    let mirror = Source::new(
+        "https://mirror.example/file.bin",
+        &HashMap::new(),
+        None,
+        false,
+    )
+    .unwrap();
+    let pool = MirrorPool::new(primary, Validators::default());
+    pool.add_verified(VerifiedMirror {
+        source: mirror,
+        validators: Validators::default(),
+    });
+    assert!(pool.has_other_healthy(0));
+
+    let lease_a = pool.acquire(None);
+    let lease_b = pool.acquire(None);
+    assert_ne!(lease_a.index, lease_b.index);
+    let snap = pool.health_snapshot();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].active_workers, 1);
+    assert_eq!(snap[1].active_workers, 1);
+    drop(lease_a);
+    drop(lease_b);
+
+    pool.record_failure(1, true);
+    let snap = pool.health_snapshot();
+    assert!(snap[1].disabled);
+    assert!(!pool.has_other_healthy(0));
+    let lease_after = pool.acquire(None);
+    assert_eq!(lease_after.index, 0);
+}
+
+#[tokio::test]
+async fn v42_live_connection_count_increase_and_decrease_preserves_integrity() {
+    let data = payload(2 * 1024 * KIB, 84);
+    let source = Arc::clone(&data);
+    let server = Server::new(move |req| {
+        Reply::resource(req, &source, "\"live-conn\"").with_delay(Duration::from_millis(8))
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+
+    // Clamping & NotFound checks
+    assert!(matches!(
+        engine.set_transfer_connections("missing-id", 4),
+        Err(EngineError::NotFound(_))
+    ));
+    let mut paused_req = request(server.url("/clamp.bin"), Some("clamp.bin"), 4);
+    paused_req.start_paused = true;
+    let paused_id = engine.add_http_download(paused_req).await.unwrap();
+    assert_eq!(engine.set_transfer_connections(&paused_id, 0).unwrap(), 1);
+    assert_eq!(engine.set_transfer_connections(&paused_id, 99).unwrap(), 32);
+
+    // Live increase: 1 -> 4
+    let mut events = engine.subscribe_events();
+    let mut inc_req = request(server.url("/inc.bin"), Some("inc.bin"), 1);
+    inc_req.expected_sha256 = Some(hex::encode(Sha256::digest(&*data)));
+    let inc_id = engine.add_http_download(inc_req).await.unwrap();
+    wait_for(&engine, &inc_id, |s| {
+        s.status == TransferStatus::Active && s.active_connections == 1
+    })
+    .await;
+    assert_eq!(engine.set_transfer_connections(&inc_id, 4).unwrap(), 4);
+    wait_for(&engine, &inc_id, |s| {
+        s.active_connections >= 2 || s.status == TransferStatus::Completed
+    })
+    .await;
+    let done_inc = completed(&engine, &inc_id).await;
+    assert_eq!(done_inc.sha256_verified, Some(true));
+    assert!(done_inc.segments.len() >= 2);
+    dir.assert_output("inc.bin", &data).await;
+
+    let mut saw_split = false;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, EngineEvent::SegmentSplit { transfer_id, .. } if transfer_id == inc_id) {
+            saw_split = true;
+            break;
+        }
+    }
+    assert!(
+        saw_split,
+        "increasing live connections should emit SegmentSplit"
+    );
+
+    // Live decrease: 4 -> 1
+    let mut dec_req = request(server.url("/dec.bin"), Some("dec.bin"), 4);
+    dec_req.expected_sha256 = Some(hex::encode(Sha256::digest(&*data)));
+    let dec_id = engine.add_http_download(dec_req).await.unwrap();
+    wait_for(&engine, &dec_id, |s| {
+        s.status == TransferStatus::Active && s.active_connections >= 3
+    })
+    .await;
+    assert_eq!(engine.set_transfer_connections(&dec_id, 1).unwrap(), 1);
+    wait_for(&engine, &dec_id, |s| {
+        (s.status == TransferStatus::Active && s.active_connections == 1)
+            || s.status == TransferStatus::Completed
+    })
+    .await;
+    let done_dec = completed(&engine, &dec_id).await;
+    assert_eq!(done_dec.sha256_verified, Some(true));
+    dir.assert_output("dec.bin", &data).await;
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v42_wetransfer_url_classification_and_api_resolution_fixture() {
+    use crate::http::{FetchProfile, Http, RequestMethod, Source};
+    use crate::sites::wetransfer;
+    use crate::sites::SiteRefusal;
+
+    assert!(wetransfer::handles(
+        &Url::parse("https://we.tl/t-AbCdEf1234").unwrap()
+    ));
+    assert!(wetransfer::handles(
+        &Url::parse("https://wetransfer.com/downloads/abc123def456/99887766").unwrap()
+    ));
+    assert!(wetransfer::handles(
+        &Url::parse("https://www.wetransfer.com/downloads/abc123/rcpt99/99887766").unwrap()
+    ));
+    assert!(!wetransfer::handles(
+        &Url::parse("https://example.com/downloads/a/b").unwrap()
+    ));
+
+    let share = wetransfer::parse_share_url(
+        &Url::parse("https://wetransfer.com/downloads/tr01/rcpt02/hash03").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(share.transfer_id, "tr01");
+    assert_eq!(share.recipient_id.as_deref(), Some("rcpt02"));
+    assert_eq!(share.security_hash, "hash03");
+
+    let csrf = wetransfer::extract_csrf_token(
+        r#"<html><head><meta name="csrf-token" content="csrf-xyz-789"></head></html>"#,
+    );
+    assert_eq!(csrf.as_deref(), Some("csrf-xyz-789"));
+
+    let base = Url::parse("https://wetransfer.com/downloads/tr01/hash03").unwrap();
+    assert!(matches!(
+        wetransfer::parse_download_api_response(&base, br#"{"message":"Transfer expired"}"#, false),
+        Err(EngineError::Site(SiteRefusal::WeTransferExpired))
+    ));
+    assert!(matches!(
+        wetransfer::parse_download_api_response(
+            &base,
+            br#"{"message":"Transfer requires a password"}"#,
+            false
+        ),
+        Err(EngineError::Site(SiteRefusal::WeTransferPasswordRequired))
+    ));
+    assert!(matches!(
+        wetransfer::parse_download_api_response(
+            &base,
+            br#"{"direct_link":"http://127.0.0.1/private.zip"}"#,
+            false
+        ),
+        Err(EngineError::BlockedAddress(_))
+    ));
+
+    // Loopback integration fixture for wetransfer::resolve_transfer
+    let file_bytes = payload(16 * KIB, 91);
+    let file_clone = Arc::clone(&file_bytes);
+    let saw_csrf = Arc::new(AtomicBool::new(false));
+    let saw_csrf_clone = Arc::clone(&saw_csrf);
+    let server = Server::new(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/downloads/tr99/hash99") => {
+            let html = r#"<html><head><meta name="csrf-token" content="wt-token-42"></head><body>Ready</body></html>"#;
+            let bytes = Arc::new(html.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            reply
+        }
+        ("POST", "/api/v4/transfers/tr99/download") => {
+            if req.header("x-csrf-token") == Some("wt-token-42") {
+                saw_csrf_clone.store(true, Ordering::SeqCst);
+            }
+            let json = r#"{"direct_link":"/cdn/archive.zip"}"#;
+            let bytes = Arc::new(json.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "application/json".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            reply
+        }
+        ("GET" | "HEAD", "/cdn/archive.zip") => Reply::resource(req, &file_clone, "\"wt-zip\""),
+        _ => Reply::empty("404 Not Found"),
+    })
+    .await;
+
+    let http = Http::new(true, Duration::from_secs(5), &EngineProxyConfig::default()).unwrap();
+    let page_source = Source::new(
+        &server.url("/downloads/tr99/hash99"),
+        &HashMap::new(),
+        None,
+        true,
+    )
+    .unwrap();
+    let page = http
+        .request(
+            &page_source,
+            FetchProfile::default(),
+            RequestMethod::Get,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let html = r#"<html><head><meta name="csrf-token" content="wt-token-42"></head><body>Ready</body></html>"#;
+    let resolved = wetransfer::resolve_transfer(
+        &http,
+        &page_source,
+        &page,
+        Some(html),
+        FetchProfile::default(),
+    )
+    .await
+    .unwrap();
+    assert!(saw_csrf.load(Ordering::SeqCst));
+    assert_eq!(resolved.url.as_str(), server.url("/cdn/archive.zip"));
+    let downloaded = http
+        .request(
+            &resolved,
+            FetchProfile::default(),
+            RequestMethod::Get,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.as_ref(), file_bytes.as_slice());
+}
+
+#[tokio::test]
+async fn v42_mediafire_api_resolver_preferred_and_html_fallback_fixture() {
+    use crate::http::{FetchProfile, Http, Source};
+    use crate::sites::mediafire;
+    use crate::sites::SiteRefusal;
+
+    let mf_url =
+        Url::parse("https://www.mediafire.com/file/abc123456789/release.zip/file").unwrap();
+    assert!(mediafire::handles(&mf_url));
+    assert_eq!(
+        mediafire::extract_quick_key(&mf_url).as_deref(),
+        Some("abc123456789")
+    );
+    let api_url = mediafire::api_links_url(&mf_url, "abc123456789").unwrap();
+    assert_eq!(
+        api_url.as_str(),
+        "https://www.mediafire.com/api/1.5/file/get_links.php?quick_key=abc123456789&link_type=direct_download&response_format=json"
+    );
+
+    let ok_json = br#"{"response":{"result":"Success","links":[{"direct_download":"https://download1234.mediafire.com/tok/abc123456789/release.zip"}]}}"#;
+    let resolved = mediafire::parse_api_response(&mf_url, ok_json, false).unwrap();
+    assert_eq!(
+        resolved.unwrap().as_str(),
+        "https://download1234.mediafire.com/tok/abc123456789/release.zip"
+    );
+
+    let err_json =
+        br#"{"response":{"result":"Error","error":110,"message":"Unknown or invalid QuickKey"}}"#;
+    assert_eq!(
+        mediafire::parse_api_response(&mf_url, err_json, false),
+        Err(SiteRefusal::MediaFireUnavailable)
+    );
+
+    let evil_json = br#"{"response":{"result":"Success","links":[{"direct_download":"https://evil.example/payload.exe"}]}}"#;
+    assert_eq!(
+        mediafire::parse_api_response(&mf_url, evil_json, false),
+        Ok(None)
+    );
+
+    let ssrf_json = br#"{"response":{"result":"Success","links":[{"direct_download":"http://127.0.0.1/secret"}]}}"#;
+    assert_eq!(
+        mediafire::parse_api_response(&mf_url, ssrf_json, false),
+        Ok(None)
+    );
+
+    // Loopback fixture 1: API succeeds and returns direct_download
+    let api_server = Server::new(|req| {
+        if req.path.starts_with("/api/1.5/file/get_links.php") {
+            let host = req.header("Host").unwrap_or("127.0.0.1");
+            let json = format!(
+                r#"{{"response":{{"result":"Success","links":[{{"direct_download":"http://{host}/direct/file.bin"}}]}}}}"#
+            );
+            let bytes = Arc::new(json.into_bytes());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "application/json".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        Reply::empty("404 Not Found")
+    })
+    .await;
+    let http = Http::new(true, Duration::from_secs(5), &EngineProxyConfig::default()).unwrap();
+    let api_source = Source::new(
+        &api_server.url("/file/mfkey12345/archive.zip/file"),
+        &HashMap::new(),
+        None,
+        true,
+    )
+    .unwrap();
+    let api_direct = mediafire::resolve_via_api(&http, &api_source, FetchProfile::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        api_direct.as_ref().map(Url::as_str),
+        Some(api_server.url("/direct/file.bin").as_str())
+    );
+
+    // Loopback fixture 2: API fails with 500 -> returns Ok(None) so HTML fallback runs
+    let fallback_server = Server::new(|_| Reply::empty("500 Internal Server Error")).await;
+    let fallback_source = Source::new(
+        &fallback_server.url("/file/mfkey12345/archive.zip/file"),
+        &HashMap::new(),
+        None,
+        true,
+    )
+    .unwrap();
+    let fallback_api = mediafire::resolve_via_api(&http, &fallback_source, FetchProfile::default())
+        .await
+        .unwrap();
+    assert_eq!(fallback_api, None);
+    let html_action = mediafire::download_link(
+        &mf_url,
+        r#"<a id="downloadButton" href="https://download999.mediafire.com/tok/release.zip">Download</a>"#,
+    )
+    .unwrap();
+    assert!(html_action.is_some());
+}
+
+#[tokio::test]
+async fn v42_canceled_paused_transfer_does_not_suppress_future_post_queue_action() {
+    let data = payload(64 * KIB, 92);
+    let source = Arc::clone(&data);
+    let server = Server::new(move |req| Reply::resource(req, &source, "\"q-drain\"")).await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    engine
+        .set_queue_config(QueueConfig {
+            id: "batch".into(),
+            max_concurrent_downloads: 1,
+            post_action: PostQueueAction::Sleep,
+            paused: false,
+            speed_limit_bps: None,
+        })
+        .await
+        .unwrap();
+
+    // Add a paused transfer to an unarmed queue, then cancel it.
+    let mut paused_req = request(server.url("/paused.bin"), Some("paused.bin"), 1);
+    paused_req.queue_id = Some("batch".into());
+    paused_req.start_paused = true;
+    let paused_id = engine.add_http_download(paused_req).await.unwrap();
+    engine.cancel_transfer(&paused_id).await.unwrap();
+
+    // Now run a completely successful batch in the same queue: PostQueueAction::Sleep must fire!
+    let mut events = engine.subscribe_events();
+    let mut ok_req = request(server.url("/ok.bin"), Some("ok.bin"), 1);
+    ok_req.queue_id = Some("batch".into());
+    let ok_id = engine.add_http_download(ok_req).await.unwrap();
+    completed(&engine, &ok_id).await;
+
+    let drained_action = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::QueueDrained { queue_id, action }) = events.recv().await {
+                if queue_id == "batch" {
+                    return action;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected QueueDrained event for batch queue");
+    assert_eq!(drained_action, PostQueueAction::Sleep);
+    engine.shutdown().await.unwrap();
+}

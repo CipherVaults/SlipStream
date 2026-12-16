@@ -1,6 +1,7 @@
 pub mod form;
 pub mod gdrive;
 pub mod mediafire;
+pub mod wetransfer;
 
 use crate::http::{
     full_metadata, is_html, request_error, status_error, ContentCoding, FetchProfile, Http,
@@ -26,6 +27,12 @@ pub enum SiteRefusal {
     DriveAccessDenied,
     #[error("MediaFire file is invalid or has been removed")]
     MediaFireUnavailable,
+    #[error("WeTransfer link has expired")]
+    WeTransferExpired,
+    #[error("WeTransfer file is invalid or unavailable")]
+    WeTransferUnavailable,
+    #[error("WeTransfer transfer requires a password")]
+    WeTransferPasswordRequired,
 }
 
 pub(crate) struct ResolvedProbe {
@@ -36,7 +43,9 @@ pub(crate) struct ResolvedProbe {
 }
 
 pub(crate) fn known_site(source: &Source) -> bool {
-    gdrive::handles(&source.url) || mediafire::handles(&source.url)
+    gdrive::handles(&source.url)
+        || mediafire::handles(&source.url)
+        || wetransfer::handles(&source.url)
 }
 
 pub(crate) async fn probe(
@@ -67,6 +76,7 @@ async fn resolve(
 ) -> Result<ResolvedProbe> {
     let drive = gdrive::handles(&seed.url);
     let mediafire = mediafire::handles(&seed.url);
+    let wetransfer = wetransfer::handles(&seed.url);
     let mapped = gdrive::download_url(&seed.url);
     let suggested_filename = mapped.as_ref().and_then(|mapped| mapped.filename.clone());
     let mut source = match mapped {
@@ -74,6 +84,16 @@ async fn resolve(
         None => seed.clone(),
     };
     let mut resolved = source.url != seed.url;
+    if mediafire {
+        match mediafire::resolve_via_api(http, &source, profile).await {
+            Ok(Some(direct)) => {
+                source = source.for_isolated_mirror(direct.as_str(), http.allow_loopback)?;
+                resolved = true;
+            }
+            Err(EngineError::Site(refusal)) => return Err(refusal.into()),
+            Ok(None) | Err(_) => {}
+        }
+    }
     let mut metadata = None;
     let mut response = None;
     for step in 0..=MAX_PAGE_ACTIONS {
@@ -99,12 +119,24 @@ async fn resolve(
         let provider_page = drive
             && (gdrive::handles(page.url())
                 || page.url().host_str() == Some("accounts.google.com"))
-            || mediafire && mediafire::is_host(page.url());
+            || mediafire && mediafire::is_host(page.url())
+            || wetransfer && wetransfer::is_host(page.url());
         let (prefix, html) = if is_html(&page) {
             inspect_page(&mut page).await?
         } else {
             (Vec::new(), None)
         };
+        if wetransfer && wetransfer::is_host(page.url()) {
+            if step == MAX_PAGE_ACTIONS {
+                return Err(EngineError::InvalidResponse("too many download page steps"));
+            }
+            source = wetransfer::resolve_transfer(http, &source, &page, html.as_deref(), profile)
+                .await?;
+            drop(page);
+            metadata = None;
+            resolved = true;
+            continue;
+        }
         let mut action = None;
         if let Some(html) = html.as_deref() {
             if drive && provider_page {

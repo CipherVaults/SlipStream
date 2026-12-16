@@ -401,6 +401,17 @@ impl Source {
         })
     }
 
+    /// Build a mirror source with strict per-origin credential and cookie isolation.
+    /// When the mirror origin differs from the primary origin, all non-safe headers
+    /// and browser cookies are stripped so primary credentials never leak cross-origin.
+    pub(crate) fn for_isolated_mirror(&self, raw: &str, allow_loopback: bool) -> Result<Self> {
+        let mut source = self.for_mirror(raw, allow_loopback)?;
+        if source.url.origin() != self.url.origin() {
+            source.browser_cookies = Arc::default();
+        }
+        Ok(source)
+    }
+
     pub(crate) fn new(
         raw_url: &str,
         headers: &HashMap<String, String>,
@@ -580,6 +591,7 @@ pub(crate) enum RequestMethod<'a> {
     Head,
     Get,
     Form(&'a str),
+    Json(&'a str),
 }
 
 impl Http {
@@ -773,7 +785,7 @@ impl Http {
                     "missing or invalid redirect location",
                 ))?;
             let next = validate_redirect_target(&url, location, self.allow_loopback)?;
-            if matches!(method, RequestMethod::Form(_)) {
+            if matches!(method, RequestMethod::Form(_) | RequestMethod::Json(_)) {
                 if matches!(
                     response.status(),
                     StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
@@ -816,19 +828,28 @@ impl Http {
             let actual_method = match method {
                 RequestMethod::Head => Method::HEAD,
                 RequestMethod::Get => Method::GET,
-                RequestMethod::Form(_) => Method::POST,
+                RequestMethod::Form(_) | RequestMethod::Json(_) => Method::POST,
             };
             let mut wire_headers = mode.headers(headers, url);
-            if matches!(method, RequestMethod::Form(_)) {
+            if matches!(method, RequestMethod::Form(_) | RequestMethod::Json(_)) {
                 wire_headers.remove(CONTENT_TYPE);
             }
             let mut request = client
                 .request(actual_method, url.clone())
                 .headers(wire_headers);
-            if let RequestMethod::Form(body) = method {
-                request = request
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(body.to_owned());
+            match method {
+                RequestMethod::Form(body) => {
+                    request = request
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(body.to_owned());
+                }
+                RequestMethod::Json(body) => {
+                    request = request
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "application/json")
+                        .body(body.to_owned());
+                }
+                RequestMethod::Head | RequestMethod::Get => {}
             }
             let response = request.send().await.map_err(request_error)?;
             if !browserlike::is_refusal(&response) {
@@ -839,7 +860,9 @@ impl Http {
                 return Ok(response);
             }
             // A POST is counted and retried by the resolver to bound duplicate submissions.
-            if index + 1 == modes.len() || matches!(method, RequestMethod::Form(_)) {
+            if index + 1 == modes.len()
+                || matches!(method, RequestMethod::Form(_) | RequestMethod::Json(_))
+            {
                 return Ok(response);
             }
             if !profile.strip_cookies {

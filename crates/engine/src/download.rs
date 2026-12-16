@@ -4,6 +4,7 @@ use crate::http::{
     ProbeMode, RestartReason, Source, Validators,
 };
 use crate::limiter::Limiter;
+use crate::mirrors::{self, MirrorLease, MirrorPool};
 use crate::output;
 use crate::sites::{self, ResolvedProbe};
 use crate::storage::{DurableProgress, Record, Segment, Segments};
@@ -41,6 +42,8 @@ struct Run<'a> {
     source_index: usize,
     expected_mirror_size: Option<u64>,
     more_sources: bool,
+    candidate_mirrors: Vec<Source>,
+    mirror_pool: Arc<MirrorPool>,
     replay: Option<Replay>,
     http: Arc<Http>,
     limiter: Arc<Limiter>,
@@ -48,6 +51,7 @@ struct Run<'a> {
     profile: Mutex<FetchProfile>,
     concurrency: Mutex<ConcurrencyState>,
     concurrency_changed: watch::Sender<()>,
+    live_connections: watch::Receiver<u8>,
     has_written: AtomicBool,
     range_fallback_tried: AtomicBool,
 }
@@ -120,6 +124,7 @@ impl Inner {
         &self,
         id: &str,
         signal: watch::Receiver<bool>,
+        live_connections: watch::Receiver<u8>,
     ) -> Result<OwnedMutexGuard<()>> {
         let (_probe_stop, probe_signal) = watch::channel(false);
         let mut stop = Stop {
@@ -162,7 +167,7 @@ impl Inner {
         {
             stop.check()?;
             let mut source = match mirror {
-                Some(url) => primary.for_mirror(url, self.config.allow_loopback)?,
+                Some(url) => primary.for_isolated_mirror(url, self.config.allow_loopback)?,
                 None => primary.clone(),
             };
             if source.url.scheme() == "https" {
@@ -171,6 +176,24 @@ impl Inner {
                     .and_then(|lookup| lookup(&source.url))
                 {
                     source.headers.insert(AUTHORIZATION, header);
+                }
+            }
+            let mut candidate_mirrors = Vec::new();
+            for candidate_url in record.mirror_urls.iter().skip(index) {
+                if let Ok(mut candidate) =
+                    primary.for_isolated_mirror(candidate_url, self.config.allow_loopback)
+                {
+                    if candidate.url != source.url {
+                        if candidate.url.scheme() == "https" {
+                            if let Some(header) = authorization
+                                .as_ref()
+                                .and_then(|lookup| lookup(&candidate.url))
+                            {
+                                candidate.headers.insert(AUTHORIZATION, header);
+                            }
+                        }
+                        candidate_mirrors.push(candidate);
+                    }
                 }
             }
             let initial_workers = worker_cap(self, &http, &source.url, record.max_connections);
@@ -186,6 +209,7 @@ impl Inner {
             } else {
                 sites::known_site(&source).then(|| source.clone())
             };
+            let mirror_pool = Arc::new(MirrorPool::new(source.clone(), record.validators.clone()));
             let run = Run {
                 engine: self,
                 id,
@@ -199,6 +223,8 @@ impl Inner {
                 source_index: index,
                 expected_mirror_size: mirror.and(record.expected_size_bytes),
                 more_sources: index < record.mirror_urls.len(),
+                candidate_mirrors,
+                mirror_pool,
                 replay: if index == 0 { replay.clone() } else { None },
                 http: Arc::clone(&http),
                 limiter: Arc::clone(&limiter),
@@ -213,6 +239,7 @@ impl Inner {
                     host: record.source_domain.clone(),
                 }),
                 concurrency_changed: watch::channel(()).0,
+                live_connections: live_connections.clone(),
                 has_written: AtomicBool::new(false),
                 range_fallback_tried: AtomicBool::new(false),
             };
@@ -481,6 +508,63 @@ impl Run<'_> {
         }
     }
 
+    async fn get_from_mirror(
+        &self,
+        lease: &MirrorLease<'_>,
+        range: Option<(u64, u64)>,
+        total: Option<u64>,
+        conditional: bool,
+    ) -> Result<GetOutcome> {
+        let use_conditional = conditional && lease.validators.if_range().is_some();
+        self.fetch(&lease.source, false, |profile| {
+            self.http.get_or_restart(
+                &lease.source,
+                profile,
+                range,
+                total,
+                &lease.validators,
+                use_conditional,
+            )
+        })
+        .await
+    }
+
+    async fn populate_mirror_pool(&self, stop: &mut Stop, plan: &Plan) -> Result<()> {
+        let Some(total) = plan.total.filter(|&total| total > 0 && plan.ranges) else {
+            return Ok(());
+        };
+        let primary_source = self.active_source.lock().await.source.clone();
+        let primary_validators = self.validators()?;
+        self.mirror_pool
+            .update_primary(primary_source.clone(), primary_validators.clone());
+        if self.candidate_mirrors.is_empty() {
+            return Ok(());
+        }
+        let profile = *self.profile.lock().unwrap();
+        let mut primary_sample = None;
+        for candidate in &self.candidate_mirrors {
+            stop.check()?;
+            let (_outcome, verified) = stop
+                .during(async {
+                    Ok(mirrors::verify_mirror_candidate(
+                        &self.http,
+                        &primary_source,
+                        &primary_validators,
+                        &mut primary_sample,
+                        candidate,
+                        profile,
+                        total,
+                    )
+                    .await)
+                })
+                .await?;
+            if let Some(verified) = verified {
+                self.mirror_pool.add_verified(verified);
+            }
+        }
+        Ok(())
+    }
+
     async fn wait_for_server(&self, stop: &mut Stop) -> Result<()> {
         loop {
             let deadline = self.concurrency.lock().unwrap().retry_at;
@@ -646,8 +730,14 @@ impl Run<'_> {
         stop: &mut Stop,
     ) -> Result<Option<RestartReason>> {
         stop.check()?;
+        self.populate_mirror_pool(stop, plan).await?;
+        let mut live_connections = self.live_connections.clone();
+        let requested_connections = *live_connections.borrow_and_update();
+        let active_url = self.active_source.lock().await.source.url.clone();
+        let live_cap = worker_cap(self.engine, &self.http, &active_url, requested_connections);
         let worker_count = {
             let mut concurrency = self.concurrency.lock().unwrap();
+            concurrency.effective_max_workers = concurrency.effective_max_workers.min(live_cap);
             let worker_count = plan.indices.len().min(concurrency.effective_max_workers);
             concurrency.active_workers = worker_count;
             concurrency.retiring_workers = 0;
@@ -700,23 +790,73 @@ impl Run<'_> {
             ));
         }
         let mut failure = None;
-        while let Some(result) = workers.next().await {
-            let retired = matches!(result, Ok(true));
-            {
-                let mut concurrency = self.concurrency.lock().unwrap();
-                concurrency.active_workers = concurrency.active_workers.saturating_sub(1);
-                if retired {
-                    concurrency.retiring_workers = concurrency.retiring_workers.saturating_sub(1);
+        let mut connections_open = true;
+        while !workers.is_empty() {
+            tokio::select! {
+                Some(result) = workers.next() => {
+                    let retired = matches!(result, Ok(true));
+                    {
+                        let mut concurrency = self.concurrency.lock().unwrap();
+                        concurrency.active_workers = concurrency.active_workers.saturating_sub(1);
+                        if retired {
+                            concurrency.retiring_workers = concurrency.retiring_workers.saturating_sub(1);
+                        }
+                    }
+                    if let Err(error) = result {
+                        if failure.is_none()
+                            || (matches!(failure, Some(EngineError::Interrupted))
+                                && !matches!(error, EngineError::Interrupted))
+                        {
+                            failure = Some(error);
+                        }
+                        group_stop.send_replace(true);
+                    }
                 }
-            }
-            if let Err(error) = result {
-                if failure.is_none()
-                    || (matches!(failure, Some(EngineError::Interrupted))
-                        && !matches!(error, EngineError::Interrupted))
-                {
-                    failure = Some(error);
+                changed = live_connections.changed(), if connections_open && failure.is_none() => {
+                    if changed.is_err() {
+                        connections_open = false;
+                        continue;
+                    }
+                    let requested = *live_connections.borrow_and_update();
+                    let active_url = self.active_source.lock().await.source.url.clone();
+                    let new_cap = worker_cap(self.engine, &self.http, &active_url, requested);
+                    let spawn_count = {
+                        let mut concurrency = self.concurrency.lock().unwrap();
+                        concurrency.effective_max_workers = new_cap;
+                        let live = concurrency
+                            .active_workers
+                            .saturating_sub(concurrency.retiring_workers);
+                        if plan.ranges && new_cap > live {
+                            new_cap - live
+                        } else {
+                            0
+                        }
+                    };
+                    if spawn_count > 0 {
+                        for _ in 0..spawn_count {
+                            let Some(next_index) = self.claim_or_split_for_new_worker(plan.ranges)? else {
+                                break;
+                            };
+                            {
+                                let mut concurrency = self.concurrency.lock().unwrap();
+                                concurrency.active_workers += 1;
+                            }
+                            workers.push(self.worker(
+                                plan,
+                                next_index,
+                                &restart,
+                                Stop {
+                                    transfer: stop.transfer.clone(),
+                                    group: group.clone(),
+                                },
+                                None,
+                                Duration::ZERO,
+                            ));
+                        }
+                    } else {
+                        self.concurrency_changed.send_replace(());
+                    }
                 }
-                group_stop.send_replace(true);
             }
         }
         if matches!(failure, Some(EngineError::RestartRequired)) {
@@ -820,7 +960,10 @@ impl Run<'_> {
         stop: &mut Stop,
         mut probe_response: Option<(Response, Vec<u8>)>,
     ) -> Result<SegmentOutcome> {
-        for retry in 0..=RETRIES {
+        let mut retry = 0_u32;
+        let mut mirror_failovers = 0_usize;
+        let mut last_failed_mirror = None;
+        loop {
             stop.check()?;
             let (range, total, validators, conditional, untouched) = {
                 let state = self.engine.lock();
@@ -842,6 +985,10 @@ impl Run<'_> {
                     whole_transfer_untouched,
                 )
             };
+            let lease = (plan.ranges && probe_response.is_none())
+                .then(|| self.mirror_pool.acquire(last_failed_mirror));
+            let using_mirror = lease.as_ref().is_some_and(|lease| !lease.is_primary);
+            let lease_index = lease.as_ref().map_or(0, |lease| lease.index);
             let result = async {
                 let (outcome, prefix) = if let Some((response, prefix)) = probe_response
                     .take()
@@ -852,13 +999,21 @@ impl Run<'_> {
                     self.wait_for_server(stop).await?;
                     let mut concurrency_changed = self.concurrency_changed.subscribe();
                     let allow_rebalance = self.active_source.lock().await.refresh_seed.is_none();
-                    let outcome = stop.during(async {
-                        tokio::select! {
-                            biased;
-                            result = self.get(range, total, &validators, conditional) => result.map(Some),
-                            _ = concurrency_changed.changed(), if allow_rebalance => Ok(None),
-                        }
-                    }).await?;
+                    let outcome = stop
+                        .during(async {
+                            tokio::select! {
+                                biased;
+                                result = async {
+                                    if let Some(lease) = lease.as_ref().filter(|lease| !lease.is_primary) {
+                                        self.get_from_mirror(lease, range, total, conditional).await
+                                    } else {
+                                        self.get(range, total, &validators, conditional).await
+                                    }
+                                } => result.map(Some),
+                                _ = concurrency_changed.changed(), if allow_rebalance => Ok(None),
+                            }
+                        })
+                        .await?;
                     let Some(outcome) = outcome else {
                         return Ok(SegmentOutcome::Rebalance);
                     };
@@ -867,15 +1022,23 @@ impl Run<'_> {
                 let response = match outcome {
                     GetOutcome::Response(response) => response,
                     GetOutcome::Restart(reason) => {
+                        if using_mirror {
+                            return Err(EngineError::RestartRequired);
+                        }
                         record_restart(restart, reason);
                         return Err(EngineError::RestartRequired);
                     }
                 };
-                if let Err(error) = self.note_response(&response, conditional) {
-                    if matches!(error, EngineError::RestartRequired) {
-                        record_restart(restart, RestartReason::RepresentationChanged);
+                if !using_mirror {
+                    if let Err(error) = self.note_response(&response, conditional) {
+                        if matches!(error, EngineError::RestartRequired) {
+                            record_restart(restart, RestartReason::RepresentationChanged);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    if let Ok(updated) = self.validators() {
+                        self.mirror_pool.update_validators(0, updated);
+                    }
                 }
                 let coding = if plan.ranges {
                     ContentCoding::Identity
@@ -892,9 +1055,41 @@ impl Run<'_> {
             }
             .await;
             let Err(error) = result else {
+                if lease.is_some() {
+                    self.mirror_pool.record_success(lease_index);
+                }
                 return result;
             };
+            drop(lease);
             stop.check()?;
+            if plan.ranges
+                && mirror_failovers < 8
+                && self.mirror_pool.has_other_healthy(lease_index)
+            {
+                let permanent = using_mirror
+                    && matches!(
+                        error,
+                        EngineError::RestartRequired
+                            | EngineError::InvalidResponse(_)
+                            | EngineError::BlockedAddress(_)
+                            | EngineError::Status {
+                                status: StatusCode::FORBIDDEN
+                                    | StatusCode::NOT_FOUND
+                                    | StatusCode::GONE
+                                    | StatusCode::PRECONDITION_FAILED,
+                                ..
+                            }
+                    );
+                if using_mirror || error.is_transient() {
+                    self.mirror_pool.record_failure(lease_index, permanent);
+                    last_failed_mirror = Some(lease_index);
+                    mirror_failovers += 1;
+                    continue;
+                }
+            }
+            if using_mirror && matches!(error, EngineError::RestartRequired) {
+                record_restart(restart, RestartReason::RepresentationChanged);
+            }
             if plan.ranges && self.retire_on_congestion(index, &error)? {
                 return Ok(SegmentOutcome::Retired);
             }
@@ -946,8 +1141,8 @@ impl Run<'_> {
             if !plan.ranges {
                 self.reset_stream(index, file, stop).await?;
             }
+            retry += 1;
         }
-        unreachable!("segment loop returns after its final attempt")
     }
 
     fn validators(&self) -> Result<Validators> {
@@ -1069,6 +1264,100 @@ impl Run<'_> {
         }
     }
 
+    fn should_retire_for_cap(&self, index: u8) -> bool {
+        let concurrency = self.concurrency.lock().unwrap();
+        let live = concurrency
+            .active_workers
+            .saturating_sub(concurrency.retiring_workers);
+        live > 1
+            && live > concurrency.effective_max_workers
+            && self
+                .engine
+                .lock()
+                .job(self.id)
+                .is_ok_and(|job| has_active_peer(&job.segments, index))
+    }
+
+    fn park_segment_for_cap(&self, index: u8) -> Result<bool> {
+        let mut concurrency = self.concurrency.lock().unwrap();
+        let live = concurrency
+            .active_workers
+            .saturating_sub(concurrency.retiring_workers);
+        if live <= 1 || live <= concurrency.effective_max_workers {
+            return Ok(false);
+        }
+        let mut state = self.engine.lock();
+        let (db, job) = state.job_mut(self.id)?;
+        if !has_active_peer(&job.segments, index) {
+            return Ok(false);
+        }
+        let current = &job.segments[&index];
+        if current.end == Some(current.cursor) {
+            return Ok(false);
+        }
+        let pending = pending_segment(current);
+        db.edit_segments(self.id, &[&pending], None)?;
+        job.segments.insert(index, pending);
+        concurrency.retiring_workers += 1;
+        Ok(true)
+    }
+
+    fn claim_or_split_for_new_worker(&self, ranges: bool) -> Result<Option<u8>> {
+        let mut state = self.engine.lock();
+        let (db, job) = state.job_mut(self.id)?;
+        if let Some(pending) = job.segments.values().find(|segment| {
+            segment.state == SegmentState::Pending && segment.end != Some(segment.cursor)
+        }) {
+            let mut active = pending.clone();
+            active.state = SegmentState::Active;
+            let next_index = active.index;
+            db.edit_segments(self.id, &[&active], None)?;
+            job.segments.insert(next_index, active);
+            return Ok(Some(next_index));
+        }
+        if !ranges {
+            return Ok(None);
+        }
+        let donor = job
+            .segments
+            .values()
+            .filter(|segment| segment.state == SegmentState::Active)
+            .filter_map(|segment| {
+                let remaining = segment.end? - segment.cursor;
+                (remaining >= SPLIT_THRESHOLD).then_some((remaining, segment))
+            })
+            .max_by_key(|(remaining, segment)| (*remaining, std::cmp::Reverse(segment.index)));
+        let Some((remaining, donor)) = donor else {
+            return Ok(None);
+        };
+        let mut lower = donor.clone();
+        let split_point = lower.cursor + remaining / 2;
+        debug_assert!(lower.reserved_end <= split_point);
+        let old_end = lower.end.replace(split_point);
+        let (next_index, merge) = free_index(&job.segments)?;
+        let upper = Segment::new(next_index, split_point, old_end, SegmentState::Active);
+        let mut changed = vec![&lower, &upper];
+        let removed = merge.as_ref().map(|(merged, removed)| {
+            changed.push(merged);
+            *removed
+        });
+        db.edit_segments(self.id, &changed, removed)?;
+        if let Some((merged, removed)) = merge {
+            job.segments.remove(&removed);
+            job.segments.insert(merged.index, merged);
+        }
+        let lower_index = lower.index;
+        job.segments.insert(lower_index, lower);
+        job.segments.insert(next_index, upper);
+        let _ = self.engine.events.send(EngineEvent::SegmentSplit {
+            transfer_id: self.id.into(),
+            lower_index,
+            upper_index: next_index,
+            split_point,
+        });
+        Ok(Some(next_index))
+    }
+
     fn reassign_segment(&self, index: u8) -> Result<(Option<u8>, bool)> {
         let retire = self.try_retire_for_cap(index);
         let mut state = self.engine.lock();
@@ -1153,9 +1442,16 @@ impl Run<'_> {
         let mut buffer = [0; WRITE_SIZE];
         let mut sample_after = Instant::now() + 2 * SLOW_SAMPLE;
         let mut slow_samples = 0;
+        let mut concurrency_changed = self.concurrency_changed.subscribe();
         loop {
             if ranges && self.remaining(index, 1)? == 0 {
                 return Ok(SegmentOutcome::Complete);
+            }
+            if ranges && self.should_retire_for_cap(index) {
+                self.checkpoint_segment(index, file, true).await?;
+                if self.park_segment_for_cap(index)? {
+                    return Ok(SegmentOutcome::Retired);
+                }
             }
             let count = stop
                 .during(async {
@@ -1182,6 +1478,14 @@ impl Run<'_> {
                         tokio::select! {
                             result = &mut read => return Ok(Some(result?)),
                             _ = tokio::time::sleep_until(sample_after) => {}
+                            Ok(()) = concurrency_changed.changed() => {
+                                if self.should_retire_for_cap(index) {
+                                    self.checkpoint_segment(index, file, true).await?;
+                                    if self.park_segment_for_cap(index)? {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
                         }
                     }
                 })

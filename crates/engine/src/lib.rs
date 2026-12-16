@@ -8,6 +8,7 @@ mod hosts;
 mod http;
 pub mod hub;
 mod limiter;
+pub mod mirrors;
 mod output;
 mod proxy;
 mod ranges;
@@ -282,6 +283,7 @@ struct RunControl {
     stop: watch::Sender<bool>,
     done: watch::Sender<Option<std::result::Result<TransferStatus, String>>>,
     desired: Option<TransferStatus>,
+    max_connections: watch::Sender<u8>,
 }
 
 pub(crate) struct Job {
@@ -300,6 +302,23 @@ impl State {
             .or_insert_with(|| Arc::new(Limiter::new(config.speed_limit_bps)));
         if limiter.rate() != config.speed_limit_bps.filter(|&rate| rate > 0) {
             limiter.set(config.speed_limit_bps);
+        }
+    }
+
+    fn arm_queue(&mut self, queue_id: String) {
+        if self.armed_queues.insert(queue_id.clone()) {
+            self.incomplete_queues.remove(&queue_id);
+        }
+    }
+
+    fn disarm_queue(&mut self, queue_id: &str) {
+        self.armed_queues.remove(queue_id);
+        self.incomplete_queues.remove(queue_id);
+    }
+
+    fn mark_queue_incomplete(&mut self, queue_id: String) {
+        if self.armed_queues.contains(&queue_id) {
+            self.incomplete_queues.insert(queue_id);
         }
     }
 
@@ -724,7 +743,7 @@ impl DownloadEngine {
         let id = record.id.clone();
         let status = record.status;
         if status == TransferStatus::Queued {
-            state.armed_queues.insert(record.queue_id.clone());
+            state.arm_queue(record.queue_id.clone());
         }
         state.jobs.insert(
             id.clone(),
@@ -929,7 +948,7 @@ impl DownloadEngine {
             .sync_queues(&queues, &removed, &updated)?;
         for id in removed {
             state.queue_limiters.remove(&id);
-            state.armed_queues.remove(&id);
+            state.disarm_queue(&id);
         }
         for config in queues.values() {
             state.update_queue_limiter(config);
@@ -938,7 +957,7 @@ impl DownloadEngine {
         for record in updated {
             let id = record.id.clone();
             if is_queued_work(record.status) {
-                state.armed_queues.insert(record.queue_id.clone());
+                state.arm_queue(record.queue_id.clone());
             }
             let job = state.jobs.get_mut(&id).unwrap();
             let changed = job.record.status != record.status;
@@ -1024,7 +1043,7 @@ impl DownloadEngine {
             self.inner.status(&id, TransferStatus::Queued);
         }
         if has_queued_work {
-            state.armed_queues.insert(queue_id.into());
+            state.arm_queue(queue_id.into());
         }
         self.inner.wake.notify_one();
         Ok(())
@@ -1091,9 +1110,9 @@ impl DownloadEngine {
         }
         state.queues.remove(queue_id);
         state.queue_limiters.remove(queue_id);
-        state.armed_queues.remove(queue_id);
+        state.disarm_queue(queue_id);
         if arm_default {
-            state.armed_queues.insert(DEFAULT_QUEUE.into());
+            state.arm_queue(DEFAULT_QUEUE.into());
         }
         self.inner.wake.notify_one();
         Ok(())
@@ -1142,7 +1161,7 @@ impl DownloadEngine {
             .save_records(&updated)?;
         for record in updated {
             if is_queued_work(record.status) {
-                state.armed_queues.insert(queue_id.into());
+                state.arm_queue(queue_id.into());
             }
             let id = record.id.clone();
             state.jobs.get_mut(&id).unwrap().record = record;
@@ -1154,7 +1173,7 @@ impl DownloadEngine {
             .map(|job| job.record.queue_id.clone())
             .collect();
         for previous in previous_queues.difference(&occupied) {
-            state.armed_queues.remove(previous);
+            state.disarm_queue(previous);
         }
         self.inner.wake.notify_one();
         Ok(count)
@@ -1195,6 +1214,25 @@ impl DownloadEngine {
         job.limiter.set(record.speed_limit_bps);
         job.record = record;
         Ok(())
+    }
+
+    /// Dynamically adjust a transfer's maximum connection count (clamped to `1..=32`).
+    /// For a running ranged download, increasing immediately permits additional segment splits,
+    /// while decreasing gracefully retires excess workers after saving durable checkpoints.
+    pub fn set_transfer_connections(&self, id: &str, max_connections: u8) -> Result<u8> {
+        let clamped = max_connections.clamp(1, 32);
+        let mut state = self.inner.lock();
+        state.open()?;
+        let (db, job) = state.job_mut(id)?;
+        let mut record = job.record.clone();
+        record.max_connections = clamped;
+        record.updated_at = Utc::now();
+        db.save_record(&record)?;
+        job.record = record;
+        if let Some(run) = state.running.get(id) {
+            run.max_connections.send_replace(clamped);
+        }
+        Ok(clamped)
     }
 
     pub async fn refresh_download_address(&self, request: RefreshDownloadUrlRequest) -> Result<()> {
@@ -1338,7 +1376,7 @@ impl DownloadEngine {
                 save_status(db, job, target, None)?;
                 if target == TransferStatus::Canceled {
                     let queue = job.record.queue_id.clone();
-                    state.incomplete_queues.insert(queue);
+                    state.mark_queue_incomplete(queue);
                 }
                 self.inner.status(id, target);
                 self.inner.wake.notify_one();
@@ -1387,7 +1425,7 @@ impl DownloadEngine {
         db.save_record(&record)?;
         let queue_id = record.queue_id.clone();
         job.record = record;
-        state.armed_queues.insert(queue_id);
+        state.arm_queue(queue_id);
         self.inner.status(id, TransferStatus::Queued);
         self.inner.wake.notify_one();
         Ok(())
@@ -1653,14 +1691,20 @@ impl Inner {
             }
             let (db, job) = state.job_mut(&id)?;
             let mut record = job.record.clone();
+            let initial_connections = record.max_connections;
             record.set_status(TransferStatus::Probing);
             db.save_record(&record)?;
             job.record = record;
             let (stop, signal) = watch::channel(false);
             let (done, _) = watch::channel(None);
+            let (max_connections_tx, max_connections_rx) = watch::channel(initial_connections);
             let engine = Arc::clone(self);
             let transfer_id = id.clone();
-            let task = runs.spawn(async move { engine.download(&transfer_id, signal).await });
+            let task = runs.spawn(async move {
+                engine
+                    .download(&transfer_id, signal, max_connections_rx)
+                    .await
+            });
             state.running.insert(
                 id.clone(),
                 RunControl {
@@ -1668,6 +1712,7 @@ impl Inner {
                     stop,
                     done,
                     desired: None,
+                    max_connections: max_connections_tx,
                 },
             );
             *occupied += 1;
@@ -1737,7 +1782,7 @@ impl Inner {
         }
         if matches!(status, TransferStatus::Canceled | TransferStatus::Failed) {
             let queue = state.jobs[&id].record.queue_id.clone();
-            state.incomplete_queues.insert(queue);
+            state.mark_queue_incomplete(queue);
         }
         self.status(&id, status);
         if state.running.is_empty() && self.telemetry.receiver_count() > 0 {
