@@ -3,8 +3,9 @@ use slipstream_protocol::{AddTorrentRequest, SegmentState, TransferKind, Transfe
 use slipstream_torrent::{
     bencode::{self, BencodeValue as V},
     build_v1_multi_file_torrent, build_v1_single_file_torrent, parse_torrent_bytes,
-    CancellationToken, TorrentAddOptions, TorrentError, TorrentManager, TorrentManagerConfig,
-    MAX_TORRENT_BYTES,
+    seeding_limit_reached, CancellationToken, FilePriority, ProtocolEncryptionMode,
+    SeedingLimitConfig, SeedingStopReason, TorrentAddOptions, TorrentError, TorrentManager,
+    TorrentManagerConfig, WebSeedClient, MAX_TORRENT_BYTES,
 };
 use std::{
     fs,
@@ -1964,5 +1965,602 @@ async fn multi_file_torrents_save_in_named_subfolders_without_colliding_and_resu
         beta_dir
     );
     assert!(!beta_dir.join("Repack Beta").exists());
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_and_folder_priorities_update_snapshots_preserve_ownership_and_persist() {
+    use std::collections::HashMap;
+
+    let dir = tempdir().unwrap();
+    let manifest = build_v1_multi_file_torrent(
+        "media-pack",
+        &[
+            ("docs/readme.txt", &vec![b'r'; PIECE][..]),
+            ("docs/guide.txt", &vec![b'g'; PIECE][..]),
+            ("video/main.mkv", &vec![b'v'; PIECE * 2][..]),
+            ("extras/bonus.bin", &vec![b'b'; PIECE][..]),
+        ],
+        PIECE as u32,
+    )
+    .unwrap();
+
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    let id = manager
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                start_paused: true,
+                file_priorities: HashMap::from([
+                    (2, FilePriority::Maximum),
+                    (3, FilePriority::Skip),
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    manager.wait_until_initialized(&id, WAIT).await.unwrap();
+
+    let files = manager.list_file_snapshots(&id).unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[0].priority, FilePriority::Normal);
+    assert!(files[0].selected);
+    assert_eq!(files[2].priority, FilePriority::Maximum);
+    assert!(files[2].selected);
+    assert_eq!(files[3].priority, FilePriority::Skip);
+    assert!(!files[3].selected);
+    assert!(!dir.path().join("media-pack/extras/bonus.bin").exists());
+
+    // Set folder priority on `docs` to High without detaching.
+    manager
+        .set_folder_priority(&id, "docs", FilePriority::High)
+        .await
+        .unwrap();
+    let files = manager.list_file_snapshots(&id).unwrap();
+    assert_eq!(files[0].priority, FilePriority::High);
+    assert_eq!(files[1].priority, FilePriority::High);
+    assert_eq!(files[2].priority, FilePriority::Maximum);
+    assert_eq!(files[3].priority, FilePriority::Skip);
+
+    // Pre-existing unrelated file at skipped path must be protected when un-skipping.
+    let skipped_path = dir.path().join("media-pack/extras/bonus.bin");
+    fs::create_dir_all(skipped_path.parent().unwrap()).unwrap();
+    fs::write(&skipped_path, b"user-owned file").unwrap();
+    assert!(matches!(
+        manager
+            .set_file_priorities(&id, HashMap::from([(3, FilePriority::Normal)]))
+            .await,
+        Err(TorrentError::ExistingFileConflict { paths }) if paths == [skipped_path.clone()]
+    ));
+    assert_eq!(fs::read(&skipped_path).unwrap(), b"user-owned file");
+
+    // Priorities persist across restart.
+    manager.shutdown().await;
+    let reopened = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    reopened.wait_until_initialized(&id, WAIT).await.unwrap();
+    let restored = reopened.list_file_snapshots(&id).unwrap();
+    assert_eq!(restored[0].priority, FilePriority::High);
+    assert_eq!(restored[1].priority, FilePriority::High);
+    assert_eq!(restored[2].priority, FilePriority::Maximum);
+    assert_eq!(restored[3].priority, FilePriority::Skip);
+    reopened.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_rename_updates_disk_ownership_handles_and_rejects_unsafe_or_colliding_paths() {
+    let dir = tempdir().unwrap();
+    let seed_dir = dir.path().join("seed");
+    let leech_dir = dir.path().join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    fs::create_dir_all(&leech_dir).unwrap();
+
+    let payload_a = vec![b'A'; PIECE + 123];
+    let payload_b = vec![b'B'; PIECE + 456];
+    let manifest = build_v1_multi_file_torrent(
+        "bundle",
+        &[
+            ("sub/alpha.bin", &payload_a[..]),
+            ("sub/beta.bin", &payload_b[..]),
+        ],
+        PIECE as u32,
+    )
+    .unwrap();
+
+    let pack_dir = seed_dir.join("bundle");
+    fs::create_dir_all(pack_dir.join("sub")).unwrap();
+    fs::write(pack_dir.join("sub/alpha.bin"), &payload_a).unwrap();
+    fs::write(pack_dir.join("sub/beta.bin"), &payload_b).unwrap();
+
+    let seeder = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: seed_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: Some(0..1),
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let seed_port = seeder.listen_port().unwrap();
+    let seed_id = seeder
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seeder.wait_until_completed(&seed_id, WAIT).await.unwrap();
+
+    // Unsafe paths, reserved device names, NTFS ADS, traversal, and collisions are all rejected.
+    for bad_target in [
+        "../escape.bin",
+        "sub\\backslash.bin",
+        "CON",
+        "sub/NUL.txt",
+        "sub/CONIN$",
+        "sub/COM¹",
+        "C:drive.bin",
+        "sub/file:stream",
+        "sub/beta.bin",
+        "sub/beta.bin/child",
+    ] {
+        assert!(
+            seeder
+                .rename_torrent_entry(&seed_id, "sub/alpha.bin", bad_target)
+                .await
+                .is_err(),
+            "expected rejection for {bad_target}"
+        );
+    }
+
+    // Live single-file rename inside running seeder.
+    seeder
+        .rename_torrent_entry(&seed_id, "sub/alpha.bin", "sub/alpha-renamed.bin")
+        .await
+        .unwrap();
+    assert!(!pack_dir.join("sub/alpha.bin").exists());
+    assert!(pack_dir.join("sub/alpha-renamed.bin").is_file());
+
+    // Live folder rename inside running seeder.
+    seeder
+        .rename_torrent_entry(&seed_id, "sub", "renamed-dir")
+        .await
+        .unwrap();
+    assert!(pack_dir.join("renamed-dir/alpha-renamed.bin").is_file());
+    assert!(pack_dir.join("renamed-dir/beta.bin").is_file());
+
+    let files = seeder.list_file_snapshots(&seed_id).unwrap();
+    assert_eq!(files[0].relative_path, "renamed-dir/alpha-renamed.bin");
+    assert_eq!(files[1].relative_path, "renamed-dir/beta.bin");
+
+    // Verify piece integrity by downloading from the live renamed seeder!
+    let leecher = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: leech_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: None,
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let leech_id = leecher
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                initial_peers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, seed_port))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    leecher.wait_until_completed(&leech_id, WAIT).await.unwrap();
+    assert_eq!(
+        fs::read(leech_dir.join("bundle/sub/alpha.bin")).unwrap(),
+        payload_a
+    );
+    assert_eq!(
+        fs::read(leech_dir.join("bundle/sub/beta.bin")).unwrap(),
+        payload_b
+    );
+
+    // Rename survives restart and preserves claims & ownership.
+    seeder.shutdown().await;
+    let reopened = TorrentManager::new(local_config(&seed_dir)).await.unwrap();
+    reopened.wait_until_completed(&seed_id, WAIT).await.unwrap();
+    let restored_files = reopened.list_file_snapshots(&seed_id).unwrap();
+    assert_eq!(
+        restored_files[0].relative_path,
+        "renamed-dir/alpha-renamed.bin"
+    );
+    assert_eq!(restored_files[1].relative_path, "renamed-dir/beta.bin");
+
+    // Colliding with another torrent's claimed path is rejected.
+    let other_manifest =
+        build_v1_single_file_torrent("claimed.bin", b"other", PIECE as u32).unwrap();
+    let other_id = reopened
+        .add_torrent_bytes(
+            &other_manifest,
+            TorrentAddOptions {
+                save_dir: Some(pack_dir.join("renamed-dir")),
+                start_paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened
+            .rename_torrent_entry(
+                &seed_id,
+                "renamed-dir/alpha-renamed.bin",
+                "renamed-dir/claimed.bin"
+            )
+            .await,
+        Err(TorrentError::InvalidState(_))
+    ));
+    reopened.remove(&other_id, true).await.unwrap();
+    reopened.shutdown().await;
+    leecher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_and_ban_peer_inject_live_peers_disconnect_banned_and_reject_private_ips() {
+    let dir = tempdir().unwrap();
+    let seed_dir = dir.path().join("seed");
+    let leech_dir = dir.path().join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    fs::create_dir_all(&leech_dir).unwrap();
+
+    let payload = vec![0x5Au8; PIECE * 2];
+    let manifest = build_v1_single_file_torrent("peer-test.bin", &payload, PIECE as u32).unwrap();
+    fs::write(seed_dir.join("peer-test.bin"), &payload).unwrap();
+
+    // Non-loopback manager rejects loopback and private IPs.
+    let strict_dir = dir.path().join("strict");
+    fs::create_dir_all(&strict_dir).unwrap();
+    let strict = TorrentManager::new(local_config(&strict_dir))
+        .await
+        .unwrap();
+    let strict_id = strict
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                start_paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for bad in [
+        "127.0.0.1:6881",
+        "192.168.1.1:6881",
+        "10.0.0.1:6881",
+        "1.1.1.1:0",
+    ] {
+        assert!(strict.add_peer(&strict_id, bad).await.is_err(), "{bad}");
+    }
+    strict.shutdown().await;
+
+    // Live loopback peer injection via add_peer + ban_peer/unban_peer.
+    let seeder = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: seed_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: Some(0..1),
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let seed_port = seeder.listen_port().unwrap();
+    let seed_id = seeder
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seeder.wait_until_completed(&seed_id, WAIT).await.unwrap();
+
+    let leecher = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: leech_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: None,
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let leech_id = leecher
+        .add_torrent_bytes(&manifest, TorrentAddOptions::default())
+        .await
+        .unwrap();
+    leecher
+        .wait_until_initialized(&leech_id, WAIT)
+        .await
+        .unwrap();
+
+    // Ban localhost first: add_peer must reject it.
+    let loopback_ip = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
+    leecher.ban_peer(loopback_ip).await.unwrap();
+    assert!(leecher.is_peer_banned(loopback_ip));
+    assert_eq!(leecher.banned_peers(), vec![loopback_ip]);
+    assert!(leecher
+        .add_peer(&leech_id, &format!("127.0.0.1:{seed_port}"))
+        .await
+        .is_err());
+
+    // Unban localhost and inject live peer: download completes!
+    assert!(leecher.unban_peer(loopback_ip).unwrap());
+    assert!(!leecher.is_peer_banned(loopback_ip));
+    let added = leecher
+        .add_peer(&leech_id, &format!("127.0.0.1:{seed_port}"))
+        .await
+        .unwrap();
+    assert_eq!(added, SocketAddr::from((Ipv4Addr::LOCALHOST, seed_port)));
+    leecher.wait_until_completed(&leech_id, WAIT).await.unwrap();
+    assert_eq!(fs::read(leech_dir.join("peer-test.bin")).unwrap(), payload);
+
+    // Banning while live disconnects immediately.
+    leecher.ban_peer(loopback_ip).await.unwrap();
+    assert!(leecher.is_peer_banned(loopback_ip));
+    seeder.shutdown().await;
+    leecher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_count_stop_cap_tracks_other_seeds_and_pauses_seeding() {
+    let dir = tempdir().unwrap();
+    let seed_dir = dir.path().join("seed");
+    let leech_dir = dir.path().join("leech");
+    fs::create_dir_all(&seed_dir).unwrap();
+    fs::create_dir_all(&leech_dir).unwrap();
+
+    let payload = vec![0x3Cu8; PIECE];
+    let manifest = build_v1_single_file_torrent("seed-cap.bin", &payload, PIECE as u32).unwrap();
+    fs::write(seed_dir.join("seed-cap.bin"), &payload).unwrap();
+
+    let seeder = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: seed_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: Some(0..1),
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let seed_port = seeder.listen_port().unwrap();
+    let seed_id = seeder
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seeder.wait_until_completed(&seed_id, WAIT).await.unwrap();
+
+    let leecher = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: leech_dir.clone(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: None,
+        allow_loopback: true,
+        max_other_seeds: Some(5),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let leech_id = leecher
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                initial_peers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, seed_port))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    leecher.wait_until_completed(&leech_id, WAIT).await.unwrap();
+
+    let report = leecher.stats(&leech_id).unwrap();
+    assert_eq!(report.max_other_seeds, Some(5));
+    assert!(report.seed_count.unwrap_or(0) >= 1);
+    assert_eq!(
+        seeding_limit_reached(
+            &report,
+            &SeedingLimitConfig {
+                max_other_seeds: Some(1),
+                ..Default::default()
+            }
+        ),
+        Some(SeedingStopReason::SeedCount)
+    );
+
+    // Lowering the per-torrent cap to 1 pauses seeding immediately.
+    leecher
+        .set_max_other_seeds(&leech_id, Some(1))
+        .await
+        .unwrap();
+    let paused_report = leecher.stats(&leech_id).unwrap();
+    assert_eq!(paused_report.max_other_seeds, Some(1));
+    assert_eq!(paused_report.snapshot.status, TransferStatus::Paused);
+
+    seeder.shutdown().await;
+    leecher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bep19_web_seed_fetches_verified_pieces_and_mse_pe_reports_honestly() {
+    let dir = tempdir().unwrap();
+
+    // ProtocolEncryptionMode::Required must fail honestly instead of silently downgrading.
+    let required_err = TorrentManager::new(TorrentManagerConfig {
+        default_save_dir: dir.path().to_owned(),
+        enable_dht: false,
+        enable_trackers: false,
+        listen_port_range: None,
+        protocol_encryption: ProtocolEncryptionMode::Required,
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(required_err, Err(TorrentError::Unsupported(_))));
+
+    // Enabled mode initializes cleanly and reports exact transport support honestly.
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    assert_eq!(
+        manager.protocol_encryption_mode(),
+        ProtocolEncryptionMode::Enabled
+    );
+    assert!(!manager.protocol_encryption_supported());
+
+    // Local HTTP range server for BEP 19 web-seed piece verification.
+    let payload: Vec<u8> = (0..(PIECE * 2 + 500)).map(|i| (i % 251) as u8).collect();
+    let manifest = build_v1_single_file_torrent("webseed.bin", &payload, PIECE as u32).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_data = payload.clone();
+    let server = tokio::spawn(async move {
+        for corrupt in [false, true] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut range_header = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(val) = line
+                    .to_ascii_lowercase()
+                    .strip_prefix("range: bytes=")
+                    .map(|s| s.trim().to_owned())
+                {
+                    range_header = Some(val);
+                }
+            }
+            let (start, end) = range_header
+                .unwrap()
+                .split_once('-')
+                .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+                .unwrap();
+            let mut slice = server_data[start..=end].to_vec();
+            if corrupt {
+                slice[0] ^= 0xFF;
+            }
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.write_all(&slice).await.unwrap();
+        }
+    });
+
+    let meta = parse_torrent_bytes(&manifest, dir.path()).unwrap();
+    let base_url = format!("http://{addr}/webseed.bin");
+    // Strict client rejects loopback web seed URL.
+    let strict_client = WebSeedClient::new(false, None).unwrap();
+    assert!(strict_client
+        .fetch_verified_piece(&base_url, &meta, 0)
+        .await
+        .is_err());
+
+    // Loopback test client fetches & SHA-1 verifies piece 1, then rejects corrupted piece 1.
+    let client = WebSeedClient::new(true, None).unwrap();
+    let verified = client
+        .fetch_verified_piece(&base_url, &meta, 1)
+        .await
+        .unwrap();
+    assert_eq!(verified, payload[PIECE..(PIECE * 2)]);
+    assert!(matches!(
+        client.fetch_verified_piece(&base_url, &meta, 1).await,
+        Err(TorrentError::Metadata(msg)) if msg.contains("SHA-1")
+    ));
+    server.await.unwrap();
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_torrent_bytes_round_trips_manifest_metadata_and_rejects_unresolved_magnet() {
+    let dir = tempdir().unwrap();
+    let original = build_v1_multi_file_torrent(
+        "export-pack",
+        &[("one.bin", &b"hello"[..]), ("two.bin", &b"world"[..])],
+        PIECE as u32,
+    )
+    .unwrap();
+    let V::Dict(mut root) = bencode::decode(&original).unwrap() else {
+        panic!();
+    };
+    root.insert(
+        b"url-list".to_vec(),
+        V::Bytes(b"https://cdn.example.org/releases/".to_vec()),
+    );
+    root.insert(
+        b"comment".to_vec(),
+        V::Bytes(b"SlipStream export test".to_vec()),
+    );
+    let with_extras = bencode::encode(&V::Dict(root));
+    let expected_meta = parse_torrent_bytes(&with_extras, dir.path()).unwrap();
+
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    let id = manager
+        .add_torrent_bytes(
+            &with_extras,
+            TorrentAddOptions {
+                start_paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    manager.wait_until_initialized(&id, WAIT).await.unwrap();
+    assert_eq!(
+        manager.web_seeds(&id).unwrap(),
+        vec!["https://cdn.example.org/releases/"]
+    );
+    assert_eq!(
+        manager.stats(&id).unwrap().web_seeds,
+        vec!["https://cdn.example.org/releases/"]
+    );
+
+    let exported = manager.export_torrent_bytes(&id).unwrap();
+    let reparsed = parse_torrent_bytes(&exported, dir.path()).unwrap();
+    assert_eq!(reparsed.info_hash_v1, expected_meta.info_hash_v1);
+    assert_eq!(reparsed.file_specs, expected_meta.file_specs);
+    assert_eq!(
+        reparsed.web_seeds,
+        vec!["https://cdn.example.org/releases/"]
+    );
+    assert_eq!(reparsed.comment.as_deref(), Some("SlipStream export test"));
+
+    // Unresolved magnet returns InvalidState cleanly.
+    let magnet_id = manager
+        .add_magnet(
+            &format!("magnet:?xt=urn:btih:{}", "cd".repeat(20)),
+            TorrentAddOptions {
+                start_paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        manager.export_torrent_bytes(&magnet_id),
+        Err(TorrentError::InvalidState(_))
+    ));
     manager.shutdown().await;
 }

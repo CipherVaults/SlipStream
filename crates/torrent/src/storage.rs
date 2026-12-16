@@ -10,6 +10,7 @@ use librqbit::{
 use librqbit_core::lengths::ValidPieceIndex;
 use slipstream_protocol::{safe_join_under, PathSecurityError};
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
@@ -21,6 +22,29 @@ mod handles;
 pub(crate) use crate::ownership::FileIdentity;
 pub(crate) use handles::{FileHandleCache, TorrentAccess};
 pub(crate) type SharedBitmap = Arc<RwLock<PieceBitmap>>;
+pub(crate) type SharedPathOverrides = Arc<RwLock<BTreeMap<usize, String>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct LiveStorageHandle {
+    payloads: Arc<RwLock<Option<archive_storage::SharedPayloads>>>,
+}
+
+impl LiveStorageHandle {
+    fn bind(&self, payloads: archive_storage::SharedPayloads) {
+        *self.payloads.write().unwrap() = Some(payloads);
+    }
+
+    pub(crate) fn update_file_path(
+        &self,
+        index: usize,
+        new_path: PathBuf,
+        new_identity: FileIdentity,
+    ) {
+        if let Some(payloads) = self.payloads.read().unwrap().as_ref() {
+            archive_storage::update_live_payload_path(payloads, index, new_path, new_identity);
+        }
+    }
+}
 
 /// Pairs librqbit's output folder with the path checked by the storage wrapper.
 #[derive(Clone)]
@@ -33,6 +57,8 @@ pub struct ConfinedStorageFactory {
     selected: Option<Vec<usize>>,
     files: PayloadFiles,
     access: Arc<TorrentAccess>,
+    path_overrides: SharedPathOverrides,
+    live_storage: LiveStorageHandle,
 }
 
 impl ConfinedStorageFactory {
@@ -53,7 +79,28 @@ impl ConfinedStorageFactory {
             selected: None,
             files,
             access,
+            path_overrides: Arc::new(RwLock::new(BTreeMap::new())),
+            live_storage: LiveStorageHandle::default(),
         }
+    }
+
+    pub(crate) fn with_live_paths(
+        mut self,
+        path_overrides: SharedPathOverrides,
+        live_storage: LiveStorageHandle,
+    ) -> Self {
+        self.path_overrides = path_overrides;
+        self.live_storage = live_storage;
+        self
+    }
+
+    pub(crate) fn effective_relative(&self, index: usize, default_relative: &Path) -> PathBuf {
+        self.path_overrides
+            .read()
+            .unwrap()
+            .get(&index)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_relative.to_path_buf())
     }
 
     pub(crate) fn with_output(
@@ -118,12 +165,11 @@ impl TorrentStorage for ConfinedTorrentStorage {
                 TorrentError::Metadata("storage file count differs from manifest".into()).into(),
             );
         }
-        let mut selected = Vec::new();
+        let mut resolved_overrides = Vec::with_capacity(metadata.file_infos.len());
         for (index, file) in metadata.file_infos.iter().enumerate() {
-            let relative = &file.relative_filename;
-            let path = self.factory.resolve(relative)?;
+            let original_path = self.factory.resolve(&file.relative_filename)?;
             if file.attrs.symlink
-                || path != manifest.resolved_paths[index]
+                || original_path != manifest.resolved_paths[index]
                 || file.attrs.padding != manifest.file_specs[index].is_padding
                 || file.len != manifest.file_specs[index].size_bytes
             {
@@ -131,16 +177,26 @@ impl TorrentStorage for ConfinedTorrentStorage {
                     TorrentError::Metadata("storage layout differs from manifest".into()).into(),
                 );
             }
-            if !file.attrs.padding && self.factory.is_selected(index) {
-                selected.push((index, relative.as_path(), &manifest.resolved_paths[index]));
-            }
+            let effective_rel = self
+                .factory
+                .effective_relative(index, &file.relative_filename);
+            let effective_path = self.factory.resolve(&effective_rel)?;
+            resolved_overrides.push((index, effective_rel, effective_path, file.attrs.padding));
         }
+        let selected: Vec<_> = resolved_overrides
+            .iter()
+            .filter(|(index, _, _, is_padding)| !*is_padding && self.factory.is_selected(*index))
+            .map(|(index, rel, path, _)| (*index, rel.as_path(), path))
+            .collect();
         check_destinations(selected, self.factory.overwrite, &self.factory.files)?;
         let result = self
             .inner
             .init(&self.factory, metadata, manifest.piece_length);
         // Record successful creations even if a later file in this batch failed.
         self.factory.files.save()?;
+        if result.is_ok() {
+            self.factory.live_storage.bind(self.inner.payloads_handle());
+        }
         result
     }
 

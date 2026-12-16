@@ -136,6 +136,125 @@ impl Relocation {
     }
 }
 
+pub(super) struct RenamePlanItem {
+    pub(super) file_index: usize,
+    pub(super) old_relative: String,
+    pub(super) new_relative: String,
+    pub(super) src: PathBuf,
+    pub(super) dst: PathBuf,
+}
+
+pub(super) fn rename_entries(
+    save_dir: &Path,
+    base_save_dir: &Path,
+    items: &[RenamePlanItem],
+    files: &PayloadFiles,
+) -> Result<Vec<(usize, PathBuf, FileIdentity)>, TorrentError> {
+    let mut completed: Vec<(usize, PathBuf, String, PathBuf, PayloadRecord)> = Vec::new();
+    let mut updated_identities: Vec<(usize, PathBuf, FileIdentity)> = Vec::new();
+
+    for item in items {
+        let step = (|| -> Result<Option<(PayloadRecord, FileIdentity)>, TorrentError> {
+            validate_output(save_dir, &item.src)?;
+            let parent = item.dst.parent().ok_or(PathSecurityError::EscapesBaseDir)?;
+            validate_output(save_dir, parent)?;
+            match fs::symlink_metadata(&item.dst) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("rename destination exists: {}", item.dst.display()),
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            validate_output(save_dir, &item.dst)?;
+
+            let source = match open_regular_file(&item.src) {
+                Ok(file) => file,
+                Err(TorrentError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let identity = payload_identity(&source)?;
+            drop(source);
+
+            let src_key = path_key(&item.src)?;
+            let mut record = files
+                .lock()
+                .files
+                .get(&src_key)
+                .map(|owned| owned.record)
+                .filter(|record| record.identity == identity)
+                .ok_or_else(|| replaced(&item.src))?;
+
+            create_payload_dirs(parent, base_save_dir, files)?;
+            validate_output(save_dir, &item.dst)?;
+            rename_noreplace(&item.src, &item.dst)?;
+            let new_identity = published_identity(&item.dst, identity)?;
+            record.identity = new_identity;
+
+            let dst_key = path_key(&item.dst)?;
+            {
+                let mut state = files.lock();
+                let mut owned = state
+                    .files
+                    .remove(&src_key)
+                    .ok_or_else(|| replaced(&item.dst))?;
+                owned.relative_path = PathBuf::from(&item.new_relative);
+                owned.record = record;
+                state.files.insert(dst_key, owned);
+            }
+
+            Ok(Some((record, new_identity)))
+        })();
+
+        match step {
+            Ok(Some((record, new_identity))) => {
+                completed.push((
+                    item.file_index,
+                    item.src.clone(),
+                    item.old_relative.clone(),
+                    item.dst.clone(),
+                    record,
+                ));
+                updated_identities.push((item.file_index, item.dst.clone(), new_identity));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                for (_, src, old_relative, dst, record) in completed.into_iter().rev() {
+                    if let (Ok(dst_key), Ok(src_key)) = (path_key(&dst), path_key(&src)) {
+                        if let Some(parent) = src.parent() {
+                            let _ = create_payload_dirs(parent, base_save_dir, files);
+                        }
+                        if rename_noreplace(&dst, &src).is_ok() {
+                            if let Ok(restored_id) = published_identity(&src, record.identity) {
+                                let mut state = files.lock();
+                                if let Some(mut owned) = state.files.remove(&dst_key) {
+                                    owned.relative_path = PathBuf::from(old_relative);
+                                    owned.record.identity = restored_id;
+                                    state.files.insert(src_key, owned);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = files.save();
+                let _ = cleanup_created_dirs(base_save_dir, files);
+                return Err(error);
+            }
+        }
+    }
+
+    files.save()?;
+    if let Err(error) = cleanup_created_dirs(base_save_dir, files) {
+        tracing::debug!(%error, "could not clean up empty directories after rename");
+    }
+    Ok(updated_identities)
+}
+
 fn move_payload(
     src_root: &Path,
     src: &Path,

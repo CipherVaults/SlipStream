@@ -4,14 +4,20 @@ mod relocation;
 mod telemetry;
 
 use crate::{
+    blocklist::Blocklist,
     error::session_error,
     magnet::parse_magnet_uri_with_loopback,
+    metadata::{
+        parse_torrent_bytes_with_loopback, parse_wire_metadata_with_loopback,
+        validate_relative_path,
+    },
     ownership::{cleanup_created_dirs, PayloadFiles, TorrentOwnershipStore},
     parse_torrent_bytes,
+    peers::{parse_peer_addr, validate_peer_ip},
     storage::{
         is_link, open_regular_file, payload_identity, reject_existing_links, remove_owned_payload,
         validate_local_path, validate_output, validate_save_directory, FileHandleCache,
-        SharedBitmap, TorrentAccess,
+        LiveStorageHandle, SharedBitmap, SharedPathOverrides, TorrentAccess,
     },
     trackers::{self, validated_tracker_urls},
     ConfinedStorageFactory, ParsedMagnet, PieceBitmap, TorrentError, TorrentMetadata,
@@ -29,9 +35,10 @@ use slipstream_protocol::{
     TorrentPreviewResult, TransferSnapshot,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     ops::Range,
     path::{Path, PathBuf},
@@ -54,6 +61,87 @@ pub use telemetry::TorrentStatsReport;
 
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(2);
 
+/// Per-file download priority for BitTorrent piece scheduling.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePriority {
+    Skip = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+    Maximum = 3,
+}
+
+/// Snapshot of a torrent file entry including its effective [`FilePriority`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFileSnapshot {
+    pub index: usize,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub selected: bool,
+    pub priority: FilePriority,
+}
+
+/// BitTorrent Message Stream Encryption / Protocol Encryption (MSE/PE) preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolEncryptionMode {
+    Disabled,
+    #[default]
+    Enabled,
+    Required,
+}
+
+/// Seeding stop policy combining ratio, time, and other-seed count caps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeedingLimitConfig {
+    pub max_ratio: Option<f64>,
+    pub max_seeding_seconds: Option<u64>,
+    pub max_other_seeds: Option<u32>,
+}
+
+/// Which seeding limit caused a torrent to stop seeding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedingStopReason {
+    Ratio,
+    Time,
+    SeedCount,
+}
+
+/// Returns `true` when observed `other_seeds` meets or exceeds `max_other_seeds`.
+pub fn should_stop_seeding_for_seed_cap(
+    other_seeds: Option<u32>,
+    max_other_seeds: Option<u32>,
+) -> bool {
+    matches!((other_seeds, max_other_seeds), (Some(seen), Some(cap)) if seen >= cap)
+}
+
+/// Evaluates whether any configured seeding limit (ratio, time, or other-seed count) is met.
+pub fn seeding_limit_reached(
+    report: &TorrentStatsReport,
+    limits: &SeedingLimitConfig,
+) -> Option<SeedingStopReason> {
+    if let Some(max_ratio) = limits.max_ratio {
+        if report.ratio >= max_ratio {
+            return Some(SeedingStopReason::Ratio);
+        }
+    }
+    if let Some(max_seconds) = limits.max_seeding_seconds {
+        if report.seeding_seconds >= max_seconds {
+            return Some(SeedingStopReason::Time);
+        }
+    }
+    let cap = limits.max_other_seeds.or(report.max_other_seeds);
+    if should_stop_seeding_for_seed_cap(report.seed_count, cap) {
+        return Some(SeedingStopReason::SeedCount);
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct TorrentManagerConfig {
     pub default_save_dir: PathBuf,
@@ -74,6 +162,10 @@ pub struct TorrentManagerConfig {
     /// Permit loopback tracker addresses for local tests.
     pub allow_loopback: bool,
     pub magnet_metadata_timeout: Duration,
+    /// Optional global seed-count stop cap (`other_seeds >= max_other_seeds` pauses seeding).
+    pub max_other_seeds: Option<u32>,
+    /// BitTorrent MSE/PE transport preference.
+    pub protocol_encryption: ProtocolEncryptionMode,
 }
 
 impl Default for TorrentManagerConfig {
@@ -94,6 +186,8 @@ impl Default for TorrentManagerConfig {
             blocklist_url: None,
             allow_loopback: false,
             magnet_metadata_timeout: Duration::from_secs(120),
+            max_other_seeds: None,
+            protocol_encryption: ProtocolEncryptionMode::Enabled,
         }
     }
 }
@@ -104,6 +198,7 @@ pub struct TorrentAddOptions {
     /// Alternate output folder, either relative to `default_save_dir` or an absolute local path.
     pub save_dir: Option<PathBuf>,
     pub selected_file_indices: Option<Vec<usize>>,
+    pub file_priorities: HashMap<usize, FilePriority>,
     pub sequential: Option<bool>,
     /// Defaults to the effective sequential preference.
     pub first_and_last_pieces_first: Option<bool>,
@@ -113,6 +208,7 @@ pub struct TorrentAddOptions {
     pub initial_peers: Vec<SocketAddr>,
     pub download_limit_bps: Option<u64>,
     pub upload_limit_bps: Option<u64>,
+    pub max_other_seeds: Option<u32>,
 }
 
 pub struct TorrentManager {
@@ -129,6 +225,9 @@ struct ManagerInner {
     claims: claims::PathClaims,
     ownership: TorrentOwnershipStore,
     file_handles: Arc<FileHandleCache>,
+    blocklist: Option<Arc<Blocklist>>,
+    banned_ips: Arc<RwLock<HashSet<IpAddr>>>,
+    global_max_other_seeds: RwLock<Option<u32>>,
 }
 
 struct Entry {
@@ -139,6 +238,7 @@ struct Entry {
     operation: AsyncMutex<()>,
     bitmap: SharedBitmap,
     files: PayloadFiles,
+    path_overrides: SharedPathOverrides,
     state: Mutex<EntryState>,
 }
 
@@ -161,6 +261,7 @@ struct EntryState {
     previous_seeding: Duration,
     saved_usage: persistence::Usage,
     access: Option<Arc<TorrentAccess>>,
+    live_storage: Option<LiveStorageHandle>,
     seen_peers: u32,
     peer_rate_samples: HashMap<String, (u64, Instant)>,
     updated_at: DateTime<Utc>,
@@ -168,6 +269,11 @@ struct EntryState {
 
 impl TorrentManager {
     pub async fn new(mut config: TorrentManagerConfig) -> Result<Self, TorrentError> {
+        if config.protocol_encryption == ProtocolEncryptionMode::Required {
+            return Err(TorrentError::Unsupported(
+                "MSE/PE protocol encryption handshake is not yet implemented in vendored librqbit; cannot enforce Required mode without plaintext fallback".into(),
+            ));
+        }
         config.default_save_dir = strip_verbatim_disk_prefix(&config.default_save_dir)?;
         validate_local_path(&config.default_save_dir)?;
         config.default_save_dir = std::path::absolute(&config.default_save_dir)?;
@@ -181,6 +287,7 @@ impl TorrentManager {
         config.socks_proxy_url = validate_socks_proxy(config.socks_proxy_url.as_deref())?;
         let blocklist =
             crate::blocklist::load_local(config.blocklist_url.as_deref())?.map(Arc::new);
+        let banned_ips: Arc<RwLock<HashSet<IpAddr>>> = Arc::new(RwLock::new(HashSet::new()));
         let tracker_client =
             trackers::http_client(config.allow_loopback, config.socks_proxy_url.as_deref())?;
         let state_dir = config
@@ -239,9 +346,17 @@ impl TorrentManager {
                         enable_upnp_port_forwarding: config.enable_upnp,
                         socks_proxy_url: config.socks_proxy_url.clone(),
                         tracker_http_client: Some(tracker_client.clone()),
-                        peer_ip_filter: blocklist
-                            .clone()
-                            .map(|list| Arc::new(move |ip| list.contains(ip)) as _),
+                        peer_ip_filter: Some(Arc::new({
+                            let blocklist = blocklist.clone();
+                            let banned_ips = banned_ips.clone();
+                            move |ip| {
+                                let canonical = ip.to_canonical();
+                                blocklist
+                                    .as_ref()
+                                    .is_some_and(|list| list.contains(canonical))
+                                    || banned_ips.read().unwrap().contains(&canonical)
+                            }
+                        })),
                         metadata_paths: Some(Arc::new(|bytes| {
                             let manifest =
                                 crate::metadata::parse_wire_metadata(bytes, Path::new(""))?;
@@ -269,6 +384,7 @@ impl TorrentManager {
                 }
             }
         };
+        let global_max_other_seeds = RwLock::new(config.max_other_seeds);
         let manager = Self {
             inner: Arc::new(ManagerInner {
                 config,
@@ -280,6 +396,9 @@ impl TorrentManager {
                 claims: claims::PathClaims::default(),
                 ownership,
                 file_handles,
+                blocklist,
+                banned_ips,
+                global_max_other_seeds,
             }),
         };
         manager.inner.restore_entries().await?;
@@ -301,7 +420,21 @@ impl TorrentManager {
         bytes: &[u8],
         save_dir: Option<&Path>,
     ) -> Result<TorrentMetadata, TorrentError> {
-        parse_torrent_bytes(bytes, &self.inner.save_dir(save_dir)?)
+        parse_torrent_bytes_with_loopback(
+            bytes,
+            &self.inner.save_dir(save_dir)?,
+            self.inner.config.allow_loopback,
+        )
+    }
+
+    pub fn protocol_encryption_mode(&self) -> ProtocolEncryptionMode {
+        self.inner.config.protocol_encryption
+    }
+
+    /// Returns whether genuine MSE/PE cryptographic peer handshakes are supported by the
+    /// active peer transport.
+    pub fn protocol_encryption_supported(&self) -> bool {
+        false
     }
 
     pub fn inspect_magnet(&self, uri: &str) -> Result<ParsedMagnet, TorrentError> {
@@ -472,7 +605,11 @@ impl TorrentManager {
         let save_dir = self.inner.save_dir(options.save_dir.as_deref())?;
         let (mut metadata, magnet) = if is_magnet_source(&source) {
             let magnet = self.inspect_magnet(&source)?;
-            let mut metadata = crate::metadata::parse_wire_metadata(&bytes, &save_dir)?;
+            let mut metadata = parse_wire_metadata_with_loopback(
+                &bytes,
+                &save_dir,
+                self.inner.config.allow_loopback,
+            )?;
             validate_magnet_hashes(&magnet, &metadata)?;
             if self.inner.config.enable_trackers {
                 // Restore vetted magnet trackers for the explicit download after a UDP/DHT preview.
@@ -486,10 +623,22 @@ impl TorrentManager {
                     .selected_file_indices
                     .clone_from(&magnet.select_only);
             }
+            if !metadata.private {
+                self.inner
+                    .merge_peer_hints(&mut options.initial_peers, &magnet.peer_hints);
+            }
             (metadata, Some(magnet))
         } else {
-            (parse_torrent_bytes(&bytes, &save_dir)?, None)
+            (
+                parse_torrent_bytes_with_loopback(
+                    &bytes,
+                    &save_dir,
+                    self.inner.config.allow_loopback,
+                )?,
+                None,
+            )
         };
+        normalize_initial_priorities(&metadata, &mut options)?;
         let effective_save_dir = effective_torrent_dir(&save_dir, &metadata)?;
         if effective_save_dir != save_dir {
             reresolve_metadata_paths(&mut metadata, &effective_save_dir)?;
@@ -547,6 +696,8 @@ impl TorrentManager {
                 .selected_file_indices
                 .clone_from(&magnet.select_only);
         }
+        self.inner
+            .merge_peer_hints(&mut options.initial_peers, &magnet.peer_hints);
         let entry = Arc::new(Entry::new(
             id.clone(),
             uri.trim().to_owned(),
@@ -568,6 +719,384 @@ impl TorrentManager {
 
     pub fn list_files(&self, id: &str) -> Result<Vec<TorrentFileEntry>, TorrentError> {
         self.inner.entry(id)?.list_files()
+    }
+
+    pub fn list_file_snapshots(&self, id: &str) -> Result<Vec<TorrentFileSnapshot>, TorrentError> {
+        self.inner.entry(id)?.list_file_snapshots()
+    }
+
+    pub async fn set_file_priorities(
+        &self,
+        id: &str,
+        priorities: HashMap<usize, FilePriority>,
+    ) -> Result<(), TorrentError> {
+        let _running = self.inner.running().await?;
+        let entry = self.inner.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+        let metadata = entry.metadata()?;
+        for &index in priorities.keys() {
+            validate_selection(&metadata, &[index])?;
+        }
+        if priorities.is_empty() {
+            return Ok(());
+        }
+
+        let (handle, bytes, current_selected, mut updated_priorities, previous_priorities) = {
+            let state = entry.state.lock().unwrap();
+            let current_selected: HashSet<usize> = metadata
+                .files
+                .iter()
+                .filter(|file| state.is_selected(file))
+                .map(|file| file.index)
+                .collect();
+            (
+                state.handle.clone().ok_or_else(unresolved)?,
+                state.bytes.clone().ok_or_else(unresolved)?,
+                current_selected,
+                state.options.file_priorities.clone(),
+                state.options.file_priorities.clone(),
+            )
+        };
+
+        let mut new_selected = current_selected.clone();
+        for (index, priority) in priorities {
+            if priority == FilePriority::Skip {
+                new_selected.remove(&index);
+                updated_priorities.insert(index, FilePriority::Skip);
+            } else {
+                new_selected.insert(index);
+                if priority == FilePriority::Normal {
+                    updated_priorities.remove(&index);
+                } else {
+                    updated_priorities.insert(index, priority);
+                }
+            }
+        }
+
+        if new_selected != current_selected {
+            let previous_selected = entry
+                .state
+                .lock()
+                .unwrap()
+                .options
+                .selected_file_indices
+                .clone();
+            let mut sorted_selected: Vec<usize> = new_selected.into_iter().collect();
+            sorted_selected.sort_unstable();
+            check_selected_destinations(&metadata, Some(&sorted_selected), false, &entry.files)?;
+            self.inner
+                .detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
+                .await?;
+            {
+                let mut state = entry.state.lock().unwrap();
+                state.options.selected_file_indices = Some(sorted_selected);
+                state.options.file_priorities = updated_priorities;
+                state.updated_at = Utc::now();
+            }
+            if let Err(error) = self
+                .inner
+                .attach(&entry, bytes.clone(), metadata.clone(), true, None)
+                .await
+            {
+                {
+                    let mut state = entry.state.lock().unwrap();
+                    state.options.selected_file_indices = previous_selected;
+                    state.options.file_priorities = previous_priorities;
+                }
+                self.inner.reattach(&entry, bytes, metadata).await?;
+                return Err(error);
+            }
+        } else {
+            let priority_order = {
+                let mut state = entry.state.lock().unwrap();
+                state.options.file_priorities = updated_priorities;
+                state.updated_at = Utc::now();
+                compute_file_priority_order(&metadata, &state.options)
+            };
+            handle.set_file_priority_order(priority_order);
+        }
+
+        self.inner.persist_registration(&entry)
+    }
+
+    pub async fn set_folder_priority(
+        &self,
+        id: &str,
+        folder_prefix: &str,
+        priority: FilePriority,
+    ) -> Result<(), TorrentError> {
+        let normalized = validate_relative_path(folder_prefix)?;
+        let prefix_with_slash = format!("{normalized}/");
+        let files = self.list_files(id)?;
+        let mut updates = HashMap::new();
+        for file in files {
+            if file.relative_path == normalized
+                || file.relative_path.starts_with(&prefix_with_slash)
+            {
+                updates.insert(file.index, priority);
+            }
+        }
+        if updates.is_empty() {
+            return Err(TorrentError::NotFound(format!(
+                "torrent folder or file path: {normalized}"
+            )));
+        }
+        self.set_file_priorities(id, updates).await
+    }
+
+    pub async fn rename_torrent_entry(
+        &self,
+        id: &str,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<(), TorrentError> {
+        let old_rel = validate_relative_path(old_relative_path)?;
+        let new_rel = validate_relative_path(new_relative_path)?;
+        if old_rel == new_rel {
+            return Ok(());
+        }
+
+        let _running = self.inner.running().await?;
+        let entry = self.inner.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+
+        let (base_save_dir, save_dir, metadata, access, live_storage) = {
+            let state = entry.state.lock().unwrap();
+            (
+                state.base_save_dir.clone(),
+                state.save_dir.clone(),
+                state.metadata.clone().ok_or_else(unresolved)?,
+                state.access.clone(),
+                state.live_storage.clone(),
+            )
+        };
+
+        let old_prefix = format!("{old_rel}/");
+        let mut proposed_specs = metadata.file_specs.clone();
+        let mut plan = Vec::new();
+
+        for (index, spec) in proposed_specs.iter_mut().enumerate() {
+            if spec.is_padding {
+                continue;
+            }
+            let updated_rel = if spec.relative_path == old_rel {
+                Some(new_rel.clone())
+            } else if let Some(rest) = spec.relative_path.strip_prefix(&old_prefix) {
+                Some(validate_relative_path(&format!("{new_rel}/{rest}"))?)
+            } else {
+                None
+            };
+            if let Some(updated_rel) = updated_rel {
+                let dst = safe_join_under(&save_dir, &updated_rel)?;
+                validate_output(&save_dir, &dst)?;
+                plan.push(relocation::RenamePlanItem {
+                    file_index: index,
+                    old_relative: spec.relative_path.clone(),
+                    new_relative: updated_rel.clone(),
+                    src: metadata.resolved_paths[index].clone(),
+                    dst,
+                });
+                spec.relative_path = updated_rel;
+            }
+        }
+
+        if plan.is_empty() {
+            return Err(TorrentError::NotFound(format!(
+                "torrent entry not found: {old_rel}"
+            )));
+        }
+
+        // Validate full proposed layout for case-insensitive duplicates and file-vs-dir collisions.
+        validate_proposed_layout(&proposed_specs)?;
+        let proposed_resolved_paths: Vec<PathBuf> = proposed_specs
+            .iter()
+            .map(|spec| safe_join_under(&save_dir, &spec.relative_path).map_err(TorrentError::from))
+            .collect::<Result<_, _>>()?;
+        for item in &plan {
+            validate_output(&save_dir, &item.src)?;
+            validate_output(&save_dir, &item.dst)?;
+        }
+
+        let mut proposed_metadata = (*metadata).clone();
+        proposed_metadata.file_specs = proposed_specs;
+        for (file, spec) in proposed_metadata
+            .files
+            .iter_mut()
+            .zip(&proposed_metadata.file_specs)
+        {
+            file.relative_path = spec.relative_path.clone();
+        }
+        proposed_metadata.resolved_paths = proposed_resolved_paths;
+
+        // Reserve new path claims before touching disk.
+        let new_claims = self.inner.reserve_paths(
+            &entry,
+            &proposed_metadata,
+            &proposed_metadata.resolved_paths,
+        )?;
+
+        // Suspend torrent file I/O and evict cached handles from the LRU manager while renaming.
+        let updated_identities = tokio::task::spawn_blocking({
+            let save_dir = save_dir.clone();
+            let base_save_dir = base_save_dir.clone();
+            let files = entry.files.clone();
+            let access = access.clone();
+            move || {
+                let _rename_guard = access.as_ref().map(|access| access.begin_rename());
+                relocation::rename_entries(&save_dir, &base_save_dir, &plan, &files)
+            }
+        })
+        .await
+        .map_err(|error| TorrentError::Session(format!("torrent rename task failed: {error}")))??;
+
+        if let Some(live_storage) = &live_storage {
+            for (index, new_path, new_identity) in updated_identities {
+                live_storage.update_file_path(index, new_path, new_identity);
+            }
+        }
+
+        {
+            let mut overrides = entry.path_overrides.write().unwrap();
+            for (index, spec) in proposed_metadata.file_specs.iter().enumerate() {
+                if !spec.is_padding {
+                    overrides.insert(index, spec.relative_path.clone());
+                }
+            }
+        }
+        {
+            let mut state = entry.state.lock().unwrap();
+            state.metadata = Some(Arc::new(proposed_metadata));
+            state.claims = Some(new_claims);
+            state.updated_at = Utc::now();
+        }
+
+        self.inner.persist_registration(&entry)
+    }
+
+    pub async fn add_peer(&self, id: &str, addr: &str) -> Result<SocketAddr, TorrentError> {
+        let _running = self.inner.running().await?;
+        let socket_addr = parse_peer_addr(addr, self.inner.config.allow_loopback)?;
+        if self.inner.is_ip_blocked(socket_addr.ip()) {
+            return Err(TorrentError::InvalidState(format!(
+                "peer IP is blocked or banned: {}",
+                socket_addr.ip()
+            )));
+        }
+        let entry = self.inner.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+        let handle = {
+            let mut state = entry.state.lock().unwrap();
+            if !state.options.initial_peers.contains(&socket_addr) {
+                state.options.initial_peers.push(socket_addr);
+            }
+            state.updated_at = Utc::now();
+            state.handle.clone()
+        };
+        if let Some(handle) = handle {
+            handle.add_peer(socket_addr).map_err(session_error)?;
+        }
+        Ok(socket_addr)
+    }
+
+    pub async fn ban_peer(&self, ip: IpAddr) -> Result<(), TorrentError> {
+        let _running = self.inner.running().await?;
+        let canonical = ip.to_canonical();
+        self.inner.banned_ips.write().unwrap().insert(canonical);
+        for entry in self.inner.list_entries() {
+            let handle = {
+                let mut state = entry.state.lock().unwrap();
+                state
+                    .options
+                    .initial_peers
+                    .retain(|peer| peer.ip().to_canonical() != canonical);
+                state.handle.clone()
+            };
+            if let Some(handle) = handle {
+                let _ = handle.disconnect_peer_ip(canonical);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unban_peer(&self, ip: IpAddr) -> Result<bool, TorrentError> {
+        self.inner.check_running()?;
+        let canonical = ip.to_canonical();
+        Ok(self.inner.banned_ips.write().unwrap().remove(&canonical))
+    }
+
+    pub fn is_peer_banned(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        self.inner.banned_ips.read().unwrap().contains(&canonical)
+    }
+
+    pub fn banned_peers(&self) -> Vec<IpAddr> {
+        let mut peers: Vec<IpAddr> = self
+            .inner
+            .banned_ips
+            .read()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        peers.sort_unstable();
+        peers
+    }
+
+    pub async fn set_max_other_seeds(
+        &self,
+        id: &str,
+        max_other_seeds: Option<u32>,
+    ) -> Result<(), TorrentError> {
+        let _running = self.inner.running().await?;
+        let entry = self.inner.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+        {
+            let mut state = entry.state.lock().unwrap();
+            state.options.max_other_seeds = max_other_seeds;
+            state.updated_at = Utc::now();
+        }
+        let report = entry.report(&self.inner);
+        if report.snapshot.status == slipstream_protocol::TransferStatus::Seeding
+            && should_stop_seeding_for_seed_cap(report.seed_count, report.max_other_seeds)
+        {
+            self.inner.pause_entry(&entry).await?;
+        }
+        self.inner.persist_registration(&entry)
+    }
+
+    pub fn set_global_max_other_seeds(&self, max_other_seeds: Option<u32>) {
+        *self.inner.global_max_other_seeds.write().unwrap() = max_other_seeds;
+    }
+
+    pub fn web_seeds(&self, id: &str) -> Result<Vec<String>, TorrentError> {
+        Ok(self.inner.entry(id)?.metadata()?.web_seeds.clone())
+    }
+
+    pub fn export_torrent_bytes(&self, id: &str) -> Result<Vec<u8>, TorrentError> {
+        let entry = self.inner.entry(id)?;
+        let state = entry.state.lock().unwrap();
+        let bytes = state.bytes.as_ref().ok_or_else(unresolved)?;
+        let metadata = state.metadata.as_ref().ok_or_else(unresolved)?;
+        let trackers =
+            torrent_trackers(Some(metadata), entry.magnet.as_ref(), &state.extra_trackers);
+        let tiers = if trackers.is_empty() {
+            Vec::new()
+        } else {
+            vec![trackers]
+        };
+        let announce = tiers.first().and_then(|tier| tier.first());
+        let exported = export_manifest(
+            bytes,
+            (!tiers.is_empty()).then_some((announce, tiers.as_slice())),
+            &metadata.web_seeds,
+            metadata.comment.as_deref(),
+            metadata.created_by.as_deref(),
+        )?;
+        Ok(exported)
     }
 
     pub async fn set_file_selected(
@@ -1098,6 +1627,25 @@ impl ManagerInner {
         Ok(())
     }
 
+    fn is_ip_blocked(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        self.blocklist
+            .as_ref()
+            .is_some_and(|list| list.contains(canonical))
+            || self.banned_ips.read().unwrap().contains(&canonical)
+    }
+
+    fn merge_peer_hints(&self, target: &mut Vec<SocketAddr>, hints: &[SocketAddr]) {
+        for &addr in hints {
+            if validate_peer_ip(addr.ip(), self.config.allow_loopback).is_ok()
+                && !self.is_ip_blocked(addr.ip())
+                && !target.contains(&addr)
+            {
+                target.push(addr);
+            }
+        }
+    }
+
     fn entry(&self, id: &str) -> Result<Arc<Entry>, TorrentError> {
         self.entries
             .read()
@@ -1198,6 +1746,7 @@ impl ManagerInner {
         if result.is_ok() || self.session.get(id).is_none() {
             let mut state = entry.state.lock().unwrap();
             state.handle = None;
+            state.live_storage = None;
             if let Some(access) = state.access.take() {
                 access.set_paused(true);
                 state.previous_seeding =
@@ -1381,6 +1930,7 @@ impl ManagerInner {
         let tiers = [trackers];
         let engine_bytes = engine_manifest(&bytes, Some((tiers[0].first(), &tiers)))?;
         let access = self.file_handles.for_torrent(options.start_paused);
+        let live_storage = LiveStorageHandle::default();
         let factory = ConfinedStorageFactory::new(
             &base_save_dir,
             &save_dir,
@@ -1388,13 +1938,16 @@ impl ManagerInner {
             entry.magnet.is_some(),
             entry.files.clone(),
             access.clone(),
-        );
+        )
+        .with_live_paths(entry.path_overrides.clone(), live_storage.clone());
+        let priority_order = compute_file_priority_order(&metadata, &options);
         let rqbit_options = factory.with_output(AddTorrentOptions {
             paused: options.start_paused,
             only_files: options.selected_file_indices.clone(),
             overwrite: options.overwrite && !reuse_files,
             first_and_last_pieces_first: Some(options.file_edge_priority(&self.config)),
             sequential_download: options.sequential.unwrap_or(self.config.default_sequential),
+            file_priorities: Some(priority_order),
             initial_peers: (!metadata.private).then_some(options.initial_peers),
             ratelimits: limits(options.download_limit_bps, options.upload_limit_bps)?,
             ..Default::default()
@@ -1420,6 +1973,7 @@ impl ManagerInner {
         state.bytes = Some(bytes);
         state.options.overwrite = false;
         state.access = Some(access);
+        state.live_storage = Some(live_storage);
         if metadata.private {
             state.options.initial_peers.clear();
         }
@@ -1666,7 +2220,24 @@ impl ManagerInner {
         check_selected_destinations(&metadata, Some(&indices), false, &entry.files)?;
         self.detach(entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
             .await?;
-        entry.state.lock().unwrap().options.selected_file_indices = Some(indices);
+        {
+            let mut state = entry.state.lock().unwrap();
+            state.options.selected_file_indices = Some(indices.clone());
+            let selected_set: HashSet<usize> = indices.into_iter().collect();
+            for (idx, file) in metadata.file_specs.iter().enumerate() {
+                if file.is_padding {
+                    continue;
+                }
+                if !selected_set.contains(&idx) {
+                    state
+                        .options
+                        .file_priorities
+                        .insert(idx, FilePriority::Skip);
+                } else if state.options.file_priorities.get(&idx) == Some(&FilePriority::Skip) {
+                    state.options.file_priorities.remove(&idx);
+                }
+            }
+        }
         if let Err(error) = self
             .attach(entry, bytes.clone(), metadata.clone(), true, None)
             .await
@@ -1719,6 +2290,7 @@ impl Entry {
             operation: AsyncMutex::new(()),
             bitmap: Arc::new(RwLock::new(PieceBitmap::new(0, 0, 0))),
             files,
+            path_overrides: Arc::new(RwLock::new(BTreeMap::new())),
             state: Mutex::new(EntryState {
                 base_save_dir,
                 save_dir,
@@ -1738,6 +2310,7 @@ impl Entry {
                 previous_seeding: Duration::ZERO,
                 saved_usage: persistence::Usage::default(),
                 access: None,
+                live_storage: None,
                 seen_peers: 0,
                 peer_rate_samples: HashMap::new(),
                 updated_at: created_at,
@@ -2236,6 +2809,207 @@ fn unsupported_v2() -> TorrentError {
     TorrentError::Unsupported("librqbit v8.1.1 requires a BTv1 info hash for transfers".into())
 }
 
+pub(super) fn effective_file_priority(
+    options: &TorrentAddOptions,
+    file_index: usize,
+) -> FilePriority {
+    if options
+        .selected_file_indices
+        .as_ref()
+        .is_some_and(|indices| indices.binary_search(&file_index).is_err())
+    {
+        return FilePriority::Skip;
+    }
+    options
+        .file_priorities
+        .get(&file_index)
+        .copied()
+        .unwrap_or(FilePriority::Normal)
+}
+
+fn normalize_initial_priorities(
+    metadata: &TorrentMetadata,
+    options: &mut TorrentAddOptions,
+) -> Result<(), TorrentError> {
+    if options.file_priorities.is_empty() {
+        return Ok(());
+    }
+    for &index in options.file_priorities.keys() {
+        validate_selection(metadata, &[index])?;
+    }
+    let has_skip = options
+        .file_priorities
+        .values()
+        .any(|priority| *priority == FilePriority::Skip);
+    if has_skip {
+        let mut selected: HashSet<usize> = match &options.selected_file_indices {
+            Some(indices) => indices.iter().copied().collect(),
+            None => metadata
+                .file_specs
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| !spec.is_padding)
+                .map(|(index, _)| index)
+                .collect(),
+        };
+        for (&index, &priority) in &options.file_priorities {
+            if priority == FilePriority::Skip {
+                selected.remove(&index);
+            } else {
+                selected.insert(index);
+            }
+        }
+        let mut sorted: Vec<usize> = selected.into_iter().collect();
+        sorted.sort_unstable();
+        options.selected_file_indices = Some(sorted);
+    }
+    Ok(())
+}
+
+fn compute_file_priority_order(
+    metadata: &TorrentMetadata,
+    options: &TorrentAddOptions,
+) -> Vec<usize> {
+    let mut order: Vec<(Reverse<FilePriority>, usize)> = metadata
+        .file_specs
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| !spec.is_padding)
+        .filter_map(|(index, _)| {
+            let priority = effective_file_priority(options, index);
+            (priority != FilePriority::Skip).then_some((Reverse(priority), index))
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, index)| index).collect()
+}
+
+pub(super) fn apply_path_overrides(
+    metadata: &mut TorrentMetadata,
+    save_dir: &Path,
+    overrides: &BTreeMap<usize, String>,
+) -> Result<(), TorrentError> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for (&index, rel) in overrides {
+        let validated = validate_relative_path(rel)?;
+        let spec = metadata
+            .file_specs
+            .get_mut(index)
+            .ok_or_else(|| TorrentError::NotFound(format!("file index {index}")))?;
+        if spec.is_padding {
+            return Err(TorrentError::InvalidState(format!(
+                "padding file {index} cannot be renamed"
+            )));
+        }
+        spec.relative_path = validated.clone();
+        if let Some(entry) = metadata.files.get_mut(index) {
+            entry.relative_path = validated;
+        }
+    }
+    validate_proposed_layout(&metadata.file_specs)?;
+    reresolve_metadata_paths(metadata, save_dir)
+}
+
+fn validate_proposed_layout(files: &[crate::TorrentFileSpec]) -> Result<(), TorrentError> {
+    let mut paths = BTreeSet::new();
+    for file in files.iter().filter(|file| !file.is_padding) {
+        let key = file.relative_path.to_uppercase();
+        if !paths.insert(key) {
+            return Err(TorrentError::InvalidState(
+                "target path collides with an existing file in this torrent".into(),
+            ));
+        }
+    }
+    for key in &paths {
+        for (index, _) in key.match_indices('/') {
+            if paths.contains(&key[..index]) {
+                return Err(TorrentError::InvalidState(
+                    "target path conflicts with a file or directory in this torrent".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn export_manifest(
+    bytes: &[u8],
+    trackers: Option<(Option<&String>, &[Vec<String>])>,
+    web_seeds: &[String],
+    comment: Option<&str>,
+    created_by: Option<&str>,
+) -> Result<Vec<u8>, TorrentError> {
+    use crate::bencode::{decode_with_info, encode, BencodeValue as Value};
+
+    let (root, info) = decode_with_info(bytes)?;
+    let info_raw = info.ok_or_else(|| TorrentError::Metadata("missing info dictionary".into()))?;
+    let mut fields: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    if let Some((announce, announce_list)) = trackers {
+        let tracker = |url: &String| Value::Bytes(url.as_bytes().to_vec());
+        if let Some(url) = announce {
+            fields.insert(b"announce".to_vec(), encode(&tracker(url)));
+        }
+        if !announce_list.is_empty() {
+            let mut seen = HashSet::new();
+            let mut tiers: Vec<_> = announce_list
+                .iter()
+                .map(|tier| {
+                    tier.iter()
+                        .filter(|url| seen.insert(url.as_str()))
+                        .map(tracker)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|tier| !tier.is_empty())
+                .map(Value::List)
+                .collect();
+            if let Some(url) = announce.filter(|url| !seen.contains(url.as_str())) {
+                tiers.insert(0, Value::List(vec![tracker(url)]));
+            }
+            if !tiers.is_empty() {
+                fields.insert(b"announce-list".to_vec(), encode(&Value::List(tiers)));
+            }
+        }
+    }
+    if let Some(comment) = comment {
+        fields.insert(
+            b"comment".to_vec(),
+            encode(&Value::Bytes(comment.as_bytes().to_vec())),
+        );
+    }
+    if let Some(created_by) = created_by {
+        fields.insert(
+            b"created by".to_vec(),
+            encode(&Value::Bytes(created_by.as_bytes().to_vec())),
+        );
+    }
+    fields.insert(b"info".to_vec(), info_raw.to_vec());
+    if let Value::Dict(root) = root {
+        if let Some(layers) = root.get(b"piece layers".as_slice()) {
+            fields.insert(b"piece layers".to_vec(), encode(layers));
+        }
+    }
+    if !web_seeds.is_empty() {
+        let list = Value::List(
+            web_seeds
+                .iter()
+                .map(|url| Value::Bytes(url.as_bytes().to_vec()))
+                .collect(),
+        );
+        fields.insert(b"url-list".to_vec(), encode(&list));
+    }
+
+    let mut output = b"d".to_vec();
+    for (key, value_bytes) in fields {
+        output.extend(encode(&Value::Bytes(key)));
+        output.extend_from_slice(&value_bytes);
+    }
+    output.push(b'e');
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2343,5 +3117,42 @@ mod tests {
         assert!(entry.state.lock().unwrap().options.initial_peers.is_empty());
         assert_eq!(manager.peer_summary(&id).unwrap().seen, 0);
         manager.shutdown().await;
+    }
+
+    #[test]
+    fn file_priority_ordering_places_maximum_before_high_before_normal_and_excludes_skip() {
+        let manifest = crate::build_v1_multi_file_torrent(
+            "pack",
+            &[
+                ("a.bin", &b"aaaa"[..]),
+                ("b.bin", &b"bbbb"[..]),
+                ("c.bin", &b"cccc"[..]),
+                ("d.bin", &b"dddd"[..]),
+            ],
+            4,
+        )
+        .unwrap();
+        let meta = parse_torrent_bytes(&manifest, Path::new("")).unwrap();
+        let mut options = TorrentAddOptions {
+            file_priorities: HashMap::from([
+                (0, FilePriority::Normal),
+                (1, FilePriority::Skip),
+                (2, FilePriority::High),
+                (3, FilePriority::Maximum),
+            ]),
+            ..Default::default()
+        };
+        normalize_initial_priorities(&meta, &mut options).unwrap();
+        assert_eq!(options.selected_file_indices, Some(vec![0, 2, 3]));
+        assert_eq!(compute_file_priority_order(&meta, &options), vec![3, 2, 0]);
+    }
+
+    #[test]
+    fn seed_cap_and_seeding_limits_evaluate_cleanly() {
+        assert!(!should_stop_seeding_for_seed_cap(None, Some(2)));
+        assert!(!should_stop_seeding_for_seed_cap(Some(5), None));
+        assert!(!should_stop_seeding_for_seed_cap(Some(1), Some(2)));
+        assert!(should_stop_seeding_for_seed_cap(Some(2), Some(2)));
+        assert!(should_stop_seeding_for_seed_cap(Some(4), Some(2)));
     }
 }

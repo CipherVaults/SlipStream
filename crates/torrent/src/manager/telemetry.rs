@@ -1,4 +1,7 @@
-use super::{torrent_trackers, Entry, EntryState, ManagerInner};
+use super::{
+    effective_file_priority, torrent_trackers, Entry, EntryState, FilePriority, ManagerInner,
+    TorrentFileSnapshot,
+};
 use crate::{TorrentError, TorrentVersion};
 use chrono::Utc;
 use librqbit::{api::TorrentIdOrHash, Api, TorrentStats, TorrentStatsState};
@@ -20,8 +23,12 @@ pub struct TorrentStatsReport {
     pub download_limit_bps: Option<u64>,
     pub upload_limit_bps: Option<u64>,
     pub seen_peers: u32,
-    /// librqbit 8.1.1 does not expose peer availability or tracker seed totals.
+    /// Number of other full-torrent seed peers observed by the live engine.
     pub seed_count: Option<u32>,
+    /// Effective seed-count stop cap for this torrent (per-torrent override or global default).
+    pub max_other_seeds: Option<u32>,
+    /// Validated BEP 19 HTTP(S) web seed URLs declared in the torrent metadata.
+    pub web_seeds: Vec<String>,
     pub ratio: f64,
     pub completed_pieces: usize,
     pub total_pieces: usize,
@@ -38,6 +45,32 @@ impl Entry {
             file.downloaded_bytes = file_progress(stats.as_ref(), file);
         }
         Ok(files)
+    }
+
+    pub(super) fn list_file_snapshots(&self) -> Result<Vec<TorrentFileSnapshot>, TorrentError> {
+        let state = self.state.lock().unwrap();
+        let metadata = state.metadata.as_ref().ok_or_else(super::unresolved)?;
+        let stats = state.handle.as_ref().map(|handle| handle.stats());
+        Ok(metadata
+            .files
+            .iter()
+            .map(|file| {
+                let selected = state.is_selected(file);
+                let priority = if !selected {
+                    FilePriority::Skip
+                } else {
+                    effective_file_priority(&state.options, file.index)
+                };
+                TorrentFileSnapshot {
+                    index: file.index,
+                    relative_path: file.relative_path.clone(),
+                    size_bytes: file.size_bytes,
+                    downloaded_bytes: file_progress(stats.as_ref(), file),
+                    selected,
+                    priority,
+                }
+            })
+            .collect())
     }
 
     pub(super) fn report(&self, manager: &ManagerInner) -> TorrentStatsReport {
@@ -289,6 +322,17 @@ impl Entry {
             updated_at: state.updated_at,
         };
         state.seen_peers = seen_peers;
+        let seed_count = state
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.other_seed_count());
+        let max_other_seeds = state
+            .options
+            .max_other_seeds
+            .or_else(|| *manager.global_max_other_seeds.read().unwrap());
+        let web_seeds = metadata
+            .map(|metadata| metadata.web_seeds.clone())
+            .unwrap_or_default();
         TorrentStatsReport {
             snapshot,
             initialized,
@@ -299,7 +343,9 @@ impl Entry {
             download_limit_bps: state.options.download_limit_bps,
             upload_limit_bps: state.options.upload_limit_bps,
             seen_peers,
-            seed_count: None,
+            seed_count,
+            max_other_seeds,
+            web_seeds,
             ratio,
             completed_pieces: bitmap.completed_pieces(),
             total_pieces: bitmap.total_pieces(),
@@ -326,7 +372,7 @@ impl Entry {
 }
 
 impl EntryState {
-    fn is_selected(&self, file: &TorrentFileEntry) -> bool {
+    pub(super) fn is_selected(&self, file: &TorrentFileEntry) -> bool {
         file.selected
             && self
                 .options

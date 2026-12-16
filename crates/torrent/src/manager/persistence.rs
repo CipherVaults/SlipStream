@@ -1,17 +1,19 @@
 use super::{
-    effective_torrent_dir, is_magnet_source, reresolve_metadata_paths, Entry, ManagerInner,
-    TorrentAddOptions,
+    apply_path_overrides, effective_torrent_dir, is_magnet_source, reresolve_metadata_paths,
+    should_stop_seeding_for_seed_cap, Entry, ManagerInner, TorrentAddOptions,
 };
 use crate::{
     magnet::parse_magnet_uri_with_loopback,
-    metadata::parse_wire_metadata,
+    metadata::parse_wire_metadata_with_loopback,
     ownership::{atomic_write, read_json, save_json},
     storage::{open_regular_file, payload_identity, validate_save_directory},
     TorrentError, MAX_TORRENT_BYTES,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use slipstream_protocol::TransferStatus;
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -27,6 +29,8 @@ struct Registration {
     options: TorrentAddOptions,
     extra_trackers: Vec<String>,
     resolved: bool,
+    #[serde(default)]
+    path_overrides: BTreeMap<usize, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,7 @@ impl ManagerInner {
             options: state.options.clone(),
             extra_trackers: state.extra_trackers.clone(),
             resolved: state.bytes.is_some(),
+            path_overrides: entry.path_overrides.read().unwrap().clone(),
         };
         save_json(
             &self.ownership.path(&entry.id, "active.json")?,
@@ -133,6 +138,27 @@ impl ManagerInner {
                         if let Err(error) = manager.persist_usage(&entry) {
                             tracing::warn!(id = %entry.id, %error, "could not checkpoint torrent usage");
                         }
+                        let report = entry.report(&manager);
+                        if report.snapshot.status == TransferStatus::Seeding
+                            && should_stop_seeding_for_seed_cap(
+                                report.seed_count,
+                                report.max_other_seeds,
+                            )
+                        {
+                            if let Err(error) = manager.pause_entry(&entry).await {
+                                tracing::warn!(
+                                    id = %entry.id,
+                                    %error,
+                                    "could not pause torrent after reaching max_other_seeds cap"
+                                );
+                            } else if let Err(error) = manager.persist_registration(&entry) {
+                                tracing::warn!(
+                                    id = %entry.id,
+                                    %error,
+                                    "could not persist torrent after seed cap pause"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -181,7 +207,11 @@ impl ManagerInner {
             let mut bytes = Vec::new();
             file.take(MAX_TORRENT_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            let mut metadata = parse_wire_metadata(&bytes, &saved.base_save_dir)?;
+            let mut metadata = parse_wire_metadata_with_loopback(
+                &bytes,
+                &saved.base_save_dir,
+                self.config.allow_loopback,
+            )?;
             if metadata.info_hash_v1.map(hex::encode).as_deref() != Some(id) {
                 return Err(TorrentError::Metadata(
                     "saved manifest doesn't match the torrent".into(),
@@ -189,6 +219,7 @@ impl ManagerInner {
             }
             let save_dir = effective_torrent_dir(&saved.base_save_dir, &metadata)?;
             reresolve_metadata_paths(&mut metadata, &save_dir)?;
+            apply_path_overrides(&mut metadata, &save_dir, &saved.path_overrides)?;
             super::merge_metadata_trackers(&mut metadata, &saved.extra_trackers);
             (save_dir, Some((Bytes::from(bytes), Arc::new(metadata))))
         } else {
@@ -203,6 +234,7 @@ impl ManagerInner {
             saved.options,
             self.ownership.load(id)?,
         ));
+        *entry.path_overrides.write().unwrap() = saved.path_overrides;
         entry.state.lock().unwrap().extra_trackers = saved.extra_trackers;
         self.insert(&entry)?;
         if let Some((bytes, metadata)) = manifest {

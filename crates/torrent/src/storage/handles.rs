@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock, RwLockWriteGuard,
     },
     time::{Duration, Instant},
 };
@@ -26,6 +26,7 @@ pub(crate) struct FileHandleCache {
 pub(crate) struct TorrentAccess {
     cache: Arc<FileHandleCache>,
     owner: u64,
+    rename_lock: RwLock<()>,
     policy: Mutex<AccessPolicy>,
 }
 
@@ -54,6 +55,7 @@ impl FileHandleCache {
         Arc::new(TorrentAccess {
             cache: self.clone(),
             owner: self.next_owner.fetch_add(1, Ordering::Relaxed),
+            rename_lock: RwLock::new(()),
             policy: Mutex::new(AccessPolicy {
                 paused,
                 ..Default::default()
@@ -104,6 +106,12 @@ impl TorrentAccess {
         }
     }
 
+    pub(crate) fn begin_rename(&self) -> RwLockWriteGuard<'_, ()> {
+        let guard = self.rename_lock.write().unwrap();
+        self.cache.handles.lock().unwrap().evict(self.owner);
+        guard
+    }
+
     pub(crate) fn seeding_time(&self) -> Duration {
         let policy = self.policy.lock().unwrap();
         policy.seeded.saturating_add(
@@ -124,6 +132,7 @@ impl TorrentAccess {
     ) -> anyhow::Result<T> {
         // Keep the lease inside the lock, including transient handles, so concurrent
         // opens cannot raise the number of descriptors above the configured cap.
+        let _io_guard = self.rename_lock.read().unwrap();
         let policy = self.policy.lock().unwrap();
         if policy.read_only && payload_write {
             return Err(io::Error::new(

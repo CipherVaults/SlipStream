@@ -21,6 +21,10 @@ pub(crate) fn allowed_tracker_url(raw: &str, allow_loopback: bool) -> bool {
     tracker_url(raw, allow_loopback).is_some()
 }
 
+pub(crate) fn allowed_web_seed_url(raw: &str, allow_loopback: bool) -> bool {
+    tracker_url(raw, allow_loopback).is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 pub(crate) fn validated_tracker_urls(
     urls: &[String],
     allow_loopback: bool,

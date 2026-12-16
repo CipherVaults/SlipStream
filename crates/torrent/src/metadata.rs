@@ -1,4 +1,9 @@
-use crate::{bencode, bencode::BencodeValue as Value, trackers::allowed_tracker_url, TorrentError};
+use crate::{
+    bencode,
+    bencode::BencodeValue as Value,
+    trackers::{allowed_tracker_url, allowed_web_seed_url},
+    TorrentError,
+};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use slipstream_protocol::{
@@ -42,6 +47,8 @@ pub struct TorrentMetadata {
     pub private: bool,
     pub announce: Option<String>,
     pub announce_list: Vec<Vec<String>>,
+    /// Validated BEP 19 HTTP(S) web seed URLs (`url-list`).
+    pub web_seeds: Vec<String>,
     pub comment: Option<String>,
     pub created_by: Option<String>,
     pub pieces: Vec<[u8; 20]>,
@@ -53,7 +60,15 @@ pub struct TorrentMetadata {
 }
 
 pub fn parse_torrent_bytes(bytes: &[u8], save_dir: &Path) -> Result<TorrentMetadata, TorrentError> {
-    parse_metadata(bytes, save_dir, false)
+    parse_metadata(bytes, save_dir, false, false)
+}
+
+pub(crate) fn parse_torrent_bytes_with_loopback(
+    bytes: &[u8],
+    save_dir: &Path,
+    allow_loopback: bool,
+) -> Result<TorrentMetadata, TorrentError> {
+    parse_metadata(bytes, save_dir, false, allow_loopback)
 }
 
 /// BEP 9 sends only the info dictionary. A BTv1 transfer of a hybrid torrent can
@@ -62,13 +77,22 @@ pub(crate) fn parse_wire_metadata(
     bytes: &[u8],
     save_dir: &Path,
 ) -> Result<TorrentMetadata, TorrentError> {
-    parse_metadata(bytes, save_dir, true)
+    parse_metadata(bytes, save_dir, true, false)
+}
+
+pub(crate) fn parse_wire_metadata_with_loopback(
+    bytes: &[u8],
+    save_dir: &Path,
+    allow_loopback: bool,
+) -> Result<TorrentMetadata, TorrentError> {
+    parse_metadata(bytes, save_dir, true, allow_loopback)
 }
 
 fn parse_metadata(
     bytes: &[u8],
     save_dir: &Path,
     from_v1_wire: bool,
+    allow_loopback: bool,
 ) -> Result<TorrentMetadata, TorrentError> {
     if bytes.len() > MAX_TORRENT_BYTES {
         return Err(invalid(format!(
@@ -186,6 +210,7 @@ fn parse_metadata(
         })
         .filter(|tier| !tier.is_empty())
         .collect();
+    let web_seeds = parse_web_seeds(root, allow_loopback);
     let private = match info.get(b"private".as_slice()) {
         None | Some(Value::Int(0)) => false,
         Some(Value::Int(1)) => true,
@@ -207,6 +232,7 @@ fn parse_metadata(
             .and_then(tracker_text)
             .map(str::to_owned),
         announce_list,
+        web_seeds,
         comment: optional_text(root, b"comment")?,
         created_by: optional_text(root, b"created by")?,
         pieces,
@@ -221,6 +247,38 @@ fn tracker_text(value: &Value) -> Option<&str> {
     string(value)
         .ok()
         .filter(|url| allowed_tracker_url(url, false))
+}
+
+const MAX_WEB_SEEDS: usize = 16;
+
+fn parse_web_seeds(root: &Dict, allow_loopback: bool) -> Vec<String> {
+    let mut seeds = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |value: &Value| {
+        if seeds.len() >= MAX_WEB_SEEDS {
+            return;
+        }
+        if let Ok(url) = string(value) {
+            let trimmed = url.trim();
+            if allowed_web_seed_url(trimmed, allow_loopback) && seen.insert(trimmed.to_owned()) {
+                seeds.push(trimmed.to_owned());
+            }
+        }
+    };
+    match root.get(b"url-list".as_slice()) {
+        Some(Value::Bytes(_)) => {
+            if let Some(value) = root.get(b"url-list".as_slice()) {
+                push(value);
+            }
+        }
+        Some(Value::List(values)) => {
+            for value in values {
+                push(value);
+            }
+        }
+        _ => {}
+    }
+    seeds
 }
 
 fn v1_files(
@@ -462,6 +520,26 @@ fn path_component(value: &Value) -> Result<&str, TorrentError> {
     validate_component(byte_string(value)?)
 }
 
+pub(crate) fn validate_relative_path(raw: &str) -> Result<String, TorrentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+    {
+        return Err(PathSecurityError::Traversal.into());
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        let valid = validate_component(part.as_bytes())?;
+        parts.push(valid);
+    }
+    if parts.is_empty() {
+        return Err(PathSecurityError::Empty.into());
+    }
+    Ok(parts.join("/"))
+}
+
 fn validate_component(bytes: &[u8]) -> Result<&str, TorrentError> {
     let name = std::str::from_utf8(bytes).map_err(|_| PathSecurityError::InvalidCharacter)?;
     validate_safe_filename_component(name)?;
@@ -673,5 +751,49 @@ mod tests {
             );
             assert_eq!(parsed.announce_list, [PUBLIC_TRACKERS]);
         }
+    }
+
+    #[test]
+    fn parses_bep19_url_list_and_rejects_ssrf_entries() {
+        let original = build_v1_single_file_torrent("example.bin", b"data", 4).unwrap();
+        let (root, _) = bencode::decode_with_info(&original).unwrap();
+        let Value::Dict(mut root) = root else {
+            unreachable!()
+        };
+
+        // Single byte-string url-list
+        root.insert(
+            b"url-list".to_vec(),
+            Value::Bytes(b"https://cdn.example.org/files/".to_vec()),
+        );
+        let parsed =
+            parse_torrent_bytes(&bencode::encode(&Value::Dict(root.clone())), Path::new(""))
+                .unwrap();
+        assert_eq!(parsed.web_seeds, vec!["https://cdn.example.org/files/"]);
+
+        // List url-list with mixed valid + blocked/SSRF/non-HTTP entries
+        root.insert(
+            b"url-list".to_vec(),
+            Value::List(vec![
+                Value::Bytes(b"https://cdn.example.org/files/".to_vec()),
+                Value::Bytes(b"http://mirror.example.net/files/".to_vec()),
+                Value::Bytes(b"https://cdn.example.org/files/".to_vec()), // duplicate
+                Value::Bytes(b"http://127.0.0.1/secret".to_vec()),
+                Value::Bytes(b"http://localhost/secret".to_vec()),
+                Value::Bytes(b"http://169.254.169.254/latest/meta-data/".to_vec()),
+                Value::Bytes(b"http://192.168.1.1/file".to_vec()),
+                Value::Bytes(b"udp://cdn.example.org:6969/announce".to_vec()),
+                Value::Bytes(b"file:///etc/passwd".to_vec()),
+            ]),
+        );
+        let parsed =
+            parse_torrent_bytes(&bencode::encode(&Value::Dict(root)), Path::new("")).unwrap();
+        assert_eq!(
+            parsed.web_seeds,
+            vec![
+                "https://cdn.example.org/files/",
+                "http://mirror.example.net/files/",
+            ]
+        );
     }
 }

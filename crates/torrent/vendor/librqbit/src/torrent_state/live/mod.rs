@@ -209,6 +209,7 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+    known_seed_peers: RwLock<HashSet<SocketAddr>>,
 }
 
 impl TorrentStateLive {
@@ -230,19 +231,24 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
+        let file_priorities = paused
+            .shared
+            .options
+            .file_priorities
+            .read()
+            .clone()
+            .unwrap_or_else(|| {
+                let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
+                // sort by filename, cause many torrents have random sort order.
+                pri.sort_unstable_by_key(|id| {
+                    paused
+                        .metadata
+                        .file_infos
+                        .get(*id)
+                        .map(|fi| fi.relative_filename.as_path())
+                });
+                pri
             });
-            pri
-        };
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -290,6 +296,7 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            known_seed_peers: RwLock::new(HashSet::new()),
         });
 
         state.spawn(
@@ -664,6 +671,82 @@ impl TorrentStateLive {
 
         self.peer_queue_tx.send(addr)?;
         Ok(true)
+    }
+
+    pub fn set_file_priority_order(&self, order: Vec<usize>) {
+        self.lock_write("set_file_priority_order").file_priorities = order;
+    }
+
+    pub fn add_peer(&self, addr: SocketAddr) -> anyhow::Result<bool> {
+        if self
+            .shared
+            .session
+            .upgrade()
+            .is_some_and(|session| session.is_peer_blocked(addr.ip()))
+        {
+            return Ok(false);
+        }
+        if self.add_peer_if_not_seen(addr)? {
+            return Ok(true);
+        }
+        let retry = self
+            .peers
+            .with_peer_mut(addr, "add_peer_reconnect", |peer| {
+                peer.reconnect_not_needed_peer(&self.peers)
+            })
+            .flatten();
+        if let Some(socket_addr) = retry {
+            self.peer_queue_tx.send(socket_addr)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn disconnect_peer_ip(&self, ip: std::net::IpAddr) -> usize {
+        let target = ip.to_canonical();
+        self.known_seed_peers
+            .write()
+            .retain(|addr| addr.ip().to_canonical() != target);
+        let matching: Vec<SocketAddr> = self
+            .peers
+            .states
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|addr| addr.ip().to_canonical() == target)
+            .collect();
+        let mut count = 0;
+        for addr in matching {
+            if let Some(peer) = self.peers.drop_peer(addr) {
+                count += 1;
+                match peer.get_state() {
+                    PeerState::Live(live) => {
+                        let _ = live
+                            .tx
+                            .send(WriterRequest::Disconnect(Err(anyhow::anyhow!("peer banned"))));
+                    }
+                    PeerState::Connecting(tx) => {
+                        let _ = tx.send(WriterRequest::Disconnect(Err(anyhow::anyhow!(
+                            "peer banned"
+                        ))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
+    }
+
+    pub fn other_seed_count(&self) -> u32 {
+        let total_pieces = self.lengths.total_pieces() as usize;
+        let mut seeds = self.known_seed_peers.read().clone();
+        for entry in self.peers.states.iter() {
+            if let PeerState::Live(live) = entry.value().get_state() {
+                if live.has_full_torrent(total_pieces) {
+                    seeds.insert(*entry.key());
+                }
+            }
+        }
+        u32::try_from(seeds.len()).unwrap_or(u32::MAX)
     }
 
     pub fn stats_snapshot(&self) -> StatsSnapshot {
@@ -1395,6 +1478,7 @@ impl PeerHandler {
                     .map(|s| s.all())
                 {
                     debug!("peer has full torrent");
+                    self.state.known_seed_peers.write().insert(self.addr);
                 }
             });
         self.on_bitfield_notify.notify_waiters();
@@ -1414,6 +1498,7 @@ impl PeerHandler {
             .map(|s| s.all())
         {
             debug!("peer has full torrent");
+            self.state.known_seed_peers.write().insert(self.addr);
         }
         self.state.peers.update_bitfield(self.addr, bf);
         self.on_bitfield_notify.notify_waiters();

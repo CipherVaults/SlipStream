@@ -120,6 +120,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub initial_peers: Vec<SocketAddr>,
     pub first_and_last_pieces_first: std::sync::atomic::AtomicBool,
     pub sequential_download: std::sync::atomic::AtomicBool,
+    pub file_priorities: parking_lot::RwLock<Option<Vec<usize>>>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -226,6 +227,29 @@ impl ManagedTorrent {
 
     pub fn set_file_edge_priority(&self, enabled: bool) {
         self.shared().options.first_and_last_pieces_first.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_file_priority_order(&self, order: Vec<usize>) {
+        *self.shared().options.file_priorities.write() = Some(order.clone());
+        if let Some(live) = self.live() {
+            live.set_file_priority_order(order);
+        }
+    }
+
+    pub fn add_peer(&self, addr: SocketAddr) -> anyhow::Result<bool> {
+        let Some(live) = self.live() else {
+            return Ok(false);
+        };
+        live.add_peer(addr)
+    }
+
+    pub fn disconnect_peer_ip(&self, ip: std::net::IpAddr) -> usize {
+        self.live()
+            .map_or(0, |live| live.disconnect_peer_ip(ip))
+    }
+
+    pub fn other_seed_count(&self) -> Option<u32> {
+        self.live().map(|live| live.other_seed_count())
     }
 
     pub fn id(&self) -> TorrentId {

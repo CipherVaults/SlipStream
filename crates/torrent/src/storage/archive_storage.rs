@@ -8,7 +8,7 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 #[cfg(windows)]
@@ -27,7 +27,7 @@ fn is_archive(path: &Path) -> bool {
             })
 }
 
-enum Payload {
+pub(super) enum Payload {
     Selected {
         path: PathBuf,
         identity: FileIdentity,
@@ -53,11 +53,36 @@ fn scratch_offset(gap: &Range<u64>, offset: u64, len: usize) -> io::Result<u64> 
 
 #[derive(Default)]
 pub(super) struct PayloadStorage {
-    payloads: RwLock<Vec<Option<Payload>>>,
+    payloads: Arc<RwLock<Vec<Option<Payload>>>>,
     scratch: Mutex<Option<tempfile::TempPath>>,
 }
 
+pub(super) type SharedPayloads = Arc<RwLock<Vec<Option<Payload>>>>;
+
+pub(super) fn update_live_payload_path(
+    payloads: &SharedPayloads,
+    index: usize,
+    new_path: PathBuf,
+    new_identity: FileIdentity,
+) {
+    let mut payloads = payloads.write().unwrap();
+    if let Some(Some(Payload::Selected {
+        path,
+        identity,
+        archive,
+    })) = payloads.get_mut(index)
+    {
+        *archive = is_archive(&new_path);
+        *path = new_path;
+        *identity = new_identity;
+    }
+}
+
 impl PayloadStorage {
+    pub(super) fn payloads_handle(&self) -> SharedPayloads {
+        self.payloads.clone()
+    }
+
     pub(super) fn init(
         &mut self,
         factory: &ConfinedStorageFactory,
@@ -72,8 +97,8 @@ impl PayloadStorage {
                 continue;
             }
             let payload = if factory.is_selected(index) {
-                let relative = &entry.relative_filename;
-                let path = factory.resolve(relative)?;
+                let relative = factory.effective_relative(index, &entry.relative_filename);
+                let path = factory.resolve(&relative)?;
                 let identity = factory
                     .access
                     .with_file(
@@ -81,7 +106,7 @@ impl PayloadStorage {
                         true,
                         true,
                         false,
-                        || Ok(open_payload(&path, relative, index, factory)?),
+                        || Ok(open_payload(&path, &relative, index, factory)?),
                         |file| Ok(payload_identity(file)?),
                     )
                     .with_context(|| {
@@ -106,7 +131,7 @@ impl PayloadStorage {
             };
             payloads.push(Some(payload));
         }
-        *self.payloads.get_mut().unwrap() = payloads;
+        *self.payloads.write().unwrap() = payloads;
         Ok(())
     }
 
@@ -249,7 +274,7 @@ impl PayloadStorage {
 
     pub(super) fn take(&self) -> Self {
         Self {
-            payloads: RwLock::new(std::mem::take(&mut *self.payloads.write().unwrap())),
+            payloads: self.payloads.clone(),
             scratch: Mutex::new(self.scratch.lock().unwrap().take()),
         }
     }

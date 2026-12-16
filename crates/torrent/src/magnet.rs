@@ -1,9 +1,10 @@
-use crate::{trackers::allowed_tracker_url, TorrentError};
+use crate::{peers::parse_peer_addr, trackers::allowed_tracker_url, TorrentError};
 use slipstream_protocol::{sanitize_filename, validate_magnet_uri, UrlSecurityError};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::SocketAddr};
 use url::Url;
 
 const MAX_MAGNET_TRACKERS: usize = 24;
+const MAX_MAGNET_PEER_HINTS: usize = 32;
 
 // `so` is peer/user input. Bound expansion independently of the index values.
 const MAX_SELECTED_INDICES: usize = 100_000;
@@ -20,6 +21,7 @@ pub struct ParsedMagnet {
     pub exact_length: Option<u64>,
     pub select_only: Option<Vec<usize>>,
     pub exact_sources: Vec<String>,
+    pub peer_hints: Vec<SocketAddr>,
 }
 
 impl ParsedMagnet {
@@ -62,6 +64,7 @@ pub(crate) fn parse_magnet_uri_with_loopback(
         exact_length: None,
         select_only: None,
         exact_sources: Vec::new(),
+        peer_hints: Vec::new(),
     };
     let mut selection = BTreeSet::new();
     let mut expansion_budget = MAX_SELECTED_INDICES;
@@ -89,6 +92,13 @@ pub(crate) fn parse_magnet_uri_with_loopback(
                 magnet.trackers.push(value.into_owned());
             }
             "xs" if !value.is_empty() => magnet.exact_sources.push(value.into_owned()),
+            "x.pe" if magnet.peer_hints.len() < MAX_MAGNET_PEER_HINTS => {
+                if let Ok(addr) = parse_peer_addr(&value, allow_loopback) {
+                    if !magnet.peer_hints.contains(&addr) {
+                        magnet.peer_hints.push(addr);
+                    }
+                }
+            }
             "xl" => magnet.exact_length = Some(decimal(&value)?),
             "so" => {
                 parse_selection(&value, &mut selection, &mut expansion_budget)?;
@@ -287,5 +297,30 @@ pub(crate) mod tests {
             ))
             .is_err());
         }
+    }
+
+    #[test]
+    fn parses_public_x_pe_peer_hints_and_filters_private_or_invalid_ones() {
+        let hash = "ab".repeat(20);
+        let uri = format!(
+            "magnet:?xt=urn:btih:{hash}&x.pe=1.1.1.1:6881&x.pe=[2606:4700::1111]:51413&x.pe=1.1.1.1:6881&x.pe=127.0.0.1:6881&x.pe=192.168.1.5:6881&x.pe=10.0.0.1:6881&x.pe=1.1.1.1:0&x.pe=not-a-peer"
+        );
+        let parsed = parse_magnet_uri(&uri).unwrap();
+        assert_eq!(
+            parsed.peer_hints,
+            vec![
+                "1.1.1.1:6881".parse().unwrap(),
+                "[2606:4700::1111]:51413".parse().unwrap(),
+            ]
+        );
+        let with_loopback = parse_magnet_uri_with_loopback(&uri, true).unwrap();
+        assert_eq!(
+            with_loopback.peer_hints,
+            vec![
+                "1.1.1.1:6881".parse().unwrap(),
+                "[2606:4700::1111]:51413".parse().unwrap(),
+                "127.0.0.1:6881".parse().unwrap(),
+            ]
+        );
     }
 }
