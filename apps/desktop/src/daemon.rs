@@ -4,9 +4,9 @@ use crate::{
     media_jobs::{MediaJob, MediaJobEvent, MediaJobRunOptions, ScanRequest},
     paths::{
         build_defender_scan_args, canonical_directory, confined_target, decode_sha256,
-        delete_files, ensure_safe_directory, ensure_safe_tree, hash_file, local_drive_path,
-        open_local_file, reparse, reveal_action, validate_existing_ancestors, with_completed_file,
-        write_zone_identifier, RevealAction,
+        delete_files_with_policy, ensure_safe_directory, ensure_safe_tree, hash_file,
+        local_drive_path, open_local_file, reparse, reveal_action, validate_existing_ancestors,
+        with_completed_file, write_zone_identifier, RevealAction,
     },
     pending_downloads::{
         PendingConfirmation, PendingDownloads, PendingHttpEntry, ScrubbedRequest,
@@ -55,12 +55,12 @@ use slipstream_protocol::{
     AddHttpDownloadRequest, AddMediaDownloadRequest, AddTorrentRequest, AppSettings,
     AutomationStatus, ConfirmPendingDownloadRequest, CreateTorrentRequest, CreateTorrentResult,
     DownloadCategory, DownloadQueueSpec, LogEntry, MediaProbeResult, MetalinkFileEntry,
-    NativeBridgeRequest, NativeBridgeResponse, PendingDownloadPreview, PostQueueAction, ProxyMode,
-    RefreshDownloadUrlRequest, RssFeedRule, SelectedPlaylistEntry, SettingsBackupBundle,
-    SiteAuthScheme, SiteGrabRequest, SiteGrabResult, SiteLoginEntry, TelemetryBatch,
-    TorrentFileEntry, TorrentNetworkSettings, TorrentPeerSummary, TorrentPreviewResult,
-    TorrentSeedingSettings, TransferCompletionOptions, TransferKind, TransferSnapshot,
-    TransferStatus, UpdateMode, MAX_NATIVE_MESSAGE_BYTES,
+    NativeBridgeRequest, NativeBridgeResponse, PendingDownloadPreview, PostQueueAction,
+    ProbeMediaRequest, ProxyMode, RefreshDownloadUrlRequest, RssFeedRule, SelectedPlaylistEntry,
+    SettingsBackupBundle, SiteAuthScheme, SiteGrabRequest, SiteGrabResult, SiteLoginEntry,
+    TelemetryBatch, TorrentFileEntry, TorrentNetworkSettings, TorrentPeerSummary,
+    TorrentPreviewResult, TorrentSeedingSettings, TransferCompletionOptions, TransferKind,
+    TransferSnapshot, TransferStatus, UpdateMode, MAX_NATIVE_MESSAGE_BYTES,
 };
 use slipstream_torrent::{
     Bytes, CancellationToken, TorrentAddOptions, TorrentManager, TorrentManagerConfig,
@@ -162,7 +162,23 @@ pub trait UiBridge: Send + Sync + 'static {
     fn trigger_ready_check(&self, _generation: u64) -> Result<()> {
         Ok(())
     }
+    fn trigger_exit_countdown(&self, _queue_id: &str) {}
     fn request_quit(&self);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsCheckItem {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub all_ok: bool,
+    pub metered_network: bool,
+    pub checks: Vec<DiagnosticsCheckItem>,
 }
 
 #[derive(Default)]
@@ -260,6 +276,7 @@ struct ProbeKey {
     playlist: bool,
     playlist_page_start: Option<u32>,
     headers: Vec<(String, String)>,
+    cookies_file: Option<String>,
 }
 
 impl ProbeKey {
@@ -269,6 +286,7 @@ impl ProbeKey {
             playlist,
             playlist_page_start: None,
             headers: canonical_media_headers(headers).map_err(message)?,
+            cookies_file: None,
         })
     }
 
@@ -280,6 +298,7 @@ impl ProbeKey {
             playlist,
             playlist_page_start: None,
             headers,
+            cookies_file: None,
         }
     }
 }
@@ -401,6 +420,7 @@ pub struct AppState {
     last_rss_poll: Mutex<HashMap<String, DateTime<Utc>>>,
     rss_seen: AsyncMutex<RssSeenStore>,
     rss_client: rss::FeedHttpClient,
+    stats: Arc<crate::stats::StatsStore>,
 }
 
 #[derive(Default)]
@@ -745,6 +765,12 @@ impl AppState {
         let registry_base_key = options
             .registry_base_key
             .unwrap_or_else(|| DEFAULT_BASE_KEY.to_owned());
+        let stats = Arc::new(crate::stats::StatsStore::open(
+            &data_dir.join("stats.sqlite"),
+        )?);
+        torrent
+            .manager
+            .set_global_max_other_seeds(settings.torrent_seeding.max_other_seeds);
         let state = Arc::new(Self {
             data_dir,
             vault: Mutex::new(vault),
@@ -811,6 +837,7 @@ impl AppState {
             last_rss_poll: Mutex::default(),
             rss_seen: AsyncMutex::new(rss_seen),
             rss_client,
+            stats,
         });
         for notice in [
             settings_notice,
@@ -1195,6 +1222,9 @@ impl AppState {
         } else if blocklist_changed {
             blocklist_url(network.blocklist_path.as_deref())?;
         }
+        torrent
+            .manager
+            .set_global_max_other_seeds(settings.torrent_seeding.max_other_seeds);
         let persist = (|| {
             if let Some((proxy, _)) = &proxy_change {
                 self.engine
@@ -1849,6 +1879,36 @@ impl AppState {
                     let _ = self.ui.show_main_window().await;
                 }
             }
+            PostQueueAction::Exit => {
+                let busy = |status| active(status) || status == TransferStatus::Queued;
+                let http = self.engine.snapshots();
+                if http.iter().any(|item| {
+                    item.queue_id == queue_id
+                        && (busy(item.status) || item.status == TransferStatus::Paused)
+                }) {
+                    return false;
+                }
+                if self.active_extractions.load(Ordering::SeqCst) > 0
+                    || http.iter().any(|item| busy(item.status))
+                    || self
+                        .media
+                        .read()
+                        .unwrap()
+                        .values()
+                        .any(|job| busy(job.status()))
+                    || self
+                        .torrent
+                        .read()
+                        .await
+                        .manager
+                        .list_snapshots()
+                        .into_iter()
+                        .any(|item| busy(item.status))
+                {
+                    return true;
+                }
+                self.ui.trigger_exit_countdown(queue_id);
+            }
             PostQueueAction::Sleep | PostQueueAction::Shutdown if self.allow_power_actions => {
                 let busy = |status| active(status) || status == TransferStatus::Queued;
                 let http = self.engine.snapshots();
@@ -1953,6 +2013,9 @@ impl AppState {
             batch.active_threads = batch
                 .active_threads
                 .saturating_add(u32::from(transfer.active_connections));
+        }
+        if settings.stats_enabled && batch.aggregate_down_bps > 0 {
+            let _ = self.stats.record_peak_speed(batch.aggregate_down_bps);
         }
         batch
     }
@@ -2677,6 +2740,13 @@ impl AppState {
 
     async fn on_transfer_completed(&self, snapshot: &TransferSnapshot) {
         self.announce_completion(snapshot);
+        if self.settings().stats_enabled {
+            let _ = self.stats.record_completion(
+                &snapshot.source_domain,
+                snapshot.downloaded_bytes,
+                snapshot.uploaded_bytes,
+            );
+        }
         if snapshot.kind == TransferKind::Http && !snapshot.output_superseded {
             if let Ok(path) = slipstream_protocol::safe_join_under(
                 Path::new(&snapshot.save_dir),
@@ -2727,18 +2797,41 @@ impl AppState {
             .await
     }
 
+    pub async fn probe_media_request(
+        &self,
+        request: ProbeMediaRequest,
+    ) -> Result<MediaProbeResult> {
+        let url = validate_media_url(&request.url, self.allow_loopback).inspect_err(|_| {
+            self.log_event("warn", "media", "Media probe rejected the URL");
+        })?;
+        let playlist = request
+            .playlist
+            .unwrap_or_else(|| is_pure_playlist_url(&url));
+        let mut key = ProbeKey::from_probe_headers(url.as_str(), playlist, &request.headers);
+        key.cookies_file = request
+            .cookies_file
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.settings()
+                    .default_cookies_file
+                    .filter(|s| !s.trim().is_empty())
+            });
+        Ok((*self.probe_media_shared(key).await?).clone())
+    }
+
     pub async fn probe_media_with_headers(
         &self,
         url: &str,
         playlist: Option<bool>,
         headers: &HashMap<String, String>,
     ) -> Result<MediaProbeResult> {
-        let url = validate_media_url(url, self.allow_loopback).inspect_err(|_| {
-            self.log_event("warn", "media", "Media probe rejected the URL");
-        })?;
-        let playlist = playlist.unwrap_or_else(|| is_pure_playlist_url(&url));
-        let key = ProbeKey::from_probe_headers(url.as_str(), playlist, headers);
-        Ok((*self.probe_media_shared(key).await?).clone())
+        self.probe_media_request(ProbeMediaRequest {
+            url: url.to_owned(),
+            playlist,
+            headers: headers.clone(),
+            cookies_file: None,
+        })
+        .await
     }
 
     pub(crate) async fn probe_playlist_page(
@@ -2799,6 +2892,11 @@ impl AppState {
                                 .map_err(message)?;
                             let url = validate_media_url(&key.url, allow_loopback)?;
                             let (proxy, cookies_from_browser) = media_network_options(&settings, &vault, &url)?;
+                            let cookies_file = key.cookies_file.as_deref().map(PathBuf::from);
+                            if let Some(cf) = &cookies_file {
+                                slipstream_media::validate_netscape_cookie_file(cf)
+                                    .map_err(|e| format!("Invalid cookies.txt file: {e}"))?;
+                            }
                             timeout(Duration::from_secs(45), run_media_probe(&toolchain_cache, settings, resource_dir, url, allow_loopback, ProbeOptions {
                                 playlist: key.playlist,
                                 playlist_page_start: key.playlist_page_start,
@@ -2806,6 +2904,7 @@ impl AppState {
                                 headers: key.headers.iter().cloned().collect(),
                                 proxy,
                                 cookies_from_browser,
+                                cookies_file,
                             })).await.map_err(|_| "Media probe timed out. Try again or refresh the link.".to_owned())?
                         } => result.map(Arc::new),
                     };
@@ -2980,6 +3079,21 @@ impl AppState {
             .lock()
             .unwrap()
             .map_or(settings.global_speed_limit_bps, |(rate, _)| rate);
+        let cookies_file = request
+            .cookies_file
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                settings
+                    .default_cookies_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(PathBuf::from);
+        if let Some(cf) = &cookies_file {
+            slipstream_media::validate_netscape_cookie_file(cf)
+                .map_err(|e| format!("Invalid cookies.txt file: {e}"))?;
+        }
         job.start(MediaJobRunOptions {
             settings,
             resource_dir: self.resource_dir.clone(),
@@ -2992,6 +3106,8 @@ impl AppState {
                 cache_dir: Some(self.ytdlp_cache_path()),
                 proxy,
                 cookies_from_browser,
+                cookies_file,
+                sequential_head_priority: true,
                 sponsorblock_remove: power.sponsorblock_remove,
                 embed_chapters: !request.override_embed_preferences && power.embed_chapters,
                 split_chapters: power.split_chapters,
@@ -3176,6 +3292,116 @@ impl AppState {
             .manager
             .list_files(id)
             .map_err(message)
+    }
+
+    pub async fn list_torrent_file_snapshots(
+        &self,
+        id: &str,
+    ) -> Result<Vec<slipstream_torrent::TorrentFileSnapshot>> {
+        self.torrent
+            .read()
+            .await
+            .manager
+            .list_file_snapshots(id)
+            .map_err(message)
+    }
+
+    pub async fn set_torrent_file_priority(
+        &self,
+        id: &str,
+        file_index: usize,
+        priority: slipstream_torrent::FilePriority,
+    ) -> Result<()> {
+        let _operation = self.operation().await?;
+        let mut updates = HashMap::new();
+        updates.insert(file_index, priority);
+        self.torrent
+            .write()
+            .await
+            .manager
+            .set_file_priorities(id, updates)
+            .await
+            .map_err(message)?;
+        self.torrent_changed.notify_one();
+        Ok(())
+    }
+
+    pub async fn rename_torrent_entry(
+        &self,
+        id: &str,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<()> {
+        let _operation = self.operation().await?;
+        self.torrent
+            .write()
+            .await
+            .manager
+            .rename_torrent_entry(id, old_relative_path, new_relative_path)
+            .await
+            .map_err(message)?;
+        self.torrent_changed.notify_one();
+        Ok(())
+    }
+
+    pub async fn add_torrent_peer(&self, id: &str, addr: &str) -> Result<String> {
+        let _operation = self.operation().await?;
+        let sock = self
+            .torrent
+            .read()
+            .await
+            .manager
+            .add_peer(id, addr)
+            .await
+            .map_err(message)?;
+        Ok(sock.to_string())
+    }
+
+    pub async fn ban_torrent_peer(&self, ip_text: &str) -> Result<()> {
+        let _operation = self.operation().await?;
+        let ip: std::net::IpAddr = ip_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid IP address: {ip_text}"))?;
+        self.torrent
+            .read()
+            .await
+            .manager
+            .ban_peer(ip)
+            .await
+            .map_err(message)
+    }
+
+    pub async fn set_torrent_max_other_seeds(
+        &self,
+        id: &str,
+        max_other_seeds: Option<u32>,
+    ) -> Result<()> {
+        let _operation = self.operation().await?;
+        self.torrent
+            .read()
+            .await
+            .manager
+            .set_max_other_seeds(id, max_other_seeds)
+            .await
+            .map_err(message)
+    }
+
+    pub async fn save_torrent_file_as(&self, id: &str, output_path: &Path) -> Result<usize> {
+        let bytes = self
+            .torrent
+            .read()
+            .await
+            .manager
+            .export_torrent_bytes(id)
+            .map_err(message)?;
+        let len = bytes.len();
+        let target = output_path.to_path_buf();
+        tokio::task::spawn_blocking(move || write_atomically(&target, &bytes))
+            .await
+            .map_err(message)?
+            .map_err(message)?;
+        Ok(len)
     }
 
     pub async fn set_torrent_files(&self, id: &str, indices: Vec<usize>) -> Result<()> {
@@ -3600,7 +3826,22 @@ impl AppState {
     }
 
     pub async fn bulk_remove(&self, ids: &[String], delete_files: bool) -> usize {
-        run_bulk(ids, async |id| self.cancel_transfer(id, delete_files).await).await
+        let permanent = !self.settings().delete_to_recycle_bin;
+        self.bulk_remove_with_policy(ids, delete_files, permanent)
+            .await
+    }
+
+    pub async fn bulk_remove_with_policy(
+        &self,
+        ids: &[String],
+        delete_files: bool,
+        permanent: bool,
+    ) -> usize {
+        run_bulk(ids, async |id| {
+            self.cancel_transfer_with_policy(id, delete_files, permanent)
+                .await
+        })
+        .await
     }
 
     pub async fn bulk_set_speed_limit(
@@ -3650,6 +3891,17 @@ impl AppState {
     }
 
     pub async fn cancel_transfer(&self, id: &str, remove_files: bool) -> Result<()> {
+        let permanent = !self.settings().delete_to_recycle_bin;
+        self.cancel_transfer_with_policy(id, remove_files, permanent)
+            .await
+    }
+
+    pub async fn cancel_transfer_with_policy(
+        &self,
+        id: &str,
+        remove_files: bool,
+        permanent: bool,
+    ) -> Result<()> {
         let _operation = self.operation().await?;
         if let Some(mut snapshot) = self.http_snapshot(id) {
             if !matches!(
@@ -3678,7 +3930,7 @@ impl AppState {
                 }
                 tokio::task::spawn_blocking(move || {
                     let _outputs = outputs;
-                    delete_files(Path::new(&snapshot.save_dir), &paths)
+                    delete_files_with_policy(Path::new(&snapshot.save_dir), &paths, permanent)
                 })
                 .await
                 .map_err(message)?
@@ -3697,18 +3949,45 @@ impl AppState {
                 .media_finished
                 .send(MediaJobEvent::QueueChanged(snapshot.playlist_id.clone()));
             if remove_files {
-                remove_outputs(snapshot.save_dir.into(), job.outputs()).await?;
+                remove_outputs_with_policy(snapshot.save_dir.into(), job.outputs(), permanent)
+                    .await?;
             }
             self.remove_media_job(id, snapshot.playlist_id.as_deref())?;
         } else {
+            let recycle_info = if remove_files && !permanent {
+                let torrent = self.torrent.read().await;
+                let snap = torrent.manager.snapshot(id).ok();
+                let files = torrent.manager.list_files(id).ok();
+                snap.zip(files).map(|(s, f)| {
+                    let paths: Vec<String> = f
+                        .into_iter()
+                        .filter(|entry| entry.selected)
+                        .map(|entry| entry.relative_path)
+                        .collect();
+                    (PathBuf::from(s.save_dir), paths)
+                })
+            } else {
+                None
+            };
+            let manager_delete = remove_files && permanent;
             let skipped = self
                 .torrent
                 .read()
                 .await
                 .manager
-                .remove(id, remove_files)
+                .remove(id, manager_delete)
                 .await
                 .map_err(message)?;
+            if let Some((save_dir, paths)) = recycle_info {
+                if !paths.is_empty() {
+                    tokio::task::spawn_blocking(move || {
+                        delete_files_with_policy(&save_dir, &paths, false)
+                    })
+                    .await
+                    .map_err(message)?
+                    .map_err(message)?;
+                }
+            }
             if !skipped.is_empty() {
                 self.log_event(
                     "info",
@@ -3742,6 +4021,360 @@ impl AppState {
             format!("Transfer canceled and removed ({id})"),
         );
         Ok(())
+    }
+
+    pub fn get_statistics(&self) -> Result<crate::stats::StatisticsSummary> {
+        self.stats.get_statistics()
+    }
+
+    pub fn reset_statistics(&self) -> Result<()> {
+        self.stats.reset_statistics()
+    }
+
+    pub fn set_transfer_connections(&self, id: &str, count: u8) -> Result<u8> {
+        self.engine
+            .set_transfer_connections(id, count)
+            .map_err(message)
+    }
+
+    pub async fn preview_transfer(&self, id: &str) -> Result<slipstream_media::PreviewReadiness> {
+        let candidate = if let Some(snap) = self.http_snapshot(id) {
+            if snap.status == TransferStatus::Completed {
+                slipstream_protocol::safe_join_under(Path::new(&snap.save_dir), &snap.filename)
+                    .map_err(message)?
+            } else {
+                slipstream_protocol::safe_join_under(
+                    Path::new(&snap.save_dir),
+                    &format!(".{id}.slipstream-part"),
+                )
+                .map_err(message)?
+            }
+        } else if let Some(job) = self.media_job(id) {
+            let snap = job.snapshot();
+            if snap.status == TransferStatus::Completed {
+                let first = job.outputs().into_iter().next().unwrap_or(snap.filename);
+                slipstream_protocol::safe_join_under(Path::new(&snap.save_dir), &first)
+                    .map_err(message)?
+            } else if let Some(stage_file) = job.preview_candidate_path() {
+                stage_file
+            } else {
+                return Ok(slipstream_media::PreviewReadiness::Buffering {
+                    available_bytes: snap.downloaded_bytes,
+                    required_bytes: slipstream_media::DEFAULT_PREVIEW_MIN_BYTES,
+                });
+            }
+        } else {
+            return Err("Preview is available for active HTTP and Media transfers".into());
+        };
+
+        let readiness = tokio::task::spawn_blocking(move || {
+            slipstream_media::check_preview_ready(
+                &candidate,
+                slipstream_media::DEFAULT_PREVIEW_MIN_BYTES,
+            )
+        })
+        .await
+        .map_err(message)?;
+
+        if let slipstream_media::PreviewReadiness::Ready { ref path, .. } = readiness {
+            let open_path = path.clone();
+            tokio::task::spawn_blocking(move || crate::win32::open_file(&open_path))
+                .await
+                .map_err(message)?
+                .map_err(message)?;
+        }
+        Ok(readiness)
+    }
+
+    pub fn is_completed_file_missing(snapshot: &TransferSnapshot) -> bool {
+        if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
+            return false;
+        }
+        let Ok(path) =
+            slipstream_protocol::safe_join_under(Path::new(&snapshot.save_dir), &snapshot.filename)
+        else {
+            return false;
+        };
+        !path.exists()
+    }
+
+    pub async fn remove_missing_completed(&self) -> usize {
+        let batch = self.snapshot().await;
+        let missing_ids: Vec<String> = batch
+            .transfers
+            .iter()
+            .filter(|t| Self::is_completed_file_missing(t))
+            .map(|t| t.id.clone())
+            .collect();
+        let mut removed = 0usize;
+        for id in &missing_ids {
+            if self
+                .cancel_transfer_with_policy(id, false, false)
+                .await
+                .is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub async fn export_transfer_sspart(
+        &self,
+        id: &str,
+        output_path: &Path,
+    ) -> Result<crate::transfer_backup::SspartManifest> {
+        let Some(snapshot) = self.http_snapshot(id) else {
+            return Err("Transfer not found or not an HTTP download".into());
+        };
+        let part_path = slipstream_protocol::safe_join_under(
+            Path::new(&snapshot.save_dir),
+            &format!(".{id}.slipstream-part"),
+        )
+        .map_err(message)?;
+        let out = output_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::export_sspart_package(&snapshot, &part_path, &out, None)
+        })
+        .await
+        .map_err(message)?
+    }
+
+    pub async fn import_transfer_sspart(
+        &self,
+        package_path: &Path,
+        target_save_dir: Option<&Path>,
+    ) -> Result<String> {
+        let save_dir = target_save_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(self.settings().default_download_dir));
+        let pkg = package_path.to_path_buf();
+        let dir_clone = save_dir.clone();
+        let imported = tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::import_sspart_package(&pkg, &dir_clone)
+        })
+        .await
+        .map_err(message)??;
+        self.add_http_download(AddHttpDownloadRequest {
+            url: imported.manifest.source_url,
+            filename: Some(imported.manifest.filename),
+            save_dir: Some(save_dir.to_string_lossy().into_owned()),
+            expected_sha256: imported.manifest.expected_sha256,
+            expected_size_bytes: imported.manifest.total_bytes,
+            start_paused: true,
+            ..AddHttpDownloadRequest::default()
+        })
+        .await
+    }
+
+    pub async fn export_download_list_backup(&self, path: &Path) -> Result<usize> {
+        let batch = self.snapshot().await;
+        let target = path.to_path_buf();
+        let version = crate::desktop_version().to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::export_download_list_backup(&target, &batch.transfers, &version)
+        })
+        .await
+        .map_err(message)?
+    }
+
+    pub async fn import_download_list_backup(&self, path: &Path) -> Result<usize> {
+        let src = path.to_path_buf();
+        let bundle = tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::load_download_list_backup(&src)
+        })
+        .await
+        .map_err(message)??;
+        let mut imported = 0usize;
+        for entry in bundle.entries {
+            let res = match entry.kind {
+                TransferKind::Http => {
+                    self.add_http_download(AddHttpDownloadRequest {
+                        url: entry.source_url,
+                        filename: Some(entry.filename),
+                        save_dir: Some(entry.save_dir),
+                        queue_id: Some(entry.queue_id),
+                        expected_size_bytes: entry.total_bytes,
+                        start_paused: true,
+                        ..AddHttpDownloadRequest::default()
+                    })
+                    .await
+                }
+                TransferKind::Torrent => {
+                    self.add_torrent(AddTorrentRequest {
+                        source: entry.source_url,
+                        save_dir: Some(entry.save_dir),
+                        start_paused: true,
+                        ..AddTorrentRequest::default()
+                    })
+                    .await
+                }
+                TransferKind::Media => {
+                    self.add_media_download(AddMediaDownloadRequest {
+                        url: entry.source_url,
+                        filename: Some(entry.filename),
+                        save_dir: Some(entry.save_dir),
+                        ..AddMediaDownloadRequest::default()
+                    })
+                    .await
+                }
+            };
+            if res.is_ok() {
+                imported += 1;
+            }
+        }
+        Ok(imported)
+    }
+
+    pub fn preview_settings_backup(
+        &self,
+        path: &Path,
+    ) -> Result<crate::transfer_backup::SettingsBackupPreview> {
+        crate::transfer_backup::preview_settings_backup(path)
+    }
+
+    pub async fn import_settings_sections(
+        &self,
+        path: &Path,
+        sections: &[crate::transfer_backup::SettingsSection],
+    ) -> Result<AppSettings> {
+        let current = self.settings();
+        let src = path.to_path_buf();
+        let secs = sections.to_vec();
+        let merged = tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::import_settings_sections(&current, &src, &secs)
+        })
+        .await
+        .map_err(message)??;
+        self.save_settings(merged).await?;
+        Ok(self.settings())
+    }
+
+    pub async fn run_diagnostics(&self) -> DiagnosticsReport {
+        let mut checks = Vec::new();
+        let tc = self.get_toolchain_status().await;
+        let ytdlp_ok = tc.ytdlp_path.is_some();
+        checks.push(DiagnosticsCheckItem {
+            name: "yt-dlp helper".into(),
+            status: if ytdlp_ok {
+                "Ready".into()
+            } else {
+                "Missing".into()
+            },
+            detail: tc
+                .ytdlp_path
+                .clone()
+                .unwrap_or_else(|| "Not found (install in Settings > Media)".into()),
+            ok: ytdlp_ok,
+        });
+        let ffmpeg_ok = tc.ffmpeg_path.is_some();
+        checks.push(DiagnosticsCheckItem {
+            name: "FFmpeg helper".into(),
+            status: if ffmpeg_ok {
+                "Ready".into()
+            } else {
+                "Missing".into()
+            },
+            detail: tc
+                .ffmpeg_path
+                .clone()
+                .unwrap_or_else(|| "Not found (optional for audio/remux)".into()),
+            ok: ffmpeg_ok,
+        });
+
+        let browsers =
+            crate::tools::list_browsers(&self.registry_base_key, self.resource_dir.as_deref());
+        let installed_browsers = browsers.iter().filter(|b| b.installed).count();
+        let registered_browsers = browsers
+            .iter()
+            .filter(|b| b.installed && b.native_host_registered)
+            .count();
+        let hosts_ok = installed_browsers == 0 || registered_browsers > 0;
+        checks.push(DiagnosticsCheckItem {
+            name: "Browser Native Hosts".into(),
+            status: format!("{registered_browsers}/{installed_browsers} registered"),
+            detail: if hosts_ok {
+                "Native messaging host registrations look healthy".into()
+            } else {
+                "No installed browser has SlipStream native host registered".into()
+            },
+            ok: hosts_ok,
+        });
+
+        let download_dir = PathBuf::from(self.settings().default_download_dir);
+        let dir_check = tokio::task::spawn_blocking(move || {
+            let writable = std::fs::create_dir_all(&download_dir).is_ok() && {
+                let probe = download_dir.join(format!(
+                    ".slipstream-diag-{}.tmp",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let ok = std::fs::write(&probe, b"ok").is_ok();
+                let _ = std::fs::remove_file(&probe);
+                ok
+            };
+            let space = crate::win32::disk_space_info(&download_dir);
+            (download_dir, writable, space)
+        })
+        .await
+        .unwrap_or_else(|_| (PathBuf::new(), false, None));
+        let space_detail = match dir_check.2 {
+            Some((free, total)) => format!(
+                "{} free of {} ({})",
+                crate::view_model::format_bytes(free),
+                crate::view_model::format_bytes(total),
+                dir_check.0.display()
+            ),
+            None => format!("{} (free space unavailable)", dir_check.0.display()),
+        };
+        checks.push(DiagnosticsCheckItem {
+            name: "Download Folder".into(),
+            status: if dir_check.1 {
+                "Writable".into()
+            } else {
+                "Unwritable".into()
+            },
+            detail: space_detail,
+            ok: dir_check.1,
+        });
+
+        let metered = slipstream_media::is_metered_connection();
+        checks.push(DiagnosticsCheckItem {
+            name: "Network Connection".into(),
+            status: if metered {
+                "Metered".into()
+            } else {
+                "Unmetered".into()
+            },
+            detail: if metered {
+                "Metered network detected; background helper updates will defer when enabled".into()
+            } else {
+                "Standard unmetered network connection".into()
+            },
+            ok: true,
+        });
+
+        let loopback_ok = std::net::TcpListener::bind("127.0.0.1:0").is_ok();
+        checks.push(DiagnosticsCheckItem {
+            name: "Loopback Stack".into(),
+            status: if loopback_ok {
+                "Healthy".into()
+            } else {
+                "Blocked".into()
+            },
+            detail: if loopback_ok {
+                "Local TCP loopback bind succeeded".into()
+            } else {
+                "Could not bind 127.0.0.1 ephemeral socket".into()
+            },
+            ok: loopback_ok,
+        });
+
+        let all_ok = checks.iter().all(|c| c.ok);
+        DiagnosticsReport {
+            all_ok,
+            metered_network: metered,
+            checks,
+        }
     }
 
     async fn transfer_paths(&self, id: &str) -> Result<(PathBuf, Vec<String>)> {
@@ -4700,6 +5333,14 @@ async fn run_media_probe(
     }
     ensure_public_media_host(&url, allow_loopback).await?;
     let helpers = crate::media_jobs::media_helper_store()?;
+    if settings.media_power.auto_update_helpers {
+        if let Some(store) = &helpers {
+            store.check_in_background_with_policy(
+                slipstream_media::autoupdate::HelperKind::YtDlp,
+                settings.defer_helper_updates_on_metered,
+            );
+        }
+    }
     if let Err(error) = &binary {
         if settings.ytdlp_path.is_some() || helpers.is_none() {
             return Err(error.clone());
@@ -4731,8 +5372,12 @@ fn created(transfer_id: String) -> NativeBridgeResponse {
     NativeBridgeResponse::TransferCreated { transfer_id }
 }
 
-async fn remove_outputs(root: PathBuf, paths: Vec<String>) -> Result<()> {
-    tokio::task::spawn_blocking(move || delete_files(&root, &paths))
+async fn remove_outputs_with_policy(
+    root: PathBuf,
+    paths: Vec<String>,
+    permanent: bool,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || delete_files_with_policy(&root, &paths, permanent))
         .await
         .map_err(message)?
         .map_err(message)
@@ -4798,9 +5443,16 @@ async fn watch_media_jobs(
                             let snapshot = job.snapshot();
                             match snapshot.status {
                                 TransferStatus::Completed => state.on_transfer_completed(&snapshot).await,
-                                TransferStatus::Failed => state.log_event(
-                                    "error", "media", format!("Download failed ({transfer_id})"),
-                                ),
+                                TransferStatus::Failed => {
+                                    if state.settings().stats_enabled {
+                                        let _ = state.stats.record_failure(&snapshot.source_domain);
+                                    }
+                                    state.log_event(
+                                        "error",
+                                        "media",
+                                        format!("Download failed ({transfer_id})"),
+                                    );
+                                }
                                 _ => {}
                             }
                         }
@@ -5009,6 +5661,7 @@ async fn scan_torrent_completions(state: &AppState, scans: &mpsc::Sender<ScanReq
         return;
     };
     let mut completed = Vec::new();
+    let mut newly_completed = Vec::new();
     {
         let torrent = state.torrent.read().await;
         let mut pending = state.torrent_completions.lock().unwrap();
@@ -5024,6 +5677,9 @@ async fn scan_torrent_completions(state: &AppState, scans: &mpsc::Sender<ScanReq
             };
             if report.snapshot.status == TransferStatus::Failed {
                 if failures.insert(id.clone()) {
+                    if state.settings().stats_enabled {
+                        let _ = state.stats.record_failure(&report.snapshot.source_domain);
+                    }
                     state.log_event("error", "torrent", format!("Download failed ({id})"));
                 }
                 return true;
@@ -5033,7 +5689,7 @@ async fn scan_torrent_completions(state: &AppState, scans: &mpsc::Sender<ScanReq
                 return true;
             }
             if announced.insert(id.clone()) {
-                state.announce_completion(&report.snapshot);
+                newly_completed.push(report.snapshot.clone());
             }
             let Ok(files) = torrent.manager.list_files(id) else {
                 return false;
@@ -5087,6 +5743,9 @@ async fn scan_torrent_completions(state: &AppState, scans: &mpsc::Sender<ScanReq
             }
             marking_pending || retry_scan
         });
+    }
+    for snapshot in newly_completed {
+        state.on_transfer_completed(&snapshot).await;
     }
     if completed.is_empty() {
         return;

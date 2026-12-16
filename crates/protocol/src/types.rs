@@ -413,6 +413,20 @@ pub struct AddMediaDownloadRequest {
     /// The desktop dialog supplied explicit chapter and cover choices.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_embed_preferences: bool,
+    /// Optional path to a validated Netscape `cookies.txt` file for authenticated media downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProbeMediaRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<bool>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +516,7 @@ pub enum PostQueueAction {
     #[default]
     None,
     Notify,
+    Exit,
     Sleep,
     Shutdown,
 }
@@ -648,6 +663,10 @@ fn default_show_dialog() -> bool {
 
 fn default_sort_column() -> String {
     "date".to_owned()
+}
+
+fn default_speed_unit() -> String {
+    "bytes".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -976,6 +995,16 @@ pub struct AppSettings {
     pub media_power: MediaPowerSettings,
     #[serde(default = "default_show_dialog")]
     pub auto_discover_checksums: bool,
+    #[serde(default = "default_show_dialog")]
+    pub delete_to_recycle_bin: bool,
+    #[serde(default = "default_show_dialog")]
+    pub stats_enabled: bool,
+    #[serde(default = "default_speed_unit")]
+    pub speed_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cookies_file: Option<String>,
+    #[serde(default = "default_show_dialog")]
+    pub defer_helper_updates_on_metered: bool,
 }
 
 impl AppSettings {
@@ -1034,6 +1063,11 @@ impl Default for AppSettings {
             remote_control: RemoteControlConfig::default(),
             media_power: MediaPowerSettings::default(),
             auto_discover_checksums: true,
+            delete_to_recycle_bin: true,
+            stats_enabled: true,
+            speed_unit: default_speed_unit(),
+            default_cookies_file: None,
+            defer_helper_updates_on_metered: true,
         }
     }
 }
@@ -1274,6 +1308,8 @@ pub struct TorrentSeedingSettings {
     pub max_seed_minutes: Option<u32>,
     #[serde(default = "default_show_dialog")]
     pub stop_seeding_on_limit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_other_seeds: Option<u32>,
 }
 
 impl Default for TorrentSeedingSettings {
@@ -1282,6 +1318,7 @@ impl Default for TorrentSeedingSettings {
             max_seed_ratio_hundredths: None,
             max_seed_minutes: None,
             stop_seeding_on_limit: true,
+            max_other_seeds: None,
         }
     }
 }

@@ -29,7 +29,11 @@ pub mod shell;
 #[cfg(windows)]
 pub mod shutdown;
 #[cfg(windows)]
+pub mod stats;
+#[cfg(windows)]
 mod tools;
+#[cfg(windows)]
+pub mod transfer_backup;
 pub mod updater;
 #[cfg(windows)]
 pub mod vault;
@@ -46,7 +50,7 @@ slint::include_modules!();
 #[cfg(windows)]
 pub use daemon::{
     expand_wildcard_urls, AppState, BatchAddSummary, CompletionAlert, DaemonOptions,
-    OpenPickerEvent, UiBridge,
+    DiagnosticsCheckItem, DiagnosticsReport, OpenPickerEvent, UiBridge,
 };
 #[cfg(windows)]
 pub use settings::{match_category_for_filename, next_numbered_filename, resolve_category_dir};

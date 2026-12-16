@@ -964,6 +964,79 @@ pub fn pick_save_torrent_file(owner: isize, default_name: &str) -> Option<String
     )
 }
 
+pub fn pick_cookies_file(owner: isize) -> Option<String> {
+    pick_dialog_file(
+        owner,
+        false,
+        None,
+        windows_sys::w!("Netscape Cookies (*.txt)"),
+        windows_sys::w!("*.txt"),
+        windows_sys::w!("txt"),
+    )
+}
+
+pub fn pick_sspart_file(save: bool, default_name: Option<&str>, owner: isize) -> Option<String> {
+    pick_dialog_file(
+        owner,
+        save,
+        default_name,
+        windows_sys::w!("SlipStream Transfer Package (*.sspart)"),
+        windows_sys::w!("*.sspart"),
+        windows_sys::w!("sspart"),
+    )
+}
+
+/// Move a local file or directory to the Windows Recycle Bin using `SHFileOperationW`.
+/// Callers MUST perform all safe-path, confinement, junction, and ownership checks first.
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    if !path.is_absolute() {
+        return Err("Recycle Bin path must be absolute".into());
+    }
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err("Recycle Bin path cannot be empty".into());
+    }
+    let wide: Vec<u16> = raw.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("Recycle Bin path contains NUL byte".into());
+    }
+    // Strip extended-length prefix `\\?\` because SHFileOperationW rejects it.
+    let stripped: Vec<u16> = if wide.starts_with(&[92, 92, 63, 92]) {
+        wide[4..].to_vec()
+    } else {
+        wide
+    };
+    // Double-NUL terminated list of paths required by SHFILEOPSTRUCTW.pFrom.
+    let mut from = stripped;
+    from.push(0);
+    from.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: null_mut(),
+        lpszProgressTitle: null(),
+    };
+
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("SHFileOperationW failed with code {code}"));
+    }
+    if op.fAnyOperationsAborted != 0 {
+        return Err("Recycle Bin operation was aborted".into());
+    }
+    Ok(())
+}
+
 pub fn is_fullscreen_app_active() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -1173,7 +1246,8 @@ pub fn execute_power_action(action: slipstream_protocol::PostQueueAction) -> Res
     #[cfg(not(test))]
     match action {
         slipstream_protocol::PostQueueAction::None
-        | slipstream_protocol::PostQueueAction::Notify => Ok(()),
+        | slipstream_protocol::PostQueueAction::Notify
+        | slipstream_protocol::PostQueueAction::Exit => Ok(()),
         slipstream_protocol::PostQueueAction::Sleep => {
             use windows_sys::Win32::System::Power::SetSuspendState;
             let _privilege = ShutdownPrivilegeGuard::enable()?;

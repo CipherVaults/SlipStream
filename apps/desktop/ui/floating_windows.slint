@@ -12,7 +12,7 @@ import {
     StyledLineEdit,
     StyledSelect,
 } from "./widgets.slint";
-import { ConnectionRowModel, TorrentPeerRowModel } from "./app_types.slint";
+import { ConnectionRowModel, MiniTransferRowModel, TorrentPeerRowModel } from "./app_types.slint";
 
 export component DropBasketWindow inherits Window {
     title: "SlipStream Drop Basket";
@@ -754,9 +754,9 @@ export component DownloadProgressWindow inherits Window {
     in-out property <bool> speed-limiter-enabled: false;
     in-out property <string> speed-limit-value: "512";
     in-out property <int> speed-limit-unit: 0; // 0=KB/s, 1=MB/s
-    in property <bool> options-loading: true;
+    in property <bool> options-loading: false;
     in-out property <bool> opt-show-complete: true;
-    in-out property <bool> opt-auto-close: false;
+    in-out property <bool> opt-auto-close: true;
     in-out property <bool> opt-open-folder: false;
 
     callback start-drag();
@@ -766,6 +766,10 @@ export component DownloadProgressWindow inherits Window {
     callback cancel-transfer-clicked();
     in property <bool> can-keep-stream: false;
     callback keep-stream-clicked();
+    in property <bool> can-preview: false;
+    in property <int> connections-count: 0;
+    callback preview-clicked();
+    callback change-connections(int);
     callback stop-transfer-clicked();
     callback toggle-details-clicked();
     callback apply-speed-limit(bool, string, int);
@@ -948,6 +952,42 @@ export component DownloadProgressWindow inherits Window {
                         SegmentProgressBar {
                             segments: root.segments;
                             tone: root.segment-tone;
+                        }
+
+                        if !root.is-torrent && !root.is-completed : HorizontalLayout {
+                            spacing: 8px;
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+                                Text {
+                                    text: "Connections: " + root.connections-count;
+                                    font-size: 11.5px;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                }
+                                GhostButton {
+                                    label: "-";
+                                    btn-height: 24px;
+                                    pad-x: 8px;
+                                    enabled: root.connections-count > 1;
+                                    clicked => { root.change-connections(-1); }
+                                }
+                                GhostButton {
+                                    label: "+";
+                                    btn-height: 24px;
+                                    pad-x: 8px;
+                                    enabled: root.connections-count < 32;
+                                    clicked => { root.change-connections(1); }
+                                }
+                            }
+                            if root.can-preview : GhostButton {
+                                label: "Preview";
+                                btn-height: 24px;
+                                pad-x: 10px;
+                                clicked => { root.preview-clicked(); }
+                            }
                         }
 
                         if root.show-details && root.is-torrent : VerticalLayout {
@@ -1319,6 +1359,156 @@ export component DownloadCompleteWindow inherits Window {
                     GhostButton {
                         label: "Close";
                         clicked => { root.close-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MiniModeWindow inherits Window {
+    in property <string> speed-text: "0 B/s";
+    in property <int> active-count: 0;
+    in property <float> overall-percent: 0;
+    in property <[MiniTransferRowModel]> items: [];
+
+    callback start-drag();
+    callback restore-clicked();
+    callback pause-all-clicked();
+    callback resume-all-clicked();
+    callback close-clicked();
+
+    title: "SlipStream Mini";
+    icon: @image-url("../icons/icon.png");
+    width: 340px;
+    height: 224px;
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.bg-canvas;
+    default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-size;
+
+    Rectangle {
+        background: Theme.bg-canvas;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        clip: true;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            FloatingChrome {
+                title-text: "SlipStream Mini · " + root.speed-text;
+                show-minimize: false;
+                start-drag => { root.start-drag(); }
+                close-clicked => { root.close-clicked(); }
+            }
+
+            Rectangle { height: 1px; background: Theme.border; }
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 10px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.active-count == 0
+                            ? "Idle"
+                            : (root.active-count == 1 ? "1 active transfer" : root.active-count + " active transfers");
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-1;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: Math.round(root.overall-percent) + "%";
+                        font-family: Theme.font-mono;
+                        font-size: 11.5px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    height: 5px;
+                    border-radius: 3px;
+                    background: Theme.bg-elevated;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width * Math.clamp(root.overall-percent / 100.0, 0.0, 1.0);
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
+                }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 4px;
+                    if root.items.length == 0 : Text {
+                        text: "No active downloads";
+                        font-size: 11.5px;
+                        color: Theme.text-3;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    for item in root.items : HorizontalLayout {
+                        height: 22px;
+                        spacing: 6px;
+                        Text {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            text: item.filename;
+                            font-size: 11.5px;
+                            color: item.is-paused ? Theme.text-3 : Theme.text-1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: Math.round(item.percent) + "%";
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            width: 68px;
+                            text: item.speed-text;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            color: Theme.accent;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    GhostButton {
+                        horizontal-stretch: 1;
+                        label: "Pause All";
+                        btn-height: 26px;
+                        clicked => { root.pause-all-clicked(); }
+                    }
+                    GhostButton {
+                        horizontal-stretch: 1;
+                        label: "Resume All";
+                        btn-height: 26px;
+                        clicked => { root.resume-all-clicked(); }
+                    }
+                    PrimaryButton {
+                        label: "Restore";
+                        btn-height: 26px;
+                        pad-x: 10px;
+                        clicked => { root.restore-clicked(); }
                     }
                 }
             }

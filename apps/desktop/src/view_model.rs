@@ -132,7 +132,24 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_speed(bps: u64) -> String {
-    if bps == 0 {
+    format_speed_with_unit(bps, false)
+}
+
+pub fn format_speed_with_unit(bps: u64, bits: bool) -> String {
+    if bits {
+        let bits_per_sec = bps.saturating_mul(8);
+        if bits_per_sec == 0 {
+            "0 bit/s".into()
+        } else if bits_per_sec < 1_000 {
+            format!("{bits_per_sec} bit/s")
+        } else if bits_per_sec < 1_000_000 {
+            format!("{:.1} Kbit/s", bits_per_sec as f64 / 1_000.0)
+        } else if bits_per_sec < 1_000_000_000 {
+            format!("{:.1} Mbit/s", bits_per_sec as f64 / 1_000_000.0)
+        } else {
+            format!("{:.2} Gbit/s", bits_per_sec as f64 / 1_000_000_000.0)
+        }
+    } else if bps == 0 {
         "0 B/s".into()
     } else {
         format!("{}/s", format_bytes(bps))
@@ -1054,16 +1071,18 @@ pub fn post_action_to_index(action: PostQueueAction) -> i32 {
     match action {
         PostQueueAction::None => 0,
         PostQueueAction::Notify => 1,
-        PostQueueAction::Sleep => 2,
-        PostQueueAction::Shutdown => 3,
+        PostQueueAction::Exit => 2,
+        PostQueueAction::Sleep => 3,
+        PostQueueAction::Shutdown => 4,
     }
 }
 
 pub fn post_action_from_index(index: i32) -> PostQueueAction {
     match index {
         1 => PostQueueAction::Notify,
-        2 => PostQueueAction::Sleep,
-        3 => PostQueueAction::Shutdown,
+        2 => PostQueueAction::Exit,
+        3 => PostQueueAction::Sleep,
+        4 => PostQueueAction::Shutdown,
         _ => PostQueueAction::None,
     }
 }
@@ -1072,6 +1091,7 @@ pub fn post_action_label(action: PostQueueAction) -> &'static str {
     match action {
         PostQueueAction::None => "None",
         PostQueueAction::Notify => "Notify",
+        PostQueueAction::Exit => "Exit SlipStream",
         PostQueueAction::Sleep => "Sleep",
         PostQueueAction::Shutdown => "Shutdown",
     }
@@ -1364,12 +1384,16 @@ mod tests {
         for action in [
             PostQueueAction::None,
             PostQueueAction::Notify,
+            PostQueueAction::Exit,
             PostQueueAction::Sleep,
             PostQueueAction::Shutdown,
         ] {
             assert_eq!(post_action_from_index(post_action_to_index(action)), action);
         }
+        assert_eq!(post_action_label(PostQueueAction::Exit), "Exit SlipStream");
         assert_eq!(post_action_label(PostQueueAction::Shutdown), "Shutdown");
+        assert_eq!(format_speed_with_unit(1_250_000, true), "10.0 Mbit/s");
+        assert_eq!(format_speed_with_unit(0, true), "0 bit/s");
     }
 
     #[test]

@@ -75,6 +75,7 @@ struct MediaData {
     outputs: Vec<String>,
     playlist: PlaylistProgress,
     stream_resume: Option<PathBuf>,
+    active_stage_dir: Option<PathBuf>,
     // The coordinator owns the snapshot position and total for each child job.
     coordinated_entry: bool,
     last_saved: Instant,
@@ -240,6 +241,7 @@ impl MediaJob {
                     outputs: Vec::new(),
                     playlist: PlaylistProgress::default(),
                     stream_resume: None,
+                    active_stage_dir: None,
                     coordinated_entry,
                     last_saved: Instant::now(),
                 }),
@@ -275,6 +277,7 @@ impl MediaJob {
                     outputs,
                     playlist: PlaylistProgress::default(),
                     stream_resume,
+                    active_stage_dir: None,
                     coordinated_entry,
                     last_saved: Instant::now(),
                 }),
@@ -282,6 +285,32 @@ impl MediaJob {
             }),
             run: AsyncMutex::new(None),
         }
+    }
+
+    pub(crate) fn preview_candidate_path(&self) -> Option<PathBuf> {
+        let data = self.state.data.lock().unwrap();
+        let candidates = [data.active_stage_dir.clone(), data.stream_resume.clone()];
+        drop(data);
+        let mut best: Option<(u64, PathBuf)> = None;
+        for dir in candidates.into_iter().flatten() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let size = meta.len();
+                if best.as_ref().is_none_or(|(best_size, _)| size > *best_size) {
+                    best = Some((size, path));
+                }
+            }
+        }
+        best.map(|(_, path)| path)
     }
 
     pub(crate) async fn start(self: &Arc<Self>, options: MediaJobRunOptions) -> Result<(), String> {
@@ -627,6 +656,14 @@ impl MediaJobState {
     ) -> Result<(StagingDir, DownloadOutcome), String> {
         let mut request = self.request();
         let store = media_helper_store()?;
+        if settings.media_power.auto_update_helpers {
+            if let Some(store) = &store {
+                store.check_in_background_with_policy(
+                    slipstream_media::autoupdate::HelperKind::YtDlp,
+                    settings.defer_helper_updates_on_metered,
+                );
+            }
+        }
         if let Some(cache_dir) = options.cache_dir.take() {
             options.cache_dir = Some(
                 tokio::task::spawn_blocking(move || ensure_safe_tree(&cache_dir))
@@ -640,6 +677,7 @@ impl MediaJobState {
             .directory
             .join(format!(".slipstream-media-{}", Uuid::new_v4()));
         fs::create_dir(&path).map_err(|error| error.to_string())?;
+        self.data.lock().unwrap().active_stage_dir = Some(path.clone());
         let stage = StagingDir(path);
         if request.gallery {
             options.gallery_flat = true;

@@ -200,6 +200,7 @@ export interface AddMediaDownloadRequest {
   embed_chapters?: boolean;
   embed_thumbnail?: boolean;
   override_embed_preferences?: boolean;
+  cookies_file?: string | null;
 }
 
 export interface TorrentFileEntry {
@@ -305,7 +306,7 @@ export interface TransferCompletionOptions {
   open_folder_on_complete: boolean;
 }
 
-export type PostQueueAction = "none" | "notify" | "sleep" | "shutdown";
+export type PostQueueAction = "none" | "notify" | "exit" | "sleep" | "shutdown";
 
 export type ScheduleMode = "disabled" | "off_peak_window" | "snail_window";
 
@@ -370,6 +371,7 @@ export interface TorrentSeedingSettings {
   max_seed_ratio_hundredths: number | null;
   max_seed_minutes: number | null;
   stop_seeding_on_limit: boolean;
+  max_other_seeds?: number | null;
 }
 
 export interface RssFeedRule {
@@ -532,6 +534,11 @@ export interface AppSettings {
   click_n_load_enabled?: boolean;
   media_power?: MediaPowerSettings;
   auto_discover_checksums?: boolean;
+  delete_to_recycle_bin?: boolean;
+  stats_enabled?: boolean;
+  speed_unit?: "bytes" | "bits";
+  default_cookies_file?: string | null;
+  defer_helper_updates_on_metered?: boolean;
 }
 
 export interface SettingsBackupBundle {

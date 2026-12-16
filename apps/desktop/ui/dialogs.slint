@@ -24,6 +24,8 @@ import {
     RssFeedRuleItem,
     SiteLoginItem,
     SiteGrabItemRow,
+    HostStatRowModel,
+    DiagnosticCheckRowModel,
 } from "./app_types.slint";
 
 // Porcelain modal container helper
@@ -109,6 +111,8 @@ export component AddDownloadOverlay inherits Rectangle {
     in-out property <string> media-clip-end: "";
     in-out property <bool> media-split-chapters: false;
     in-out property <string> media-sponsorblock-text: "";
+    in-out property <string> cookies-file-path: "";
+    callback browse-cookies-clicked();
     in property <int> batch-preview-count: 0;
     in property <string> footer-hint: "";
     in-out property <string> batch-text: "";
@@ -673,7 +677,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 checked <=> root.media-split-chapters;
                             }
                         }
-                        if root.has-probe && (root.active-tab == 0 || root.active-tab == 1) : DialogField {
+                        if root.has-probe && !root.is-direct-http && (root.active-tab == 0 || root.active-tab == 1) : DialogField {
                             label: "Audio language";
                             StyledSelect {
                                 porcelain: true;
@@ -686,6 +690,23 @@ export component AddDownloadOverlay inherits Rectangle {
                             spacing: 8px;
                             CheckBoxRow { horizontal-stretch: 1; porcelain: true; label: "Embed chapters"; checked <=> root.embed-chapters; }
                             CheckBoxRow { horizontal-stretch: 1; porcelain: true; label: "Embed cover thumbnail"; checked <=> root.embed-cover; }
+                        }
+                        if !root.is-direct-http && (root.active-tab == 0 || root.active-tab == 1) : HorizontalLayout {
+                            spacing: 8px;
+                            StyledLineEdit {
+                                horizontal-stretch: 1;
+                                porcelain: true;
+                                mono: true;
+                                text <=> root.cookies-file-path;
+                                placeholder: "Optional Netscape cookies.txt file";
+                            }
+                            GhostButton {
+                                label: "Cookies...";
+                                porcelain: true;
+                                btn-height: 32px;
+                                enabled: !root.submitting;
+                                clicked => { root.browse-cookies-clicked(); }
+                            }
                         }
 
 
@@ -716,7 +737,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
 
-                            if root.is-playlist : DialogField {
+                            if root.is-playlist && !root.is-direct-http : DialogField {
                                 label: "Playlist Quality";
                                 StyledSelect {
                                     porcelain: true;
@@ -726,7 +747,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
 
-                            if root.has-probe && !root.is-playlist && root.format-options.length > 0 : VerticalLayout {
+                            if root.has-probe && !root.is-playlist && !root.is-direct-http && root.format-options.length > 0 : VerticalLayout {
                                 spacing: 5px;
                                 Text {
                                     vertical-alignment: center;
@@ -775,7 +796,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
 
-                            HorizontalLayout {
+                            if !root.is-direct-http : HorizontalLayout {
                                 spacing: 14px;
                                 PillSwitch {
                                     checked <=> root.embed-subtitles;
@@ -794,7 +815,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                 }
                             }
 
-                            if root.has-probe : HorizontalLayout {
+                            if root.has-probe && !root.is-direct-http : HorizontalLayout {
                                 alignment: start;
                                 spacing: 10px;
                                 Text {
@@ -1174,7 +1195,8 @@ export component AddDownloadOverlay inherits Rectangle {
                         has-icon: true;
                         porcelain: true;
                         enabled: !root.submitting && (root.active-tab == 4 ? root.batch-url-count > 0
-                            : !root.probing && !((root.active-tab == 3 || root.is-torrent-input) && root.torrent-preview-loading));
+                            : (!root.probing || (root.active-tab == 0 && root.force-direct-http))
+                                && !((root.active-tab == 3 || root.is-torrent-input) && root.torrent-preview-loading));
                         clicked => { root.submit-clicked(); }
                     }
                 }
@@ -1226,6 +1248,8 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <bool> media-embed-chapters: false;
     in-out property <bool> media-split-chapters: false;
     in-out property <string> media-sponsorblock-text: "";
+    in-out property <string> cookies-file-path: "";
+    callback browse-cookies-clicked();
     in-out property <string> media-filename-template: "";
     callback clear-proxy-password-clicked();
     callback add-site-login-clicked();
@@ -1304,7 +1328,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <[BrowserCardModel]> browsers: [];
     in property <string> browser-notice: "";
     in property <string> browser-error: "";
-    in property <string> about-version: "4.1.0";
+    in property <string> about-version: "4.2.0";
     in property <bool> update-checking: false;
     in property <bool> update-installing: false;
     in property <bool> update-available: false;
@@ -1337,7 +1361,7 @@ export component SettingsOverlay inherits Rectangle {
     in property <[QueueItem]> queue-items: [];
     in-out property <string> new-queue-name: "";
     in-out property <string> new-queue-concurrent: "2";
-    // 0=None, 1=Notify, 2=Sleep, 3=Shutdown
+    // 0=None, 1=Notify, 2=Exit, 3=Sleep, 4=Shutdown
     in-out property <int> new-queue-post-action: 0;
     in property <[WatchFolderItem]> watch-folders: [];
     in-out property <bool> watch-delete-after-add: false;
@@ -1361,7 +1385,33 @@ export component SettingsOverlay inherits Rectangle {
     in property <bool> bt-adapters-refreshing: false;
     in-out property <string> bt-max-seed-ratio: "";
     in-out property <string> bt-max-seed-minutes: "";
+    in-out property <string> bt-max-other-seeds: "";
     in-out property <bool> bt-stop-seeding-on-limit: true;
+    // v4.2.0 Settings Properties
+    in-out property <bool> delete-to-recycle-bin: true;
+    in-out property <bool> speed-unit-bits: false;
+    in-out property <bool> stats-enabled: true;
+    in-out property <string> default-cookies-file: "";
+    in-out property <bool> defer-helper-updates-on-metered: true;
+    in property <[DiagnosticCheckRowModel]> diagnostics-checks: [];
+    in property <bool> diagnostics-running: false;
+    in property <string> granular-backup-path: "";
+    in property <string> granular-backup-summary: "";
+    in-out property <bool> import-sec-general: true;
+    in-out property <bool> import-sec-appearance: true;
+    in-out property <bool> import-sec-network: true;
+    in-out property <bool> import-sec-torrent: true;
+    in-out property <bool> import-sec-media: true;
+    in-out property <bool> import-sec-automation: true;
+    in-out property <bool> import-sec-categories: true;
+    in-out property <bool> import-sec-queues: true;
+    callback browse-default-cookies-clicked();
+    callback run-diagnostics-clicked();
+    callback export-download-list-clicked();
+    callback import-download-list-clicked();
+    callback import-sspart-clicked();
+    callback preview-granular-settings-clicked();
+    callback apply-granular-settings-clicked();
     in property <[RssFeedRuleItem]> rss-feeds: [];
     in-out property <string> new-rss-name: "";
     in-out property <string> new-rss-url: "";
@@ -1829,9 +1879,10 @@ export component SettingsOverlay inherits Rectangle {
                                         }
                                         Text {
                                             vertical-alignment: center;
-                                            text: "By Mohamed Sayed • Publisher: CipherVaults • MIT";
+                                            text: "Pure Rust + Slint + Tokio + SQLite + MV3 • Author: Mohamed Sayed • Publisher: CipherVaults • MIT";
                                             font-size: 11px;
                                             color: Theme.text-3;
+                                            wrap: word-wrap;
                                         }
                                     }
                                     StyledSelect {
@@ -1892,6 +1943,132 @@ export component SettingsOverlay inherits Rectangle {
 
                                 if root.update-status-text != "" : Text { vertical-alignment: center; min-width: 0px; text: root.update-status-text; font-size: Theme.caption-size; color: Theme.text-2; wrap: word-wrap; }
                                 if root.update-error != "" : Text { vertical-alignment: center; min-width: 0px; text: root.update-error; font-size: Theme.caption-size; color: Theme.danger; wrap: word-wrap; }
+                            }
+                        }
+
+                        // v4.2.0 Behavior, Portability & Diagnostics Cards
+                        SettingsCard {
+                            title: "Safety, Units & Telemetry";
+                            HorizontalLayout {
+                                spacing: 12px;
+                                PillSwitch {
+                                    horizontal-stretch: 1;
+                                    checked <=> root.delete-to-recycle-bin;
+                                    label: "Move deleted files to Recycle Bin";
+                                }
+                                PillSwitch {
+                                    horizontal-stretch: 1;
+                                    checked <=> root.speed-unit-bits;
+                                    label: "Show speeds in Mbit/s";
+                                }
+                            }
+                            PillSwitch {
+                                checked <=> root.stats-enabled;
+                                label: "Collect local download statistics (SQLite)";
+                            }
+                        }
+
+                        SettingsCard {
+                            title: "Portability, Backups & Granular Import";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                GhostButton {
+                                    label: "Export Download List...";
+                                    btn-height: 29px;
+                                    clicked => { root.export-download-list-clicked(); }
+                                }
+                                GhostButton {
+                                    label: "Import Download List...";
+                                    btn-height: 29px;
+                                    clicked => { root.import-download-list-clicked(); }
+                                }
+                                GhostButton {
+                                    label: "Import .sspart...";
+                                    btn-height: 29px;
+                                    clicked => { root.import-sspart-clicked(); }
+                                }
+                                GhostButton {
+                                    label: "Granular Settings Import...";
+                                    btn-height: 29px;
+                                    clicked => { root.preview-granular-settings-clicked(); }
+                                }
+                            }
+                            if root.granular-backup-path != "" : VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.granular-backup-summary;
+                                    font-size: 11px;
+                                    color: Theme.text-2;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    CheckBoxRow { horizontal-stretch: 1; label: "General"; checked <=> root.import-sec-general; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Appearance"; checked <=> root.import-sec-appearance; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Network"; checked <=> root.import-sec-network; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "BitTorrent"; checked <=> root.import-sec-torrent; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Media"; checked <=> root.import-sec-media; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Automation"; checked <=> root.import-sec-automation; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Categories"; checked <=> root.import-sec-categories; }
+                                    CheckBoxRow { horizontal-stretch: 1; label: "Queues"; checked <=> root.import-sec-queues; }
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    PrimaryButton {
+                                        label: "Import Selected Sections";
+                                        btn-height: 28px;
+                                        clicked => { root.apply-granular-settings-clicked(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsCard {
+                            title: "Startup Health & Network Diagnostics";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Verify helper binaries, native messaging hosts, folder permissions, metered status, and loopback health.";
+                                    font-size: 11px;
+                                    color: Theme.text-3;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+                                GhostButton {
+                                    label: root.diagnostics-running ? "Checking..." : "Run Self-Check";
+                                    btn-height: 29px;
+                                    enabled: !root.diagnostics-running;
+                                    clicked => { root.run-diagnostics-clicked(); }
+                                }
+                            }
+                            for check in root.diagnostics-checks : HorizontalLayout {
+                                spacing: 8px;
+                                PillBadge {
+                                    text: check.status;
+                                    tone: check.ok ? 2 : 3;
+                                }
+                                Text {
+                                    width: 140px;
+                                    text: check.name;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: check.detail;
+                                    font-size: 11px;
+                                    color: Theme.text-2;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
                         }
                         }
@@ -2043,11 +2220,13 @@ export component SettingsOverlay inherits Rectangle {
                                         StyledLineEdit { horizontal-stretch: 2; text <=> root.new-queue-name; placeholder: "New queue name"; }
                                         StyledLineEdit { width: 64px; mono: true; text <=> root.new-queue-concurrent; placeholder: "Max"; }
                                         StyledSelect {
-                                            width: 114px;
-                                            options: ["None", "Notify", "Sleep", "Shutdown"];
+                                            width: 126px;
+                                            options: ["None", "Notify", "Exit SlipStream", "Sleep", "Shutdown"];
                                             current-index <=> root.new-queue-post-action;
                                             current-value: root.new-queue-post-action == 1 ? "Notify"
-                                                : (root.new-queue-post-action == 2 ? "Sleep" : (root.new-queue-post-action == 3 ? "Shutdown" : "None"));
+                                                : (root.new-queue-post-action == 2 ? "Exit SlipStream"
+                                                : (root.new-queue-post-action == 3 ? "Sleep"
+                                                : (root.new-queue-post-action == 4 ? "Shutdown" : "None")));
                                         }
                                         GhostButton {
                                             label: "Add Queue";
@@ -2265,6 +2444,11 @@ export component SettingsOverlay inherits Rectangle {
                                         horizontal-stretch: 1;
                                         label: "Maximum minutes";
                                         StyledLineEdit { text <=> root.bt-max-seed-minutes; placeholder: "Unlimited"; }
+                                    }
+                                    DialogField {
+                                        horizontal-stretch: 1;
+                                        label: "Max other seeds";
+                                        StyledLineEdit { text <=> root.bt-max-other-seeds; placeholder: "Unlimited"; }
                                     }
                                     VerticalLayout {
                                         alignment: end;
@@ -2558,6 +2742,22 @@ export component SettingsOverlay inherits Rectangle {
                                     DialogField {
                                         label: "Filename template";
                                         StyledLineEdit { mono: true; text <=> root.media-filename-template; placeholder: "%(title)s"; }
+                                    }
+                                    DialogField {
+                                        label: "Default Netscape cookies.txt";
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            StyledLineEdit { horizontal-stretch: 1; mono: true; text <=> root.default-cookies-file; placeholder: "Optional cookies.txt path"; }
+                                            GhostButton {
+                                                label: "Browse...";
+                                                btn-height: 30px;
+                                                clicked => { root.browse-default-cookies-clicked(); }
+                                            }
+                                        }
+                                    }
+                                    CheckBoxRow {
+                                        label: "Defer helper updates on metered connections";
+                                        checked <=> root.defer-helper-updates-on-metered;
                                     }
                                 }
                             }
@@ -3250,6 +3450,185 @@ export component VerifyShaOverlay inherits Rectangle {
                         label: root.submitting ? "Verifying..." : "Verify File";
                         enabled: !root.submitting;
                         clicked => { root.submit-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component StatisticsOverlay inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <bool> stats-enabled: true;
+    in property <string> total-downloaded: "0 B";
+    in property <string> total-uploaded: "0 B";
+    in property <string> completed-count: "0";
+    in property <string> failed-count: "0";
+    in property <string> peak-speed: "0 B/s";
+    in property <[HostStatRowModel]> top-hosts: [];
+
+    callback close-requested();
+    callback toggle-enabled(bool);
+    callback reset-clicked();
+
+    if root.open : OverlayBackdrop {
+        backdrop-clicked => { root.close-requested(); }
+
+        Rectangle {
+            width: Math.min(620px, parent.width - 36px);
+            height: Math.min(540px, parent.height - 36px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            clip: true;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Download Statistics";
+                        font-size: 16px;
+                        font-weight: Theme.bold;
+                        color: Theme.text-1;
+                        vertical-alignment: center;
+                    }
+                    CircleIconButton {
+                        icon: @image-url("icons/x.svg");
+                        ghost-square: true;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    for stat in [
+                        { label: "Downloaded", value: root.total-downloaded },
+                        { label: "Uploaded", value: root.total-uploaded },
+                        { label: "Peak Speed", value: root.peak-speed },
+                        { label: "Completed", value: root.completed-count },
+                        { label: "Failed", value: root.failed-count },
+                    ] : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 60px;
+                        border-radius: 9px;
+                        background: Theme.bg-sidebar;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            alignment: center;
+                            Text {
+                                text: stat.label;
+                                font-size: 11px;
+                                color: Theme.text-3;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: stat.value;
+                                font-family: Theme.font-mono;
+                                font-size: 13px;
+                                font-weight: Theme.semibold;
+                                color: Theme.text-1;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Top Hosts & Reliability";
+                    font-size: 12px;
+                    font-weight: Theme.semibold;
+                    color: Theme.text-2;
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 9px;
+                    background: Theme.bg-sidebar;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    ScrollView {
+                        content-width: self.visible-width;
+                        content-height: Math.max(self.visible-height, hosts-list.min-height);
+                        hosts-list := VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            alignment: start;
+
+                            if root.top-hosts.length == 0 : Text {
+                                text: "No host statistics recorded yet.";
+                                font-size: 12px;
+                                color: Theme.text-3;
+                            }
+
+                            for row in root.top-hosts : HorizontalLayout {
+                                height: 24px;
+                                spacing: 8px;
+                                Text {
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    text: row.host;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11.5px;
+                                    color: Theme.text-1;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 82px;
+                                    text: row.downloaded-text;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11.5px;
+                                    color: Theme.text-2;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 68px;
+                                    text: row.completed-text + " ok / " + row.failed-text + " err";
+                                    font-size: 11px;
+                                    color: Theme.text-3;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                PillBadge {
+                                    text: row.reliability-text;
+                                    tone: 2;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    PillSwitch {
+                        horizontal-stretch: 1;
+                        checked <=> root.stats-enabled;
+                        label: "Track download statistics";
+                        toggled(v) => { root.toggle-enabled(v); }
+                    }
+                    GhostButton {
+                        label: "Reset Stats";
+                        clicked => { root.reset-clicked(); }
+                    }
+                    PrimaryButton {
+                        label: "Close";
+                        clicked => { root.close-requested(); }
                     }
                 }
             }

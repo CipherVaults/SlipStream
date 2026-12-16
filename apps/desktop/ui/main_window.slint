@@ -35,6 +35,8 @@ import {
     RssFeedRuleItem,
     SiteLoginItem,
     SiteGrabItemRow,
+    HostStatRowModel,
+    DiagnosticCheckRowModel,
 } from "./app_types.slint";
 import {
     AddDownloadOverlay,
@@ -44,6 +46,7 @@ import {
     CommandPaletteOverlay,
     RefreshLinkOverlay,
     VerifyShaOverlay,
+    StatisticsOverlay,
 } from "./dialogs.slint";
 
 component TransferKindIcon inherits Image {
@@ -143,6 +146,7 @@ component ActiveTransferCard inherits Rectangle {
 
     min-height: root.compact ? 64px : 76px;
     border-radius: Theme.radius-lg;
+    opacity: root.item.file-missing ? 0.55 : 1.0;
     background: root.selected
         ? Theme.accent-soft
         : (row-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
@@ -217,6 +221,11 @@ component ActiveTransferCard inherits Rectangle {
                 if root.item.tag-text != "" : PillBadge {
                     text: root.item.tag-text;
                     tone: root.item.is-torrent ? 2 : 0;
+                }
+
+                if root.item.file-missing : PillBadge {
+                    text: "Missing";
+                    tone: 3;
                 }
 
                 if root.item.sha-verified == 1 : PillBadge {
@@ -599,7 +608,7 @@ export component MainWindow inherits Window {
     callback zip-preview-extract-clicked();
     callback zip-preview-close-clicked();
 
-    in property <string> version-label: "4.1.0";
+    in property <string> version-label: "4.2.0";
     // "all" | "active" | "completed" | "queued" | "torrents" | "paused"
     in-out property <string> active-nav: "all";
     in-out property <string> search-query: "";
@@ -657,7 +666,7 @@ export component MainWindow inherits Window {
     in property <[LogEntryModel]> log-entries: [];
     in property <bool> show-drop-basket: false;
     property <bool> has-transfers: root.transfer-rows.length > 0;
-    property <bool> modal-open: root.remove-confirm-open || root.add-open || root.settings-open
+    property <bool> modal-open: root.remove-confirm-open || root.add-open || root.settings-open || root.stats-open
         || root.zip-preview-open || root.palette-open || root.refresh-open || root.verify-open || root.create-torrent-open || root.grabber-open;
     in-out property <string> selected-id: "";
     in property <[PlaylistGroupModel]> playlist-groups: [];
@@ -679,6 +688,45 @@ export component MainWindow inherits Window {
     in-out property <bool> remove-confirm-open: false;
     in property <string> remove-confirm-id: "";
     in property <string> remove-confirm-filename: "";
+    in-out property <bool> remove-confirm-permanent: false;
+    // v4.2.0 MainWindow state
+    in property <bool> exit-countdown-active: false;
+    in property <int> exit-countdown-seconds: 10;
+    in property <int> missing-completed-count: 0;
+    in-out property <bool> stats-open: false;
+    in-out property <bool> stats-enabled: true;
+    in property <string> stats-total-downloaded: "0 B";
+    in property <string> stats-total-uploaded: "0 B";
+    in property <string> stats-completed-count: "0";
+    in property <string> stats-failed-count: "0";
+    in property <string> stats-peak-speed: "0 B/s";
+    in property <[HostStatRowModel]> stats-top-hosts: [];
+    in-out property <string> torrent-file-filter: "";
+    in-out property <string> torrent-rename-old: "";
+    in-out property <string> torrent-rename-new: "";
+    in-out property <string> torrent-add-peer-input: "";
+    in-out property <string> torrent-ban-peer-input: "";
+    in-out property <string> torrent-max-seeds-input: "";
+    // v4.2.0 Settings forwarding
+    in-out property <string> add-cookies-file-path: "";
+    in-out property <bool> set-delete-to-recycle-bin: true;
+    in-out property <bool> set-speed-unit-bits: false;
+    in-out property <bool> set-stats-enabled: true;
+    in-out property <string> set-bt-max-other-seeds: "";
+    in-out property <string> set-default-cookies-file: "";
+    in-out property <bool> set-defer-helper-updates-on-metered: true;
+    in property <[DiagnosticCheckRowModel]> set-diagnostics-checks: [];
+    in property <bool> set-diagnostics-running: false;
+    in property <string> set-granular-backup-path: "";
+    in property <string> set-granular-backup-summary: "";
+    in-out property <bool> set-import-sec-general: true;
+    in-out property <bool> set-import-sec-appearance: true;
+    in-out property <bool> set-import-sec-network: true;
+    in-out property <bool> set-import-sec-torrent: true;
+    in-out property <bool> set-import-sec-media: true;
+    in-out property <bool> set-import-sec-automation: true;
+    in-out property <bool> set-import-sec-categories: true;
+    in-out property <bool> set-import-sec-queues: true;
     in property <bool> toast-visible: false;
     in property <string> toast-text: "";
     in property <bool> toast-error: false;
@@ -993,6 +1041,30 @@ export component MainWindow inherits Window {
     callback open-add-dialog-clicked();
     callback open-settings-clicked();
     callback open-palette-clicked();
+    callback open-stats-clicked();
+    callback toggle-mini-mode-clicked();
+    callback remove-missing-completed-clicked();
+    callback cancel-exit-countdown-clicked();
+    callback stats-toggle-enabled(bool);
+    callback stats-reset-clicked();
+    callback add-browse-cookies-clicked();
+    callback set-browse-default-cookies-clicked();
+    callback set-run-diagnostics-clicked();
+    callback set-export-download-list-clicked();
+    callback set-import-download-list-clicked();
+    callback set-import-sspart-clicked();
+    callback set-preview-granular-settings-clicked();
+    callback set-apply-granular-settings-clicked();
+    callback inspector-change-connections(string, int);
+    callback inspector-preview-transfer(string);
+    callback inspector-export-sspart(string);
+    callback torrent-file-filter-changed(string);
+    callback torrent-cycle-file-priority(string, int, int);
+    callback torrent-rename-entry(string, string, string);
+    callback torrent-add-peer(string, string);
+    callback torrent-ban-peer(string);
+    callback torrent-save-file-as(string);
+    callback torrent-set-max-seeds(string, string);
     callback apply-speed-limit-clicked(string);
 
     // Transfer & Playlist Callbacks
@@ -1689,6 +1761,24 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            if root.missing-completed-count > 0 : GhostButton {
+                                label: "Remove Missing (" + root.missing-completed-count + ")";
+                                btn-height: 30px;
+                                clicked => { root.remove-missing-completed-clicked(); }
+                            }
+
+                            GhostButton {
+                                label: "Stats";
+                                btn-height: 30px;
+                                clicked => { root.open-stats-clicked(); }
+                            }
+
+                            GhostButton {
+                                label: "Mini";
+                                btn-height: 30px;
+                                clicked => { root.toggle-mini-mode-clicked(); }
+                            }
+
                             CircleIconButton {
                                 icon: @image-url("icons/command.svg");
                                 clicked => { root.open-palette-clicked(); }
@@ -1768,6 +1858,31 @@ export component MainWindow inherits Window {
                                     mouse-cursor: pointer;
                                     clicked => { root.close-window(); }
                                 }
+                            }
+                        }
+                    }
+
+                    if root.exit-countdown-active : Rectangle {
+                        height: 38px;
+                        background: Theme.amber-soft;
+                        border-width: 1px;
+                        border-color: Theme.amber;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 10px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "All downloads finished. SlipStream will exit in " + root.exit-countdown-seconds + "s...";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: Theme.text-1;
+                                vertical-alignment: center;
+                            }
+                            PrimaryButton {
+                                label: "Cancel Exit";
+                                btn-height: 26px;
+                                clicked => { root.cancel-exit-countdown-clicked(); }
                             }
                         }
                     }
@@ -2277,6 +2392,32 @@ export component MainWindow inherits Window {
                                                         value: root.inspector.ratio-text + " • " + root.inspector.pieces-text;
                                                     }
                                                 }
+                                                if !root.inspector.is-torrent && !root.inspector.is-completed : HorizontalLayout {
+                                                    spacing: 6px;
+                                                    alignment: start;
+                                                    GhostButton {
+                                                        label: "- Conn";
+                                                        btn-height: 26px;
+                                                        enabled: root.inspector.connections-count > 1;
+                                                        clicked => { root.inspector-change-connections(root.inspector.id, -1); }
+                                                    }
+                                                    GhostButton {
+                                                        label: "+ Conn";
+                                                        btn-height: 26px;
+                                                        enabled: root.inspector.connections-count < 32;
+                                                        clicked => { root.inspector-change-connections(root.inspector.id, 1); }
+                                                    }
+                                                    if root.inspector.can-preview : GhostButton {
+                                                        label: "Preview";
+                                                        btn-height: 26px;
+                                                        clicked => { root.inspector-preview-transfer(root.inspector.id); }
+                                                    }
+                                                    if root.inspector.can-export-sspart : GhostButton {
+                                                        label: "Export .sspart";
+                                                        btn-height: 26px;
+                                                        clicked => { root.inspector-export-sspart(root.inspector.id); }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -2308,6 +2449,33 @@ export component MainWindow inherits Window {
                                                         btn-height: 28px;
                                                         enabled: !root.torrent-action-pending;
                                                         clicked => { root.reannounce-torrent(root.inspector.id); }
+                                                    }
+                                                    GhostButton {
+                                                        label: "Save .torrent";
+                                                        btn-height: 28px;
+                                                        enabled: !root.torrent-action-pending;
+                                                        clicked => { root.torrent-save-file-as(root.inspector.id); }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "MAX SEEDS";
+                                                        font-size: 10px;
+                                                        font-weight: Theme.semibold;
+                                                        color: Theme.text-3;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    StyledLineEdit {
+                                                        horizontal-stretch: 1;
+                                                        text <=> root.torrent-max-seeds-input;
+                                                        placeholder: "Global";
+                                                        accepted => { root.torrent-set-max-seeds(root.inspector.id, root.torrent-max-seeds-input); }
+                                                    }
+                                                    GhostButton {
+                                                        label: "Set";
+                                                        btn-height: 28px;
+                                                        clicked => { root.torrent-set-max-seeds(root.inspector.id, root.torrent-max-seeds-input); }
                                                     }
                                                 }
                                                 HorizontalLayout {
@@ -2454,6 +2622,35 @@ export component MainWindow inherits Window {
                                         PrimaryButton { label: "Apply"; enabled: !root.torrent-files-applying; clicked => { root.apply-torrent-files(root.inspector.id); } }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
+                                    if root.inspector.is-torrent : HorizontalLayout {
+                                        spacing: 6px;
+                                        StyledLineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.torrent-file-filter;
+                                            placeholder: "Filter torrent files...";
+                                            edited(text) => { root.torrent-file-filter-changed(text); }
+                                        }
+                                    }
+                                    if root.inspector.is-torrent : HorizontalLayout {
+                                        spacing: 6px;
+                                        StyledLineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.torrent-rename-old;
+                                            placeholder: "Current relative path";
+                                        }
+                                        StyledLineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.torrent-rename-new;
+                                            placeholder: "New relative path";
+                                            accepted => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
+                                        }
+                                        GhostButton {
+                                            label: "Rename";
+                                            btn-height: 28px;
+                                            enabled: root.torrent-rename-old != "" && root.torrent-rename-new != "";
+                                            clicked => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
+                                        }
+                                    }
                                     if root.inspector.torrent-files.length == 0 : Text {
                                         vertical-alignment: center;
                                         min-width: 0px;
@@ -2494,6 +2691,13 @@ export component MainWindow inherits Window {
                                                         label: file.display-name;
                                                         toggled => { root.toggle-torrent-file(file.index); }
                                                     }
+                                                    GhostButton {
+                                                        label: file.priority-label;
+                                                        btn-height: 22px;
+                                                        pad-x: 6px;
+                                                        enabled: !root.torrent-files-applying;
+                                                        clicked => { root.torrent-cycle-file-priority(root.inspector.id, file.index, file.priority-code); }
+                                                    }
                                                     Text {
                                                         overflow: elide;
                                                         font-family: Theme.font-mono;
@@ -2521,6 +2725,38 @@ export component MainWindow inherits Window {
                                         color: Theme.text-2;
                                         font-size: 11px;
                                         wrap: word-wrap;
+                                    }
+                                    if root.inspector.is-torrent : HorizontalLayout {
+                                        spacing: 6px;
+                                        StyledLineEdit {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> root.torrent-add-peer-input;
+                                            placeholder: "Add peer (IP:port)";
+                                            accepted => { root.torrent-add-peer(root.inspector.id, root.torrent-add-peer-input); }
+                                        }
+                                        GhostButton {
+                                            label: "Add Peer";
+                                            btn-height: 28px;
+                                            enabled: root.torrent-add-peer-input != "";
+                                            clicked => { root.torrent-add-peer(root.inspector.id, root.torrent-add-peer-input); }
+                                        }
+                                    }
+                                    if root.inspector.is-torrent : HorizontalLayout {
+                                        spacing: 6px;
+                                        StyledLineEdit {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> root.torrent-ban-peer-input;
+                                            placeholder: "Ban peer IP";
+                                            accepted => { root.torrent-ban-peer(root.torrent-ban-peer-input); }
+                                        }
+                                        GhostButton {
+                                            label: "Ban IP";
+                                            btn-height: 28px;
+                                            enabled: root.torrent-ban-peer-input != "";
+                                            clicked => { root.torrent-ban-peer(root.torrent-ban-peer-input); }
+                                        }
                                     }
                                     TorrentPeerTable {
                                         vertical-stretch: 2;
@@ -2890,7 +3126,32 @@ export component MainWindow inherits Window {
                 bt-adapters-refreshing: root.set-bt-adapters-refreshing;
                 bt-max-seed-ratio <=> root.set-bt-max-seed-ratio;
                 bt-max-seed-minutes <=> root.set-bt-max-seed-minutes;
+                bt-max-other-seeds <=> root.set-bt-max-other-seeds;
                 bt-stop-seeding-on-limit <=> root.set-bt-stop-seeding-on-limit;
+                delete-to-recycle-bin <=> root.set-delete-to-recycle-bin;
+                speed-unit-bits <=> root.set-speed-unit-bits;
+                stats-enabled <=> root.set-stats-enabled;
+                default-cookies-file <=> root.set-default-cookies-file;
+                defer-helper-updates-on-metered <=> root.set-defer-helper-updates-on-metered;
+                diagnostics-checks: root.set-diagnostics-checks;
+                diagnostics-running: root.set-diagnostics-running;
+                granular-backup-path: root.set-granular-backup-path;
+                granular-backup-summary: root.set-granular-backup-summary;
+                import-sec-general <=> root.set-import-sec-general;
+                import-sec-appearance <=> root.set-import-sec-appearance;
+                import-sec-network <=> root.set-import-sec-network;
+                import-sec-torrent <=> root.set-import-sec-torrent;
+                import-sec-media <=> root.set-import-sec-media;
+                import-sec-automation <=> root.set-import-sec-automation;
+                import-sec-categories <=> root.set-import-sec-categories;
+                import-sec-queues <=> root.set-import-sec-queues;
+                browse-default-cookies-clicked => { root.set-browse-default-cookies-clicked(); }
+                run-diagnostics-clicked => { root.set-run-diagnostics-clicked(); }
+                export-download-list-clicked => { root.set-export-download-list-clicked(); }
+                import-download-list-clicked => { root.set-import-download-list-clicked(); }
+                import-sspart-clicked => { root.set-import-sspart-clicked(); }
+                preview-granular-settings-clicked => { root.set-preview-granular-settings-clicked(); }
+                apply-granular-settings-clicked => { root.set-apply-granular-settings-clicked(); }
                 rss-feeds: root.set-rss-feeds;
                 new-rss-name <=> root.set-new-rss-name;
                 new-rss-url <=> root.set-new-rss-url;
@@ -2976,6 +3237,8 @@ export component MainWindow inherits Window {
                 media-clip-end <=> root.add-media-clip-end;
                 media-split-chapters <=> root.add-media-split-chapters;
                 media-sponsorblock-text <=> root.add-media-sponsorblock-text;
+                cookies-file-path <=> root.add-cookies-file-path;
+                browse-cookies-clicked => { root.add-browse-cookies-clicked(); }
                 import-metalink-clicked => { root.add-import-metalink-clicked(); }
                 source-text <=> root.add-source-text;
                 probing: root.add-probing;
@@ -3082,6 +3345,20 @@ export component MainWindow inherits Window {
                 submit-clicked => { root.refresh-submit-clicked(); }
             }
 
+            StatisticsOverlay {
+                open <=> root.stats-open;
+                stats-enabled <=> root.stats-enabled;
+                total-downloaded: root.stats-total-downloaded;
+                total-uploaded: root.stats-total-uploaded;
+                completed-count: root.stats-completed-count;
+                failed-count: root.stats-failed-count;
+                peak-speed: root.stats-peak-speed;
+                top-hosts: root.stats-top-hosts;
+                close-requested => { root.stats-open = false; }
+                toggle-enabled(v) => { root.stats-toggle-enabled(v); }
+                reset-clicked => { root.stats-reset-clicked(); }
+            }
+
             VerifyShaOverlay {
                 open <=> root.verify-open;
                 filename: root.verify-filename;
@@ -3121,12 +3398,16 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.remove-confirm-id == "" ? "Remove selected transfers?" : "Remove transfer?"; font-size: 16px; font-weight: Theme.semibold; color: Theme.text-1; }
                             Text { vertical-alignment: center; min-width: 0px; text: root.remove-confirm-filename; color: Theme.text-2; wrap: char-wrap; }
+                            CheckBoxRow {
+                                label: "Delete permanently (skip Recycle Bin)";
+                                checked <=> root.remove-confirm-permanent;
+                            }
                             HorizontalLayout {
                                 spacing: 6px;
                                 GhostButton { label: "Cancel"; clicked => { root.remove-confirm-open = false; } }
                                 Rectangle { horizontal-stretch: 1; }
                                 GhostButton { label: "Remove from List"; clicked => { root.confirm-remove-transfer(root.remove-confirm-id, false); } }
-                                PrimaryButton { label: "Delete Files Too"; clicked => { root.confirm-remove-transfer(root.remove-confirm-id, true); } }
+                                PrimaryButton { label: root.remove-confirm-permanent ? "Delete Permanently" : "Move to Recycle Bin"; clicked => { root.confirm-remove-transfer(root.remove-confirm-id, true); } }
                             }
                         }
                     }

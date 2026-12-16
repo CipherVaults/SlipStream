@@ -592,17 +592,41 @@ pub(crate) fn write_zone_identifier(root: &Path, relative: &str) -> io::Result<(
     file.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
+#[cfg(test)]
 pub(crate) fn delete_files(root: &Path, paths: &[String]) -> io::Result<()> {
-    let mut handles = Vec::new();
+    delete_files_with_policy(root, paths, true)
+}
+
+pub(crate) fn delete_files_with_policy(
+    root: &Path,
+    paths: &[String],
+    permanent: bool,
+) -> io::Result<()> {
+    if permanent {
+        let mut handles = Vec::new();
+        for relative in paths {
+            match existing_file(root, relative) {
+                Ok(path) => handles.push(file_for_operation(&path, true)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for file in handles {
+            delete_open_file(&file)?;
+        }
+        return Ok(());
+    }
+
+    let mut targets = Vec::new();
     for relative in paths {
         match existing_file(root, relative) {
-            Ok(path) => handles.push(file_for_operation(&path, true)?),
+            Ok(path) => targets.push(local_drive_path(&path)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    for file in handles {
-        delete_open_file(&file)?;
+    for target in targets {
+        crate::win32::move_to_recycle_bin(&target).map_err(io::Error::other)?;
     }
     Ok(())
 }

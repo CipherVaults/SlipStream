@@ -62,6 +62,7 @@ export struct TransferRowModel {
     can-pause-resume: bool,
     playlist-index-text: string,
     format-summary: string,
+    file-missing: bool,
 }
 
 export struct PlaylistGroupModel {
@@ -85,6 +86,7 @@ export struct CompletedRowModel {
     tag-text: string,
     sha-verified: int,
     icon-kind: int,
+    file-missing: bool,
 }
 
 export struct SegmentTileModel {
@@ -102,6 +104,8 @@ export struct TorrentFileRowModel {
     size-text: string,
     downloaded-text: string,
     selected: bool,
+    priority-code: int, // 0=Skip, 1=Normal, 2=High, 3=Maximum
+    priority-label: string,
 }
 
 export struct RssFeedRuleItem {
@@ -155,6 +159,9 @@ export struct InspectorModel {
     can-stop: bool,
     can-verify: bool,
     can-refresh-url: bool,
+    can-preview: bool,
+    can-export-sspart: bool,
+    connections-count: int,
     speed-text: string,
     eta-text: string,
     size-text: string,
@@ -263,4 +270,27 @@ export struct RemoteZipEntryRow {
     size: string,
     selectable: bool,
     selected: bool,
+}
+
+export struct HostStatRowModel {
+    host: string,
+    downloaded-text: string,
+    completed-text: string,
+    failed-text: string,
+    reliability-text: string,
+}
+
+export struct DiagnosticCheckRowModel {
+    name: string,
+    status: string,
+    detail: string,
+    ok: bool,
+}
+
+export struct MiniTransferRowModel {
+    id: string,
+    filename: string,
+    percent: float,
+    speed-text: string,
+    is-paused: bool,
 }
