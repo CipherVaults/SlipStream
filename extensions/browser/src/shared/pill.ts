@@ -2,8 +2,9 @@ import themeCss from "./theme.css?raw";
 import pillCss from "./pill.css?raw";
 import { isReplayedUserEvent, registerPillHost, setPillPointer, unregisterPillHost } from "./pillGuard";
 import { applyAppearance, type ActionResult, type BridgeState, type MediaAction, type PillFormat, type PillSpot } from "./state";
+import { bestVideoQualityLabel } from "./streams";
 
-export const PILL_WIDTH = 144;
+export const PILL_WIDTH = 168;
 export const PILL_HEIGHT = 32;
 const INSET = 8;
 const HIDE_DELAY = 250;
@@ -12,6 +13,7 @@ const audioFormats: PillFormat[] = [{ id: "mp3_320", label: "MP3 320k" }, { id: 
 const commands: PillFormat[] = [
   { id: "picker", label: "Open Full Format Picker…" },
   { id: "links", label: "Grab Page Links" },
+  { id: "pause-site", label: "Pause on this site (until browser closes)" },
   { id: "mute", label: "Mute site" },
 ];
 const trustedPress = (event: Event) => event.isTrusted || isReplayedUserEvent(event);
@@ -78,7 +80,10 @@ export function createMediaPill(
   const mark = document.createElement("span");
   mark.className = "indicator";
   mark.setAttribute("aria-hidden", "true");
-  toggle.append(mark, "SlipStream ▾");
+  const toggleLabel = document.createElement("span");
+  toggleLabel.className = "pill-label";
+  toggleLabel.textContent = "SlipStream ▾";
+  toggle.append(mark, toggleLabel);
   const dismiss = document.createElement("button");
   dismiss.type = "button";
   dismiss.className = "dismiss";
@@ -317,12 +322,13 @@ export function createMediaPill(
       busy = true;
       clearTimeout(feedbackTimer);
       try {
-        if (id !== "mute") {
+        const silent = id === "mute" || id === "pause-site";
+        if (!silent) {
           feedback.textContent = "Sending to SlipStream…";
           feedback.hidden = false;
         }
         const result = await send(id, event);
-        if (id !== "mute" || !result.ok) {
+        if (!silent || !result.ok) {
           feedback.textContent = result.message ?? (result.ok ? "Sent to SlipStream" : "Could not send to SlipStream");
           feedback.hidden = false;
         }
@@ -355,19 +361,30 @@ export function createMediaPill(
       return;
     }
     pendingFormats = undefined;
-    const choices = [
-      formats.length ? formats : fallbackFormats,
-      audioFormats,
-      [...(playlist ? [{ id: "playlist", label: "Download Playlist…" } as const] : []), ...commands],
+    const bestQuality = bestVideoQualityLabel(formats);
+    toggleLabel.textContent = bestQuality ? `Download ${bestQuality} ▾` : "SlipStream ▾";
+    const primaryFormats = formats.filter((item) => item.group !== "video-only");
+    const videoOnlyFormats = formats.filter((item) => item.group === "video-only");
+    const sections: Array<{ heading?: string; items: readonly PillFormat[] }> = [
+      { items: primaryFormats.length ? primaryFormats : fallbackFormats },
+      ...(videoOnlyFormats.length ? [{ heading: "Video only (no audio)", items: videoOnlyFormats }] : []),
+      { items: audioFormats },
+      { items: [...(playlist ? [{ id: "playlist", label: "Download Playlist…" } as const] : []), ...commands] },
     ];
-    const signature = JSON.stringify(choices);
+    const signature = JSON.stringify(sections);
     if (signature === menuSignature) return;
     menuSignature = signature;
     const activeEl = root.activeElement as HTMLElement | null;
     const focusedAction = activeEl && menu.contains(activeEl) ? activeEl.dataset.action : undefined;
-    const groups = choices.map((items) => {
+    const groups = sections.map(({ heading, items }) => {
       const group = document.createElement("div");
       group.className = "group";
+      if (heading) {
+        const title = document.createElement("div");
+        title.className = "group-heading";
+        title.textContent = heading;
+        group.append(title);
+      }
       group.append(...items.map(menuButton));
       return group;
     });

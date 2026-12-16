@@ -3,15 +3,16 @@ import { browserHandoff, cleanUrl, DownloadTraces, scopedCookie } from "./shared
 import { isInlineOpen } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
 import {
-  blockedSite, canAttributeTab, defaults, downloadLinks, httpUrl, magnetUri, matchesSite,
-  interceptionReason, isYouTubeHostname, readSettings, safeFilename, toggleExcludedSite, type InterceptionSettings,
+  blockedSite, canAttributeTab, createSessionSitePauseStore, defaults, downloadLinks, httpUrl, magnetUri, matchesSite,
+  interceptionReason, isYouTubeHostname, readSettings, safeFilename, toggleExcludedSite, togglePausedSite,
+  type InterceptionSettings,
 } from "./shared/downloads";
 import { NativeClient } from "./shared/native";
 import { BROWSER_DEADLINE_MS, BrowserDownloadHandoffs } from "./shared/downloadHandoff";
 import { isPublicHttpUrl, ObservedNetwork } from "./shared/network";
 import {
-  APPEARANCE_KEY, canUseSiteStorage, formatBytes, isRefreshableHttpTransfer, PILL_SPOTS_KEY, PLAYER_PORT,
-  readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY, toolbarBadge,
+  APPEARANCE_KEY, canUseSiteStorage, formatBytes, isRefreshableHttpTransfer, PAUSED_SITES_KEY, PILL_SPOTS_KEY,
+  PLAYER_PORT, readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY, toolbarBadge,
   type ActionResult, type BrowserMessage, type MediaAction, type PillFormat, type PillFormatsMessage,
 } from "./shared/state";
 import {
@@ -29,6 +30,8 @@ const diagnostics = new Map<number, string>();
 const heldAlt = new Set<number>();
 let settings = defaults;
 let settingsWrites: Promise<unknown> = Promise.resolve();
+const pausedSiteStore = createSessionSitePauseStore(api.storage?.session);
+const pausedSites = () => pausedSiteStore.current;
 const settingsReady = api.storage.local.get(SETTINGS_KEY).then((values) => {
   settings = readSettings(values[SETTINGS_KEY]);
   updateBadge();
@@ -37,6 +40,8 @@ api.storage.onChanged.addListener((values, area) => {
   if (area === "local" && SETTINGS_KEY in values) {
     settings = readSettings(values[SETTINGS_KEY].newValue);
     updateBadge();
+  } else if (area === "session" && PAUSED_SITES_KEY in values) {
+    pausedSiteStore.sync(values[PAUSED_SITES_KEY].newValue);
   }
 });
 
@@ -428,6 +433,7 @@ async function interceptInline(details: RequestOrigin & {
   url: string; requestId: string; tabId: number; frameId: number; parentFrameId?: number; type: string;
   method: string; responseHeaders?: { name: string; value?: string }[];
 }): Promise<void> {
+  await pausedSiteStore.ready;
   if (!settings.enabled || !settings.interceptInlineOpen || details.method !== "GET") return;
   const url = cleanUrl(details.url);
   if (!url) return;
@@ -435,7 +441,7 @@ async function interceptInline(details: RequestOrigin & {
   if (trace?.post) return;
   const initial = cleanUrl(trace?.hops[0]) ?? url;
   const tab = await api.tabs.get(details.tabId).catch(() => undefined);
-  if (!tab || blockedSite(cleanUrl(tab.url), settings)) return;
+  if (!tab || blockedSite(cleanUrl(tab.url), settings, pausedSites())) return;
   const source = trace?.page ?? cleanUrl(requestPage(details)?.href);
   const top = details.type === "main_frame";
   const parent = top ? 0 : details.parentFrameId ?? 0;
@@ -451,7 +457,12 @@ async function interceptInline(details: RequestOrigin & {
   const size = mediaLength(details.responseHeaders ?? []);
   const mime = mediaMime(details.responseHeaders ?? []);
   const why = interceptionReason({ url: initial.href, finalUrl: url.href, filename: "", fileSize: size ?? -1, mime, referrer: source?.href },
-    settings, { connected: native.state.connected || await native.ensureConnected(), altHeld: heldAlt.has(details.tabId), tabUrl: tab.url });
+    settings, {
+      connected: native.state.connected || await native.ensureConnected(),
+      altHeld: heldAlt.has(details.tabId),
+      tabUrl: tab.url,
+      pausedSites: pausedSites(),
+    });
   if (why) {
     diagnostics.set(details.tabId, why);
     return;
@@ -527,7 +538,7 @@ function handoffHttp(...args: Parameters<typeof httpRequest>): Promise<NativeBri
 async function interceptionRequest(
   current: chrome.downloads.DownloadItem, signal: AbortSignal,
 ): Promise<AddHttpDownloadRequest | undefined> {
-  await settingsReady;
+  await Promise.all([settingsReady, pausedSiteStore.ready]);
   if (!settings.enabled || signal.aborted) return;
   const [active] = await api.tabs.query({ active: true, lastFocusedWindow: true });
   const download = current as typeof current & { cookieStoreId?: string };
@@ -549,6 +560,7 @@ async function interceptionRequest(
     connected,
     altHeld: sourceTab?.id !== undefined && heldAlt.has(sourceTab.id),
     tabUrl: sourceTab?.url,
+    pausedSites: pausedSites(),
   });
   if (why || !initial || !final) {
     setReason(why ?? "Unsupported URL");
@@ -647,6 +659,22 @@ function updateSettings(update: (current: InterceptionSettings) => InterceptionS
   return written;
 }
 
+function broadcastPausedSites(sites: readonly string[]): void {
+  if (!api.tabs?.query || !api.tabs?.sendMessage) return;
+  const payload = { kind: "paused-sites-changed", pausedSites: [...sites] };
+  void api.tabs.query({}).then((tabs) => {
+    for (const tab of tabs) {
+      if (tab.id !== undefined) void api.tabs.sendMessage(tab.id, payload).catch(() => {});
+    }
+  }).catch(() => {});
+}
+
+async function updatePausedSites(updater: (current: readonly string[]) => readonly string[]): Promise<string[]> {
+  const next = await pausedSiteStore.update(updater);
+  broadcastPausedSites(next);
+  return next;
+}
+
 let spotWrites: Promise<unknown> = Promise.resolve();
 function siteSpot(frame: Frame, value: unknown): Promise<{ ok: true; spot?: ReturnType<typeof readPillSpot> }> {
   const site = frame.page.hostname;
@@ -693,7 +721,7 @@ function activeProbeCount(): number {
 function parseMediaTarget(frame: Frame, rawUrl: unknown, stream: Stream | undefined, embedded: boolean): URL | undefined {
   if (typeof rawUrl !== "string" || rawUrl.length > MAX_URL_LENGTH) return;
   const url = httpUrl(rawUrl);
-  if (!url || url.href.length > MAX_URL_LENGTH || blockedSite(url, settings)) return;
+  if (!url || url.href.length > MAX_URL_LENGTH || blockedSite(url, settings, pausedSites())) return;
   if (url.origin === frame.page.origin || stream?.url === url.href) return url;
   if (isPublicHttpUrl(url.href) && (isKnownVideoPage(url.href) || isDirectMediaUrl(url.href) || embedded)) return url;
 }
@@ -743,7 +771,7 @@ function directStreamChoice(url: string, mime = "", sizeBytes?: number): PillFor
 }
 
 async function handoffDirectVideo(frame: Frame, target: URL, sizeBytes?: number): Promise<ActionResult> {
-  if (blockedSite(target, settings)) {
+  if (blockedSite(target, settings, pausedSites())) {
     return { ok: false, message: "SlipStream is disabled for this site." };
   }
   const headers = buildMediaHeaders(frame, target);
@@ -812,15 +840,18 @@ function startOrReuseProbe(frame: Frame, url: string, playlist: boolean, timeout
 }
 
 async function pillOpen(frame: Frame, message: Extract<BrowserMessage, { kind: "pill-open" }>): Promise<ActionResult & { probing?: boolean }> {
+  if (!pausedSiteStore.hydrated) await pausedSiteStore.ready;
   const stream = observedStream(frame);
   const url = parseMediaTarget(frame, message.url, stream, message.embedded === true);
-  if (frame.private || !url || (message.requestId !== undefined && !Number.isSafeInteger(message.requestId)) || blockedSite(frame.page, settings)
-    || blockedSite(httpUrl(frame.tabUrl), settings) || blockedSite(url, settings)) return { ok: false };
+  if (frame.private || !url || (message.requestId !== undefined && !Number.isSafeInteger(message.requestId))
+    || blockedSite(frame.page, settings, pausedSites())
+    || blockedSite(httpUrl(frame.tabUrl), settings, pausedSites())
+    || blockedSite(url, settings, pausedSites())) return { ok: false };
   if (stream?.frameId === frame.frameId && stream.url === url.href && isHls(url, stream.mime)) {
     if (!stream.variants) readHls(stream);
     return { ok: true };
   }
-  const streamAllowed = stream?.kind === "direct" && !blockedSite(httpUrl(stream.url), settings)
+  const streamAllowed = stream?.kind === "direct" && !blockedSite(httpUrl(stream.url), settings, pausedSites())
     && (stream.url === url.href || (url.href === frame.page.href && !isKnownVideoPage(url.href)));
   const directTarget = streamAllowed
     ? { url: stream!.url, mime: stream!.mime, sizeBytes: stream!.sizeBytes }
@@ -859,6 +890,7 @@ async function pillOpen(frame: Frame, message: Extract<BrowserMessage, { kind: "
 }
 
 async function mediaAction(action: MediaAction, source: string, links: unknown[], frame: Frame, embedded = false): Promise<ActionResult> {
+  if (!pausedSiteStore.hydrated) await pausedSiteStore.ready;
   const { page, tabId, tabUrl, frameId } = frame;
   if (action === "mute") {
     if (frame.private) return { ok: false };
@@ -866,7 +898,13 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
       ? current : { ...current, mutedSites: [...current.mutedSites, page.hostname] });
     return { ok: true };
   }
-  if ([page, httpUrl(tabUrl)].some((url) => blockedSite(url, settings))) {
+  if (action === "pause-site") {
+    if (frame.private) return { ok: false };
+    const host = page.hostname.toLowerCase().replace(/\.$/, "");
+    await updatePausedSites((current) => matchesSite(page, current) ? current : [...current, host]);
+    return { ok: true, paused: true, message: "Paused on this site until browser closes." };
+  }
+  if ([page, httpUrl(tabUrl)].some((url) => blockedSite(url, settings, pausedSites()))) {
     return { ok: false, message: "SlipStream is disabled for this site." };
   }
   if (action === "links") return grabLinks(links);
@@ -876,11 +914,11 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
   if (source && !parsedSource) return { ok: false, message: "SlipStream cannot use this media URL." };
   let url = parsedSource?.href ?? observed?.url ?? page.href;
   if (url.length > MAX_URL_LENGTH) return { ok: false, message: "Media URL is too long." };
-  if (blockedSite(httpUrl(url), settings)) return { ok: false, message: "SlipStream is disabled for this site." };
+  if (blockedSite(httpUrl(url), settings, pausedSites())) return { ok: false, message: "SlipStream is disabled for this site." };
   if (action === "picker" || action === "playlist") {
     if (action === "playlist") url = youtubePlaylistUrl(url) ?? url;
     const targetUrl = httpUrl(url);
-    if (blockedSite(targetUrl, settings)) return { ok: false, message: "SlipStream is disabled for this site." };
+    if (blockedSite(targetUrl, settings, pausedSites())) return { ok: false, message: "SlipStream is disabled for this site." };
     const headers = !frame.private && targetUrl ? buildMediaHeaders(frame, targetUrl) : undefined;
     return result(await native.send({
       type: "open_desktop_window",
@@ -890,7 +928,7 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
   }
   if (action.startsWith("direct:")) {
     const directUrl = httpUrl(action.slice("direct:".length));
-    if (!directUrl || blockedSite(directUrl, settings)
+    if (!directUrl || blockedSite(directUrl, settings, pausedSites())
       || (directUrl.href !== url && observed?.url !== directUrl.href && !isPublicHttpUrl(directUrl.href))) {
       return { ok: false, message: "That video stream is unavailable." };
     }
@@ -905,21 +943,21 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
     formatId = action.slice("format:".length);
   } else if (action.startsWith("hls:")) {
     const variant = observed?.url === url ? observed.variants?.find((entry) => entry.url === action.slice(4)) : undefined;
-    if (!variant || blockedSite(httpUrl(variant.url), settings)) return { ok: false, message: "That stream quality is unavailable." };
+    if (!variant || blockedSite(httpUrl(variant.url), settings, pausedSites())) return { ok: false, message: "That stream quality is unavailable." };
     if (observed?.separateAudio) height = variant.height ?? 0;
     else url = variant.url;
   } else if (action === "4k" || action === "1080p") {
     if (frame.private) {
       return { ok: false, message: "Automatic format probing is disabled in private windows." };
     }
-    const useObservedDirect = observed?.kind === "direct" && !blockedSite(httpUrl(observed.url), settings)
+    const useObservedDirect = observed?.kind === "direct" && !blockedSite(httpUrl(observed.url), settings, pausedSites())
       && (observed.url === url || (url === page.href && !isKnownVideoPage(url)));
     const directTarget = useObservedDirect
       ? httpUrl(observed!.url)
       : isDirectMediaUrl(url)
         ? httpUrl(url)
         : undefined;
-    if (directTarget && !blockedSite(directTarget, settings)) {
+    if (directTarget && !blockedSite(directTarget, settings, pausedSites())) {
       const sizeBytes = useObservedDirect ? observed!.sizeBytes : undefined;
       return handoffDirectVideo(frame, directTarget, sizeBytes);
     }
@@ -962,7 +1000,7 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
   }), ["transfer_created", "ack"]);
 }
 
-const actions = new Set<MediaAction>(["4k", "1080p", "mp3_320", "flac", "picker", "playlist", "mute", "links"]);
+const actions = new Set<MediaAction>(["4k", "1080p", "mp3_320", "flac", "picker", "playlist", "pause-site", "mute", "links"]);
 function isMediaAction(value: unknown): value is MediaAction {
   return typeof value === "string" && (actions.has(value as MediaAction)
     || (value.startsWith("format:") && validFormatId(value.slice(7)))
@@ -997,15 +1035,16 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
       formats,
       childActive: frame.frameId === 0 && childPlayers.has(frame.tabId),
       tabOrigin: frame.frameId === 0 ? undefined : httpUrl(frame.tabUrl)?.origin,
+      pausedSites: [...pausedSites()],
     });
     return;
   }
 
   if (message.kind === "magnet-click") {
-    void settingsReady.then(async () => {
+    void Promise.all([settingsReady, pausedSiteStore.ready]).then(async () => {
       const magnet = typeof message.url === "string" ? magnetUri(message.url) : undefined;
       if (!frame || !magnet) return { handled: false };
-      if (blockedSite(frame.page, settings) || blockedSite(httpUrl(frame.tabUrl), settings)) {
+      if (blockedSite(frame.page, settings, pausedSites()) || blockedSite(httpUrl(frame.tabUrl), settings, pausedSites())) {
         return { handled: false, reason: "excluded" };
       }
       if (!settings.enabled || !settings.interceptMagnets) return { handled: false };
@@ -1018,7 +1057,7 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
   const fromPopup = sender.url?.split(/[?#]/, 1)[0] === popupUrl;
   if (fromPopup && message.kind === "wake") {
     native.wake();
-    reply({ ok: true, state: native.state });
+    reply({ ok: true, state: native.state, pausedSites: [...pausedSites()] });
     return;
   }
   let response: Promise<ActionResult> | undefined;
@@ -1038,7 +1077,7 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
       && typeof request.transfer_id === "string") {
       response = native.send({ type: request.type, transfer_id: request.transfer_id }).then((res) => result(res, ["ack"]));
     }
-  } else if (fromPopup && ["toggle-site", "find-images", "diagnostic"].includes(message.kind)) {
+  } else if (fromPopup && ["toggle-site", "toggle-pause-site", "find-images", "diagnostic"].includes(message.kind)) {
     response = (async () => {
       const [tab] = await api.tabs.query({ active: true, currentWindow: true });
       const page = httpUrl(tab?.url);
@@ -1050,6 +1089,16 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
       }
       if (!canUseSiteStorage(api.extension?.inIncognitoContext, tab.incognito)) {
         return { ok: false, message: "Settings cannot be changed from a private window." };
+      }
+      if (message.kind === "toggle-pause-site") {
+        const next = await updatePausedSites((current) => togglePausedSite(current, page));
+        const paused = matchesSite(page, next);
+        return {
+          ok: true,
+          paused,
+          pausedSites: next,
+          message: paused ? "Paused on this site until browser closes." : "Resumed on this site.",
+        };
       }
       await updateSettings((current) => toggleExcludedSite(current, page));
       const excluded = settings.excludedSites.includes(page.hostname.replace(/\.$/, ""));

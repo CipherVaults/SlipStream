@@ -4,7 +4,10 @@ import type { NativeBridgeRequest, NativeBridgeResponse, NativeRequestEnvelope, 
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import popupHtml from "../../popup.html?raw";
 import { defaults, downloadLinks, magnetUri, readSettings, safeFilename, shouldIntercept, type InterceptionSettings } from "./downloads";
-import { applyAppearance, canUseSiteStorage, emptyState, PILL_SPOTS_KEY, readPillSpot, readState, rememberPillSpot, SETTINGS_KEY, STATE_KEY, type BrowserMessage } from "./state";
+import {
+  applyAppearance, canUseSiteStorage, emptyState, PAUSED_SITES_KEY, PILL_SPOTS_KEY, readPillSpot, readState,
+  rememberPillSpot, SETTINGS_KEY, STATE_KEY, type BrowserMessage,
+} from "./state";
 import { resolveVideoPostUrl } from "./streams";
 
 function makeTransfer(overrides: Partial<TransferSnapshot> = {}): TransferSnapshot {
@@ -1744,5 +1747,262 @@ describe("frame-scoped media handoff", () => {
       "https://media.example/v1.webp",
       "https://media.example/v2.webp",
     ]);
+  });
+});
+
+describe("session-scoped site pause and video-only adaptive formats", () => {
+  it("exposes Pause on this site (until browser closes) / Resume on this site in the popup and hides it in incognito", async () => {
+    vi.resetModules();
+    document.body.innerHTML = /<body>([\s\S]*)<\/body>/i.exec(popupHtml)![1];
+    const onChangedListeners: Array<(changes: Record<string, { newValue?: unknown }>, area: string) => void> = [];
+    const sent: unknown[] = [];
+    let paused = false;
+    vi.stubGlobal("chrome", {
+      extension: { inIncognitoContext: false },
+      runtime: {
+        sendMessage: vi.fn(async (msg: BrowserMessage) => {
+          sent.push(msg);
+          if (msg.kind === "wake") return { ok: true, state: emptyState, pausedSites: [] };
+          if (msg.kind === "toggle-pause-site") {
+            paused = !paused;
+            return {
+              ok: true,
+              paused,
+              pausedSites: paused ? ["media.example"] : [],
+              message: paused ? "Paused on this site until browser closes." : "Resumed on this site.",
+            };
+          }
+          return { ok: true };
+        }),
+      },
+      tabs: { query: vi.fn(async () => [{ id: 1, url: "https://media.example/watch?v=1", incognito: false }]) },
+      storage: {
+        onChanged: {
+          addListener: vi.fn((fn: (changes: Record<string, { newValue?: unknown }>, area: string) => void) => {
+            onChangedListeners.push(fn);
+          }),
+        },
+        session: { get: vi.fn(async () => ({ [PAUSED_SITES_KEY]: [] })) },
+        local: { get: vi.fn(async () => ({})) },
+      },
+    });
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })),
+    });
+
+    await import("../popup/index");
+    const pauseBtn = document.getElementById("pause-site") as HTMLButtonElement;
+    await vi.waitFor(() => expect(pauseBtn.hidden).toBe(false));
+    expect(pauseBtn.textContent).toBe("Pause on this site (until browser closes)");
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("false");
+
+    pauseBtn.click();
+    await vi.waitFor(() => expect(pauseBtn.textContent).toBe("Resume on this site"));
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(sent).toContainEqual({ kind: "toggle-pause-site" });
+
+    pauseBtn.click();
+    await vi.waitFor(() => expect(pauseBtn.textContent).toBe("Pause on this site (until browser closes)"));
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Storage session push from another tab updates the button immediately.
+    onChangedListeners[0]({ [PAUSED_SITES_KEY]: { newValue: ["media.example"] } }, "session");
+    expect(pauseBtn.textContent).toBe("Resume on this site");
+    expect(pauseBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Private window hides the pause toggle.
+    vi.resetModules();
+    document.body.innerHTML = /<body>([\s\S]*)<\/body>/i.exec(popupHtml)![1];
+    vi.stubGlobal("chrome", {
+      extension: { inIncognitoContext: false },
+      runtime: { sendMessage: vi.fn(async () => ({ ok: true })) },
+      tabs: { query: vi.fn(async () => [{ id: 2, url: "https://media.example/watch?v=1", incognito: true }]) },
+      storage: {
+        onChanged: { addListener: vi.fn() },
+        session: { get: vi.fn(async () => ({})) },
+        local: { get: vi.fn(async () => ({})) },
+      },
+    });
+    await import("../popup/index");
+    await Promise.resolve();
+    expect(document.getElementById("pause-site")?.hidden).toBe(true);
+  });
+
+  it("pauses downloads, magnets, and pill probing in storage.session independently of permanent exclusions and enforces private isolation", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const onMessage = listener<(message: object, sender: chrome.runtime.MessageSender, reply: (value: unknown) => void) => true | undefined>();
+    const onDeterminingFilename = listener<(item: object, suggest: () => void) => boolean | undefined>();
+    const port = makeFakePort();
+    const push = vi.fn(async () => {});
+    const page = "https://vidtube.example/watch?v=1";
+    const tab = { id: 31, url: page, incognito: false };
+    const privateTab = { id: 32, url: page, incognito: true };
+    const sessionValues: Record<string, unknown> = {};
+    const localValues: Record<string, unknown> = { [SETTINGS_KEY]: { excludedSites: ["permanent.example"] } };
+
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        id: "ext-test-id",
+        getURL: (file: string) => "chrome-extension://ext-test-id/" + file,
+        getManifest: () => ({ background: { service_worker: "background.js" } }),
+        onMessage,
+        onConnect: listener(),
+        onInstalled: listener(),
+        connectNative: vi.fn(() => port),
+      },
+      downloads: { onDeterminingFilename, onCreated: listener(), cancel: vi.fn(async () => {}), erase: vi.fn(async () => []), search: vi.fn(async () => []) },
+      cookies: { getAll: vi.fn(async () => []) },
+      permissions: { contains: vi.fn(async () => false) },
+      contextMenus: { onClicked: listener() },
+      alarms: { onAlarm: listener(), create: vi.fn() },
+      tabs: { get: vi.fn(async () => tab), query: vi.fn(async () => [tab]), onUpdated: listener(), onRemoved: listener(), sendMessage: push },
+      webRequest: { onSendHeaders: listener(), onHeadersReceived: listener() },
+      storage: {
+        onChanged: listener(),
+        local: {
+          get: vi.fn(async (key: string | null) => key === null ? { ...localValues } : { [key]: localValues[key] }),
+          set: vi.fn(async (entries: Record<string, unknown>) => { Object.assign(localValues, entries); }),
+          remove: vi.fn(async () => {}),
+        },
+        session: {
+          get: vi.fn(async (key: string | null) => key === null ? { ...sessionValues } : { [key]: sessionValues[key] }),
+          set: vi.fn(async (entries: Record<string, unknown>) => { Object.assign(sessionValues, entries); }),
+          remove: vi.fn(async (key: string) => { delete sessionValues[key]; }),
+        },
+      },
+    };
+
+    await import("../background");
+    port.emitMessage(fixtureStatus);
+    await Promise.resolve();
+
+    const receive = onMessage.addListener.mock.calls[0][0];
+    const popupSender = { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" } as chrome.runtime.MessageSender;
+    const pageSender = { id: "ext-test-id", url: page, origin: new URL(page).origin, frameId: 0, tab } as chrome.runtime.MessageSender;
+    const privatePageSender = { id: "ext-test-id", url: page, origin: new URL(page).origin, frameId: 0, tab: privateTab } as chrome.runtime.MessageSender;
+    const request = (msg: object, sender: chrome.runtime.MessageSender) => new Promise<unknown>((resolve) => {
+      if (receive(msg, sender, resolve) !== true) resolve(undefined);
+    });
+
+    // Private frame cannot mutate session paused sites.
+    expect(await request({ kind: "media", action: "pause-site", url: page }, privatePageSender)).toEqual({ ok: false });
+    expect(sessionValues[PAUSED_SITES_KEY]).toBeUndefined();
+
+    // Pause current site from popup -> stored in storage.session, permanent excludedSites untouched.
+    const pausedRes = await request({ kind: "toggle-pause-site" }, popupSender);
+    expect(pausedRes).toMatchObject({ ok: true, paused: true, pausedSites: ["vidtube.example"] });
+    expect(sessionValues[PAUSED_SITES_KEY]).toEqual(["vidtube.example"]);
+    expect((localValues[SETTINGS_KEY] as { excludedSites: string[] }).excludedSites).toEqual(["permanent.example"]);
+    await vi.waitFor(() => expect(push).toHaveBeenCalledWith(31, { kind: "paused-sites-changed", pausedSites: ["vidtube.example"] }));
+
+    // Magnet click and pill-open on paused site are suppressed.
+    expect(await request({ kind: "magnet-click", url: magnetLink }, pageSender)).toEqual({ handled: false, reason: "excluded" });
+    expect(await request({ kind: "pill-open", url: page, requestId: 1 }, pageSender)).toEqual({ ok: false });
+
+    // Automatic download on subdomain of paused site is suppressed and releases filename immediately.
+    const suggestPaused = vi.fn();
+    const postsBefore = port.posted.length;
+    onDeterminingFilename.addListener.mock.calls[0][0]({
+      id: 301, url: "https://dl.vidtube.example/archive.zip", filename: "archive.zip",
+      fileSize: 500_000, referrer: page, incognito: false,
+    }, suggestPaused);
+    await vi.waitFor(() => expect(suggestPaused).toHaveBeenCalledOnce());
+    expect(port.posted).toHaveLength(postsBefore);
+
+    // Resume on this site clears session pause and restores magnet + download interception.
+    const resumedRes = await request({ kind: "toggle-pause-site" }, popupSender);
+    expect(resumedRes).toMatchObject({ ok: true, paused: false, pausedSites: [] });
+    expect(sessionValues[PAUSED_SITES_KEY]).toEqual([]);
+
+    const magnetPromise = request({ kind: "magnet-click", url: magnetLink }, pageSender);
+    await vi.waitFor(() => expect(port.posted.at(-1)).toEqual({ type: "open_desktop_window", open_picker_url: magnetLink }));
+    port.emitMessage(fixtureAck);
+    expect(await magnetPromise).toEqual({ handled: true });
+
+    // Probing adaptive video + separate audio emits both combined +bestaudio and Video only (no audio) entries,
+    // and clicking the video-only format hands off the raw format_id without +bestaudio.
+    expect(await request({ kind: "pill-open", url: page, requestId: 9 }, pageSender)).toEqual({ ok: true, probing: true });
+    port.emitMessage({
+      type: "media_probed",
+      probe: {
+        title: "Adaptive", source_url: page, extractor: "generic", duration_seconds: 90, thumbnail_url: null,
+        is_playlist: false, playlist_count: null, subtitles: [],
+        formats: [
+          { format_id: "313", label: "2160p60 · VP9 · WebM", container: "webm", video_codec: "vp9", audio_codec: null,
+            height: 2160, fps: 60, filesize_bytes: 10_000_000, is_audio_only: false, has_video: true, has_audio: false },
+          { format_id: "251", label: "Opus audio", container: "webm", video_codec: null, audio_codec: "opus",
+            height: null, fps: null, filesize_bytes: 500_000, is_audio_only: true, has_video: false, has_audio: true },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(push).toHaveBeenCalledWith(31, expect.objectContaining({
+      kind: "pill-formats",
+      requestId: 9,
+      formats: [
+        expect.objectContaining({ id: "format:313+bestaudio", label: "2160p60 · VP9 · WebM" }),
+        expect.objectContaining({ id: "format:313", label: "2160p60 · VP9 · WebM", group: "video-only" }),
+      ],
+    }), { frameId: 0 }));
+
+    const videoOnlyDownload = request({ kind: "media", action: "format:313", url: page }, pageSender);
+    await Promise.resolve();
+    expect(port.posted.at(-1)).toMatchObject({
+      type: "add_media_download",
+      request: { url: page, format_id: "313", audio_only_preset: undefined, lossless_remux: true },
+    });
+    port.emitMessage({ type: "transfer_created", transfer_id: "vo-1" });
+    expect(await videoOnlyDownload).toEqual({ ok: true });
+  });
+
+  it("hides the floating media pill in content.ts when paused-sites-changed pauses the site and restores it on resume", async () => {
+    vi.resetModules();
+    const onMessage = listener<(message: object, sender: chrome.runtime.MessageSender, reply: (value: unknown) => void) => void>();
+    (globalThis as Record<string, unknown>).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })),
+    });
+    window.history.replaceState({}, "", "/watch?v=1");
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        id: "ext-test-id",
+        sendMessage: vi.fn(async (msg: { kind?: string }) => {
+          if (msg.kind === "stream") return { url: "https://cdn.example/video.m3u8", pausedSites: [] };
+          return { ok: true };
+        }),
+        onMessage,
+      },
+      storage: {
+        local: { get: vi.fn(async () => ({})) },
+        onChanged: { addListener: vi.fn() },
+      },
+    };
+    const attachShadow = vi.spyOn(Element.prototype, "attachShadow");
+    const video = document.createElement("video");
+    Object.defineProperty(video, "getBoundingClientRect", {
+      value: () => ({ left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }),
+    });
+    document.body.append(video);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => { cb(0); return 1; });
+
+    await import("../content");
+    await vi.waitFor(() => expect(attachShadow).toHaveBeenCalledTimes(1));
+    expect(document.documentElement.querySelectorAll("div").length).toBeGreaterThan(0);
+
+    // Pause current site -> pill is removed immediately.
+    const deliver = onMessage.addListener.mock.calls[0][0];
+    deliver({ kind: "paused-sites-changed", pausedSites: ["media.example"] }, { id: "ext-test-id" }, vi.fn());
+    expect(document.documentElement.querySelectorAll("div")).toHaveLength(0);
+
+    // Resume current site -> pill reappears.
+    deliver({ kind: "paused-sites-changed", pausedSites: [] }, { id: "ext-test-id" }, vi.fn());
+    expect(attachShadow).toHaveBeenCalledTimes(2);
+    delete (globalThis as Record<string, unknown>).ResizeObserver;
   });
 });

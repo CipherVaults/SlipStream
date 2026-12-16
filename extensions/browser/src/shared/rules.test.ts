@@ -1,9 +1,15 @@
 import type { MediaProbeResult } from "@slipstream/ipc-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canAttributeTab, defaults, isSameSiteHostname, isYouTubeHostname, sameDownloadOrigin, shouldIntercept, srcsetUrls } from "./downloads";
+import {
+  blockedSite, canAttributeTab, createSessionSitePauseStore, defaults, interceptionReason, isSameSiteHostname,
+  isYouTubeHostname, readPausedSites, sameDownloadOrigin, shouldIntercept, srcsetUrls, togglePausedSite,
+} from "./downloads";
 import { isPublicHttpUrl, ObservedNetwork } from "./network";
-import { isRefreshableHttpTransfer } from "./state";
-import { isMediaStream, mediaMime, parseContentRangeTotal, parseHlsMaster, probeFormats, scopedHeaders, selectPillFormatId, StreamNavigationState } from "./streams";
+import { isRefreshableHttpTransfer, PAUSED_SITES_KEY } from "./state";
+import {
+  bestVideoQualityLabel, isMediaStream, mediaMime, parseContentRangeTotal, parseHlsMaster, probeFormats,
+  scopedHeaders, selectPillFormatId, StreamNavigationState,
+} from "./streams";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -119,6 +125,31 @@ describe("media streams", () => {
       ],
     });
     expect(formats[0]?.sub).toBe("5.0 MB");
+  });
+
+  it("emits Video only (no audio) entries for adaptive streams and computes the best quality pill label", () => {
+    const adaptiveFormats = probeFormats({
+      title: "Demo", source_url: "https://media.example/watch", extractor: "generic",
+      duration_seconds: 60, thumbnail_url: null, is_playlist: false, playlist_count: null, subtitles: [],
+      formats: [
+        { format_id: "313", label: "2160p60 · VP9 · WebM", container: "webm", video_codec: "vp9", audio_codec: null,
+          height: 2160, fps: 60, filesize_bytes: 10 * 1024 * 1024, is_audio_only: false, has_video: true, has_audio: false },
+        { format_id: "137", label: "1080p · H.264 · MP4", container: "mp4", video_codec: "avc1", audio_codec: null,
+          height: 1080, fps: 30, filesize_bytes: 4 * 1024 * 1024, is_audio_only: false, has_video: true, has_audio: false },
+        { format_id: "22", label: "720p · MP4", container: "mp4", video_codec: "avc1", audio_codec: "mp4a",
+          height: 720, fps: 30, filesize_bytes: 2 * 1024 * 1024, is_audio_only: false, has_video: true, has_audio: true },
+        { format_id: "251", label: "Opus audio", container: "webm", video_codec: null, audio_codec: "opus",
+          height: null, fps: null, filesize_bytes: 512 * 1024, is_audio_only: true, has_video: false, has_audio: true },
+      ],
+    });
+    const combined = adaptiveFormats.filter((f) => f.group !== "video-only");
+    const videoOnly = adaptiveFormats.filter((f) => f.group === "video-only");
+    expect(combined.map((f) => f.id)).toEqual(["format:313+bestaudio", "format:137+bestaudio", "format:22"]);
+    expect(videoOnly.map((f) => f.id)).toEqual(["format:313", "format:137"]);
+    expect(bestVideoQualityLabel(adaptiveFormats)).toBe("4K");
+    expect(bestVideoQualityLabel([{ id: "format:137+bestaudio", label: "1080p60 · H.264 · MP4" }])).toBe("1080p");
+    expect(bestVideoQualityLabel([{ id: "format:571+bestaudio", label: "4320p60 · AV1 · MP4" }])).toBe("8K");
+    expect(bestVideoQualityLabel([{ id: "direct:https://cdn.example/v.mp4", label: "Download Video", sub: "MP4" }])).toBeUndefined();
   });
 });
 
@@ -255,6 +286,43 @@ describe("download interception", () => {
     expect(shouldIntercept(item, { ...settings, excludedSites: ["source.example"] }, context)).toBe(false);
     expect(shouldIntercept(item, { ...settings, mutedSites: ["cdn.example"] }, context)).toBe(false);
     expect(shouldIntercept(item, { ...settings, excludedSites: ["dn.example"] }, context)).toBe(true);
+  });
+
+  it("suppresses interception on session-paused hosts and subdomains independently of permanent exclusions", async () => {
+    const subUrl = new URL("https://dl.source.example/file.zip");
+    const paused = togglePausedSite([], new URL("https://source.example/page"));
+    expect(paused).toEqual(["source.example"]);
+    expect(blockedSite(subUrl, defaults, paused)).toBe(true);
+    expect(blockedSite(subUrl, defaults, [])).toBe(false);
+    expect(shouldIntercept(item, settings, { ...context, pausedSites: paused })).toBe(false);
+    expect(interceptionReason(item, settings, { ...context, pausedSites: paused })).toBe("Site paused for this session");
+    // Unpausing from a subdomain clears the matching parent pause entry.
+    expect(togglePausedSite(paused, subUrl)).toEqual([]);
+    expect(readPausedSites([" Example.COM. ", "example.com", "", 42])).toEqual(["example.com"]);
+
+    // Session store persists to storage.session, resets on new session, and falls back in-memory when unavailable.
+    const backing: Record<string, unknown> = {};
+    const store1 = createSessionSitePauseStore({
+      get: async (key) => ({ [key as string]: backing[key as string] }),
+      set: async (entries) => { Object.assign(backing, entries); },
+    });
+    await store1.ready;
+    await store1.update((cur) => togglePausedSite(cur, new URL("https://source.example")));
+    expect(backing[PAUSED_SITES_KEY]).toEqual(["source.example"]);
+
+    // New browser session has empty storage.session -> pauses are cleared automatically.
+    const freshStore = createSessionSitePauseStore({
+      get: async () => ({}),
+      set: async () => {},
+    });
+    await freshStore.ready;
+    expect(freshStore.current).toEqual([]);
+
+    // In-memory fallback when storage.session is missing or rejects.
+    const fallbackStore = createSessionSitePauseStore(undefined);
+    await fallbackStore.ready;
+    await fallbackStore.update((cur) => togglePausedSite(cur, new URL("https://fallback.example")));
+    expect(fallbackStore.current).toEqual(["fallback.example"]);
   });
 
   it("intercepts extensionless URLs only when inferred MIME matches allowed extensions and never overrides explicit mismatched extensions", () => {

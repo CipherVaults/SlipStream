@@ -1,9 +1,10 @@
 import type { TransferSnapshot } from "@slipstream/ipc-types";
 import { extension as api } from "../shared/browser";
-import { httpUrl, readSettings } from "../shared/downloads";
+import { httpUrl, matchesSite, readPausedSites, readSettings } from "../shared/downloads";
 import { HANDOFF_ISSUE_KEY } from "../shared/downloadHandoff";
 import {
-  applyAppearance, emptyState, formatSpeed, isRefreshableHttpTransfer, ratio, readState, SETTINGS_KEY, STATE_KEY,
+  applyAppearance, emptyState, formatSpeed, isRefreshableHttpTransfer, PAUSED_SITES_KEY, ratio, readState,
+  SETTINGS_KEY, STATE_KEY,
   type ActionResult, type BridgeState, type BrowserMessage, type PopupAction,
 } from "../shared/state";
 import "../shared/theme.css";
@@ -22,16 +23,18 @@ const commands = new Set<string>();
 let state: BridgeState = emptyState;
 let refreshOptions = "";
 
-async function perform(message: BrowserMessage, key: string): Promise<void> {
-  if (commands.has(key)) return;
+async function perform(message: BrowserMessage, key: string): Promise<ActionResult | undefined> {
+  if (commands.has(key)) return undefined;
   commands.add(key);
   feedback.textContent = "";
   render();
   try {
     const result: ActionResult = await api.runtime.sendMessage(message);
     feedback.textContent = result?.message ?? (result?.ok ? "Sent to SlipStream." : "SlipStream is unavailable.");
+    return result;
   } catch {
     feedback.textContent = "SlipStream is unavailable.";
+    return undefined;
   } finally {
     commands.delete(key);
     render();
@@ -132,7 +135,10 @@ function render(): void {
 
 let hasStoragePush = false;
 let hasHandoffPush = false;
+let hasPausedPush = false;
 let wakeResolved = false;
+let pausedSites: string[] = [];
+let onPausedSitesChanged: (() => void) | undefined;
 
 openDesktop.addEventListener("click", () => desktop({ type: "open_desktop_window" }));
 theme.addEventListener("change", render);
@@ -142,18 +148,33 @@ api.storage.onChanged.addListener((changes, area) => {
     hasHandoffPush = true;
     handoffRecovery.hidden = changes[HANDOFF_ISSUE_KEY].newValue !== true;
   }
+  if (PAUSED_SITES_KEY in changes) {
+    hasPausedPush = true;
+    pausedSites = readPausedSites(changes[PAUSED_SITES_KEY].newValue);
+    onPausedSitesChanged?.();
+  }
   if (!(STATE_KEY in changes)) return;
   hasStoragePush = true;
   state = readState(changes[STATE_KEY].newValue);
   render();
 });
-void api.storage.session.get([STATE_KEY, HANDOFF_ISSUE_KEY]).then((values) => {
-  if (!hasHandoffPush) handoffRecovery.hidden = values[HANDOFF_ISSUE_KEY] !== true;
-  if (hasStoragePush || wakeResolved) return;
-  state = readState(values[STATE_KEY]);
-  render();
-}).catch(render);
-void api.runtime.sendMessage({ kind: "wake" } satisfies BrowserMessage).then((reply?: { ok?: boolean; state?: unknown }) => {
+if (typeof api.storage?.session?.get === "function") {
+  void api.storage.session.get([STATE_KEY, HANDOFF_ISSUE_KEY, PAUSED_SITES_KEY]).then((values) => {
+    if (!hasHandoffPush) handoffRecovery.hidden = values[HANDOFF_ISSUE_KEY] !== true;
+    if (!hasPausedPush && PAUSED_SITES_KEY in values) {
+      pausedSites = readPausedSites(values[PAUSED_SITES_KEY]);
+      onPausedSitesChanged?.();
+    }
+    if (hasStoragePush || wakeResolved) return;
+    state = readState(values[STATE_KEY]);
+    render();
+  }).catch(render);
+}
+void api.runtime.sendMessage({ kind: "wake" } satisfies BrowserMessage).then((reply?: { ok?: boolean; state?: unknown; pausedSites?: unknown }) => {
+  if (!hasPausedPush && Array.isArray(reply?.pausedSites)) {
+    pausedSites = readPausedSites(reply.pausedSites);
+    onPausedSitesChanged?.();
+  }
   if (hasStoragePush || !reply?.state) return;
   wakeResolved = true;
   state = readState(reply.state);
@@ -175,21 +196,32 @@ if (refreshId) {
     const [activeTab] = await api.tabs.query({ active: true, currentWindow: true });
     return activeTab?.incognito !== true;
   };
+  const pauseSite = element<HTMLButtonElement>("pause-site");
   const toggle = element<HTMLButtonElement>("toggle-site");
   const images = element<HTMLButtonElement>("find-images");
   const reason = element("kept-in-browser");
+  let pageUrl: URL | undefined;
   let host: string | undefined;
   const reflectExcluded = (preferences: ReturnType<typeof readSettings>) => {
     const excluded = !!host && preferences.excludedSites.some((entry) => entry.trim().toLowerCase().replace(/\.$/, "") === host);
     toggle.setAttribute("aria-pressed", String(excluded));
     toggle.textContent = excluded ? "Take downloads from this site again" : "Never take downloads from this site";
   };
+  const reflectPaused = () => {
+    const paused = !!pageUrl && matchesSite(pageUrl, pausedSites);
+    pauseSite.setAttribute("aria-pressed", String(paused));
+    pauseSite.textContent = paused ? "Resume on this site" : "Pause on this site (until browser closes)";
+  };
+  onPausedSitesChanged = reflectPaused;
   if (api.tabs?.query) void api.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
-    host = httpUrl(tab?.url)?.hostname.replace(/\.$/, "");
+    pageUrl = httpUrl(tab?.url);
+    host = pageUrl?.hostname.replace(/\.$/, "");
     if (!host) return;
     images.hidden = false;
     if (!tab?.incognito && !api.extension?.inIncognitoContext) {
       reflectExcluded(readSettings((await api.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY]));
+      reflectPaused();
+      pauseSite.hidden = false;
       toggle.hidden = false;
     }
     const result: ActionResult = await api.runtime.sendMessage({ kind: "diagnostic" });
@@ -198,6 +230,13 @@ if (refreshId) {
       reason.hidden = false;
     }
   }).catch(() => {});
+  pauseSite.addEventListener("click", () => void perform({ kind: "toggle-pause-site" }, "toggle-pause-site").then((result) => {
+    if (Array.isArray(result?.pausedSites)) {
+      hasPausedPush = true;
+      pausedSites = readPausedSites(result.pausedSites);
+      reflectPaused();
+    }
+  }));
   toggle.addEventListener("click", () => void perform({ kind: "toggle-site" }, "toggle-site"));
   images.addEventListener("click", () => void perform({ kind: "find-images" }, "find-images"));
   api.storage.onChanged.addListener((changes, area) => {

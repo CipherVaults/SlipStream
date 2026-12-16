@@ -91,6 +91,7 @@ button:hover:not(:disabled) { background: var(--bg-hover); }
 button:disabled { opacity: 0.55; cursor: default; }
 :is(button, summary, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #open-desktop { width: 100%; }
+#find-images, #pause-site, #toggle-site { width: 100%; margin-top: 6px; }
 details { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
 summary { cursor: pointer; color: var(--text-2); }
 form, label { display: grid; gap: 5px; }

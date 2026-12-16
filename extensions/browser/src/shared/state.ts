@@ -12,6 +12,7 @@ export interface BridgeState {
 export const emptyState: BridgeState = { connected: false, theme: "system", accent: "blue", batch: null };
 export const STATE_KEY = "bridgeState";
 export const SETTINGS_KEY = "interceptionSettings";
+export const PAUSED_SITES_KEY = "pausedSites";
 export const APPEARANCE_KEY = "appearance";
 export const PILL_SPOTS_KEY = "pillSpots";
 export const PLAYER_PORT = "slipstream-player";
@@ -49,12 +50,13 @@ export function readState(value: unknown): BridgeState {
   const batch = saved?.batch && Array.isArray(saved.batch.transfers) ? saved.batch : null;
   return { ...readAppearance(saved), connected: !!batch && saved?.connected === true, batch };
 }
-export type MediaAction = "4k" | "1080p" | "mp3_320" | "flac" | "picker" | "playlist" | "mute" | "links"
+export type MediaAction = "4k" | "1080p" | "mp3_320" | "flac" | "picker" | "playlist" | "pause-site" | "mute" | "links"
   | `format:${string}` | `hls:${string}` | `direct:${string}`;
 export interface PillFormat {
   id: MediaAction;
   label: string;
   sub?: string;
+  group?: "video" | "video-only";
 }
 export interface PillFormatsMessage {
   kind: "pill-formats";
@@ -74,7 +76,7 @@ export type BrowserMessage =
   | { kind: "pill-open"; url: string; isPlaylist: boolean; requestId?: number; embedded?: boolean }
   | { kind: "frame-reset" }
   | { kind: "wake" }
-  | { kind: "toggle-site" | "find-images" | "diagnostic" }
+  | { kind: "toggle-site" | "toggle-pause-site" | "find-images" | "diagnostic" }
   | { kind: "magnet-click"; url: string }
   | { kind: "media"; action: MediaAction; url: string; links?: string[]; embedded?: boolean }
   | { kind: "desktop"; request: PopupAction }
@@ -98,6 +100,8 @@ export function isRefreshableHttpTransfer(transfer: Pick<TransferSnapshot, "kind
 export interface ActionResult {
   ok: boolean;
   excluded?: boolean;
+  paused?: boolean;
+  pausedSites?: string[];
   message?: string;
 }
 

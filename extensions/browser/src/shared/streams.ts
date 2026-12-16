@@ -219,17 +219,73 @@ function hasSeparateAudio(probe: MediaProbeResult): boolean {
   return probe.formats.some((format) => format.is_audio_only || (!format.has_video && format.has_audio));
 }
 
+function cleanFormatLabel(label: string, filesizeBytes: number | null): string {
+  return filesizeBytes && filesizeBytes > 0 ? label.replace(/ · ~?[\d.,]+ (?:[KMGTPE]i?B|B)$/u, "") : label;
+}
+
+export function formatQualityLabel(height: number): string {
+  if (height >= 4320) return "8K";
+  if (height >= 2160) return "4K";
+  return `${height}p`;
+}
+
+export function extractFormatHeight(format: Pick<PillFormat, "label">): number | undefined {
+  const heightMatch = /\b(\d{3,4})p(?:\d+)?\b/i.exec(format.label);
+  if (heightMatch) {
+    const parsed = Number(heightMatch[1]);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  const kMatch = /\b(8K|4K)\b/i.exec(format.label);
+  if (kMatch) return kMatch[1].toUpperCase() === "8K" ? 4320 : 2160;
+  return undefined;
+}
+
+export function bestVideoQualityLabel(formats: readonly PillFormat[]): string | undefined {
+  const pickMax = (list: readonly PillFormat[]) => {
+    let best = 0;
+    for (const item of list) {
+      const height = extractFormatHeight(item);
+      if (height && height > best) best = height;
+    }
+    return best;
+  };
+  const primaryBest = pickMax(formats.filter((item) => item.group !== "video-only"));
+  const best = primaryBest || pickMax(formats);
+  return best > 0 ? formatQualityLabel(best) : undefined;
+}
+
 export function probeFormats(probe: MediaProbeResult): PillFormat[] {
   const separateAudio = hasSeparateAudio(probe);
-  return probe.formats.filter((format) => format.has_video && validFormatId(format.format_id))
+  const videoFormats = probe.formats
+    .filter((format) => format.has_video && validFormatId(format.format_id))
     .sort((a, b) => Number(b.label.startsWith("Most compatible (")) - Number(a.label.startsWith("Most compatible ("))
-      || (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0))
+      || (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0));
+
+  const primary: PillFormat[] = videoFormats
     .slice(0, 20)
     .map(({ format_id, label, has_audio, filesize_bytes }) => ({
       id: "format:" + (separateAudio && !has_audio && validFormatId(format_id + "+bestaudio") ? format_id + "+bestaudio" : format_id) as PillFormat["id"],
-      label: filesize_bytes && filesize_bytes > 0 ? label.replace(/ · ~?[\d.,]+ (?:[KMGTPE]i?B|B)$/u, "") : label,
+      label: cleanFormatLabel(label, filesize_bytes),
       sub: filesize_bytes && filesize_bytes > 0 ? formatBytes(filesize_bytes) : undefined,
     }));
+
+  if (!separateAudio) return primary;
+
+  const seenVideoOnly = new Set<string>();
+  const videoOnly: PillFormat[] = [];
+  for (const { format_id, label, has_audio, filesize_bytes } of videoFormats) {
+    if (has_audio || seenVideoOnly.has(format_id)) continue;
+    seenVideoOnly.add(format_id);
+    videoOnly.push({
+      id: ("format:" + format_id) as PillFormat["id"],
+      label: cleanFormatLabel(label, filesize_bytes),
+      sub: filesize_bytes && filesize_bytes > 0 ? formatBytes(filesize_bytes) : undefined,
+      group: "video-only",
+    });
+    if (videoOnly.length >= 8) break;
+  }
+
+  return [...primary, ...videoOnly];
 }
 
 const MAX_FORMAT_ID_LEN = 256;

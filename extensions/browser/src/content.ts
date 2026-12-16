@@ -1,10 +1,10 @@
 import { isJsPdfViewer, pageImages, selectedLinks } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
-import { blockedSite, defaults, downloadLinks, httpUrl, magnetUri, readSettings, srcsetUrls } from "./shared/downloads";
+import { blockedSite, defaults, downloadLinks, httpUrl, magnetUri, readPausedSites, readSettings, srcsetUrls } from "./shared/downloads";
 import { createMediaPill, pillAnchor, PILL_HEIGHT, PILL_WIDTH } from "./shared/pill";
 import { isPillHost } from "./shared/pillGuard";
 import {
-  APPEARANCE_KEY, canUseSiteStorage, PLAYER_PORT, readAppearance, SETTINGS_KEY,
+  APPEARANCE_KEY, canUseSiteStorage, PAUSED_SITES_KEY, PLAYER_PORT, readAppearance, SETTINGS_KEY,
   type ActionResult, type BrowserMessage, type PillFormat, type PillFormatsMessage, type PillSpot,
 } from "./shared/state";
 import { isKnownVideoPage, isPlaylistPage, resolveVideoPostUrl, StreamNavigationState, withoutFragment } from "./shared/streams";
@@ -29,6 +29,7 @@ const observedPlayers = new Set<Player>();
 let dismissed = new WeakMap<Player, string>();
 let appearance = readAppearance(undefined);
 let settings = defaults;
+let pausedSites: string[] = [];
 let savedSpot: PillSpot | undefined;
 let hlsFormats: PillFormat[] = [];
 let playerPort: chrome.runtime.Port | undefined;
@@ -109,8 +110,8 @@ document.addEventListener("click", async (event) => {
   const magnet = magnetUri(anchor.href);
   if (!magnet) return;
   const page = httpUrl(location.href);
-  if (!optionsReady || !settings.enabled || !settings.interceptMagnets || !page || blockedSite(page, settings)
-    || (!topFrame && (!tabOrigin || blockedSite(tabOrigin, settings)))) return;
+  if (!optionsReady || !settings.enabled || !settings.interceptMagnets || !page || blockedSite(page, settings, pausedSites)
+    || (!topFrame && (!tabOrigin || blockedSite(tabOrigin, settings, pausedSites)))) return;
 
   const fallback = document.createElement("a");
   fallback.href = magnet;
@@ -153,11 +154,12 @@ function updateStream(): void {
   const href = location.href;
   const epoch = navigation.epoch;
   const requestId = ++lastStreamRequest;
-  void send<{ url?: string; formats?: PillFormat[]; childActive?: boolean; tabOrigin?: string }>({ kind: "stream" }).then((reply) => {
+  void send<{ url?: string; formats?: PillFormat[]; childActive?: boolean; tabOrigin?: string; pausedSites?: string[] }>({ kind: "stream" }).then((reply) => {
     if (withoutFragment(href) !== withoutFragment(location.href) || epoch !== navigation.epoch || requestId !== lastStreamRequest) return;
     navigation.update(epoch, href, location.href, reply?.url);
     hlsFormats = reply?.formats ?? [];
     tabOrigin = httpUrl(reply?.tabOrigin);
+    if (Array.isArray(reply?.pausedSites)) pausedSites = readPausedSites(reply.pausedSites);
     if (topFrame && typeof reply?.childActive === "boolean") childActive = reply.childActive;
     schedule();
   }).catch(() => {});
@@ -174,6 +176,10 @@ function syncNavigation(): void {
 api.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== api.runtime.id || sender.tab) return;
   if (message.kind === "stream-changed" || message.kind === "child-player-changed") updateStream();
+  if (message.kind === "paused-sites-changed" && Array.isArray(message.pausedSites)) {
+    pausedSites = readPausedSites(message.pausedSites);
+    schedule();
+  }
   if (message.kind === "collect-links") reply(collectLinks());
   if (message.kind === "collect-selected") reply(selectedLinks(document));
   if (message.kind === "collect-images") reply(pageImages(document));
@@ -402,7 +408,7 @@ function showPlayer(player: Player, bounds: DOMRect, fullscreen: Element | null)
   if (x < 0 || y < 0 || x + PILL_WIDTH > innerWidth || y + PILL_HEIGHT > innerHeight) return false;
   if (!entry) {
     const pill = createMediaPill(document, async (action) => {
-      if (action === "mute" && !siteStorage) {
+      if ((action === "mute" || action === "pause-site") && !siteStorage) {
         privateMuted = true;
         schedule();
         return { ok: true };
@@ -478,7 +484,8 @@ function showPlayer(player: Player, bounds: DOMRect, fullscreen: Element | null)
 function layout(): void {
   syncNavigation();
   const page = httpUrl(location.href);
-  const enabled = optionsReady && !!page && !privateMuted && !blockedSite(page, settings);
+  const enabled = optionsReady && !!page && !privateMuted && !blockedSite(page, settings, pausedSites)
+    && (topFrame || !tabOrigin || !blockedSite(tabOrigin, settings, pausedSites));
   for (const [player, entry] of pills) {
     if (!enabled || !player.isConnected) removePill(player, entry);
   }
@@ -542,10 +549,16 @@ for (const type of ["loadedmetadata", "loadstart", "playing"]) document.addEvent
 systemTheme.addEventListener("change", schedule);
 updateStream();
 
-void api.storage.local.get([APPEARANCE_KEY, SETTINGS_KEY]).then((values) => {
+const loadLocal = api.storage.local.get([APPEARANCE_KEY, SETTINGS_KEY]).then((values) => {
   appearance = readAppearance(values[APPEARANCE_KEY]);
   settings = readSettings(values[SETTINGS_KEY]);
-}).catch(() => {}).finally(() => {
+}).catch(() => {});
+const loadSession = typeof api.storage?.session?.get === "function"
+  ? api.storage.session.get(PAUSED_SITES_KEY).then((values) => {
+    if (values && PAUSED_SITES_KEY in values) pausedSites = readPausedSites(values[PAUSED_SITES_KEY]);
+  }).catch(() => {})
+  : Promise.resolve();
+void Promise.all([loadLocal, loadSession]).finally(() => {
   optionsReady = true;
   schedule();
 });
@@ -554,6 +567,11 @@ if (siteStorage) void send<{ spot?: PillSpot }>({ kind: "pill-spot" }).then((rep
   schedule();
 }).catch(() => {});
 api.storage.onChanged.addListener((changes, area) => {
+  if (area === "session" && PAUSED_SITES_KEY in changes) {
+    pausedSites = readPausedSites(changes[PAUSED_SITES_KEY].newValue);
+    schedule();
+    return;
+  }
   if (area !== "local") return;
   if (APPEARANCE_KEY in changes) appearance = readAppearance(changes[APPEARANCE_KEY].newValue);
   if (SETTINGS_KEY in changes) settings = readSettings(changes[SETTINGS_KEY].newValue);

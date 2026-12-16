@@ -143,12 +143,15 @@ describe("floating media pill", () => {
   it("offers fallback actions, updates dynamic formats and exposes the playlist picker", async () => {
     const pill = mount();
     const items = () => Array.from(pill.menu.querySelectorAll("button"));
+    expect(pill.toggle.textContent).toBe("SlipStream ▾");
     expect(items().map((item) => item.textContent)).toEqual([
-      "4K", "1080p", "MP3 320k", "FLAC", "Open Full Format Picker…", "Grab Page Links", "Mute site",
+      "4K", "1080p", "MP3 320k", "FLAC", "Open Full Format Picker…", "Grab Page Links",
+      "Pause on this site (until browser closes)", "Mute site",
     ]);
     pill.updateFormats([{ id: "format:313+bestaudio", label: "1080p60 · H.264 · MP4", sub: "390 MB" }], true);
+    expect(pill.toggle.textContent).toBe("Download 1080p ▾");
     expect(items().map((item) => item.dataset.action)).toEqual([
-      "format:313+bestaudio", "mp3_320", "flac", "playlist", "picker", "links", "mute",
+      "format:313+bestaudio", "mp3_320", "flac", "playlist", "picker", "links", "pause-site", "mute",
     ]);
     expect(items()[0].querySelector(".label")?.textContent).toBe("1080p60 · H.264 · MP4");
     expect(items()[0].querySelector(".detail")?.textContent).toBe("390 MB");
@@ -164,6 +167,36 @@ describe("floating media pill", () => {
     pill.destroy();
   });
 
+  it("shows best detected quality on the primary pill button and renders a separate Video only (no audio) group", async () => {
+    const pill = mount();
+    expect(pill.toggle.textContent).toBe("SlipStream ▾");
+
+    pill.updateFormats([
+      { id: "format:313+bestaudio", label: "2160p60 · VP9 · WebM", sub: "1.0 GB" },
+      { id: "format:137+bestaudio", label: "1080p · H.264 · MP4", sub: "220.0 MB" },
+      { id: "format:313", label: "2160p60 · VP9 · WebM", sub: "980.0 MB", group: "video-only" },
+      { id: "format:137", label: "1080p · H.264 · MP4", sub: "200.0 MB", group: "video-only" },
+    ], false);
+
+    expect(pill.toggle.textContent).toBe("Download 4K ▾");
+    const headings = Array.from(pill.menu.querySelectorAll(".group-heading")).map((el) => el.textContent);
+    expect(headings).toEqual(["Video only (no audio)"]);
+    const videoOnlyBtn = pill.menu.querySelector<HTMLButtonElement>('button[data-action="format:137"]')!;
+    expect(videoOnlyBtn).toBeTruthy();
+    expect(videoOnlyBtn.querySelector(".detail")?.textContent).toBe("200.0 MB");
+
+    press(pill, pill.toggle);
+    press(pill, videoOnlyBtn);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pill.send).toHaveBeenCalledWith("format:137", expect.anything());
+
+    // Clearing formats resets the primary label back to default.
+    pill.updateFormats([], false);
+    expect(pill.toggle.textContent).toBe("SlipStream ▾");
+    expect(pill.menu.querySelector(".group-heading")).toBeNull();
+    pill.destroy();
+  });
+
   it("keeps every classic action accessible while loading and reserves room for file sizes", () => {
     vi.useFakeTimers();
     const pill = mount({ isPlaylist: true, onOpen: () => pill.setLoading(true) });
@@ -175,7 +208,7 @@ describe("floating media pill", () => {
     expect(pill.menu.firstElementChild).toBe(status);
     expect(status.textContent).toBe("Loading qualities…");
     expect([...pill.menu.querySelectorAll("button")].map((button) => button.dataset.action))
-      .toEqual(["4k", "1080p", "mp3_320", "flac", "playlist", "picker", "links", "mute"]);
+      .toEqual(["4k", "1080p", "mp3_320", "flac", "playlist", "picker", "links", "pause-site", "mute"]);
     pill.updateFormats([{ id: "format:313", label: "2160p60 · VP9 · WebM", sub: "1.02 GB" }], true);
     pill.setLoading(false);
     expect(status.hidden).toBe(true);

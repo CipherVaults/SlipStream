@@ -1,4 +1,5 @@
 import { getDomain } from "tldts";
+import { PAUSED_SITES_KEY } from "./state";
 
 export interface InterceptionSettings {
   enabled: boolean;
@@ -73,8 +74,29 @@ export function matchesSite(url: URL | undefined, sites: readonly string[]): boo
   });
 }
 
-export function blockedSite(url: URL | undefined, settings: InterceptionSettings): boolean {
-  return matchesSite(url, settings.excludedSites) || matchesSite(url, settings.mutedSites);
+export function readPausedSites(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase().replace(/\.$/, "");
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+export function blockedSite(
+  url: URL | undefined,
+  settings: InterceptionSettings,
+  pausedSites: readonly string[] = [],
+): boolean {
+  return matchesSite(url, settings.excludedSites)
+    || matchesSite(url, settings.mutedSites)
+    || matchesSite(url, pausedSites);
 }
 
 export function canAttributeTab(
@@ -213,10 +235,82 @@ export function toggleExcludedSite(settings: InterceptionSettings, url: URL): In
   };
 }
 
+export function togglePausedSite(pausedSites: readonly string[], url: URL): string[] {
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const current = readPausedSites(pausedSites);
+  if (matchesSite(url, current)) {
+    return current.filter((entry) => host !== entry && !host.endsWith("." + entry));
+  }
+  return host ? [...current, host] : current;
+}
+
+export interface SessionSitePauseStore {
+  readonly ready: Promise<string[]>;
+  readonly hydrated: boolean;
+  readonly current: readonly string[];
+  sync(value: unknown): string[];
+  update(updater: (current: readonly string[]) => readonly string[]): Promise<string[]>;
+}
+
+export function createSessionSitePauseStore(
+  sessionStorage?: Partial<Pick<chrome.storage.StorageArea, "get" | "set">>,
+): SessionSitePauseStore {
+  let memory: string[] = [];
+  let hydrated = false;
+  let writes: Promise<unknown> = Promise.resolve();
+
+  const ready = (async (): Promise<string[]> => {
+    if (typeof sessionStorage?.get === "function") {
+      try {
+        const values = await sessionStorage.get(PAUSED_SITES_KEY);
+        if (!hydrated) {
+          memory = readPausedSites(values?.[PAUSED_SITES_KEY]);
+        }
+      } catch {
+        // Fall back to in-memory storage when storage.session is unavailable.
+      }
+    }
+    hydrated = true;
+    return memory;
+  })();
+
+  return {
+    ready,
+    get hydrated(): boolean {
+      return hydrated;
+    },
+    get current(): readonly string[] {
+      return memory;
+    },
+    sync(value: unknown): string[] {
+      memory = readPausedSites(value);
+      hydrated = true;
+      return memory;
+    },
+    update(updater: (current: readonly string[]) => readonly string[]): Promise<string[]> {
+      const nextPromise = writes.then(async () => {
+        if (!hydrated) await ready;
+        const next = readPausedSites(updater(memory));
+        memory = next;
+        if (typeof sessionStorage?.set === "function") {
+          try {
+            await sessionStorage.set({ [PAUSED_SITES_KEY]: next });
+          } catch {
+            // Keep in-memory state when storage.session is unavailable.
+          }
+        }
+        return next;
+      });
+      writes = nextPromise.catch(() => {});
+      return nextPromise;
+    },
+  };
+}
+
 export function interceptionReason(
   item: { url: string; finalUrl?: string; filename: string; fileSize: number; referrer?: string; mime?: string },
   settings: InterceptionSettings,
-  context: { connected: boolean; altHeld: boolean; tabUrl?: string },
+  context: { connected: boolean; altHeld: boolean; tabUrl?: string; pausedSites?: readonly string[] },
 ): string | undefined {
   if (!context.connected) return "Desktop disconnected";
   if (context.altHeld) return "Alt held";
@@ -224,21 +318,25 @@ export function interceptionReason(
   const urls = [item.url, item.finalUrl || item.url];
   if (urls.some((url) => !isPublicHttpUrl(url))) return "Unsupported URL";
   if (settings.minBytes > 0 && !(item.fileSize >= settings.minBytes)) return "Below the minimum size";
-  if ([...urls, item.referrer, context.tabUrl].some((url) => blockedSite(httpUrl(url), settings))) return "Site excluded";
+  const checkedUrls = [...urls, item.referrer, context.tabUrl];
+  if (checkedUrls.some((url) => blockedSite(httpUrl(url), settings))) return "Site excluded";
+  if (context.pausedSites?.length && checkedUrls.some((url) => matchesSite(httpUrl(url), context.pausedSites!))) {
+    return "Site paused for this session";
+  }
   if (!shouldIntercept(item, settings, context)) return "File type excluded";
 }
 
 export function shouldIntercept(
   item: { url: string; finalUrl?: string; filename: string; fileSize: number; referrer?: string; mime?: string },
   settings: InterceptionSettings,
-  context: { connected: boolean; altHeld: boolean; tabUrl?: string },
+  context: { connected: boolean; altHeld: boolean; tabUrl?: string; pausedSites?: readonly string[] },
 ): boolean {
   const source = httpUrl(item.url);
   const target = httpUrl(item.finalUrl || item.url);
   if (!context.connected || context.altHeld || !settings.enabled || !source || !target
     || !isPublicHttpUrl(source.href) || !isPublicHttpUrl(target.href)) return false;
   if (settings.minBytes > 0 && !(item.fileSize >= settings.minBytes)) return false;
-  if ([source, target, httpUrl(item.referrer), httpUrl(context.tabUrl)].some((url) => blockedSite(url, settings))) {
+  if ([source, target, httpUrl(item.referrer), httpUrl(context.tabUrl)].some((url) => blockedSite(url, settings, context.pausedSites))) {
     return false;
   }
   if (!settings.extensions.length) return true;
