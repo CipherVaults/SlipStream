@@ -13,10 +13,15 @@ function New-FixtureFile([string]$Root, [string]$Name, [string]$Content = 'synth
 
 function New-HeldProcess([string]$Template, [string]$Image) {
     Copy-Item -LiteralPath $Template -Destination $Image
-    $info = [Diagnostics.ProcessStartInfo]::new($Image)
+    $info = [Diagnostics.ProcessStartInfo]::new($Image, '-n 60 127.0.0.1')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    [Diagnostics.Process]::Start($info)
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $null = $process.StandardOutput.ReadToEndAsync()
+    $null = $process.StandardError.ReadToEndAsync()
+    $process
 }
 
 $temp = [IO.Path]::GetFullPath($env:TEMP)
@@ -41,8 +46,8 @@ try {
 
     $unrelated = $null
     $owned = $null
-    $holdTemplate = Join-Path $scope 'hold-fixture.exe'
-    Add-Type -TypeDefinition 'public static class SlipStreamHoldFixture { public static void Main() { System.Threading.Thread.Sleep(60000); } }' -OutputAssembly $holdTemplate -OutputType ConsoleApplication
+    $holdTemplate = Join-Path $env:SystemRoot 'System32\ping.exe'
+    Assert ([IO.File]::Exists($holdTemplate)) "Missing system fixture binary: $holdTemplate"
     try {
         $unrelated = New-HeldProcess $holdTemplate (Join-Path $root 'unrelated.exe')
         $owned = New-HeldProcess $holdTemplate (Join-Path $root 'bin\ffprobe.exe')

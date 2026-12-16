@@ -96,77 +96,143 @@ function Assert-ProgramDirectories([string]$Root) {
     }
 }
 
-function Initialize-ProcessImageLookup {
-    if ('SlipStream.InstallerProcess' -as [type]) { return }
-
-    # Process.Path uses MainModule in Windows PowerShell 5.1. Query the Unicode
-    # image path directly so lookup also works across process architectures.
-    # Avoid inheriting NSIS $PLUGINSDIR (which contains native System.dll) as CWD for csc.exe.
-    $previousCwd = [Environment]::CurrentDirectory
-    [Environment]::CurrentDirectory = $env:WINDIR
+function Get-RunningProcessImages {
+    # Query full Unicode image paths across process architectures via native signed CIM/WMI
+    # without compiling dynamic C# assemblies at runtime, which triggers AV false positives.
     try {
-        Add-Type -TypeDefinition @'
-using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
+        $cimProcesses = @(Get-CimInstance -ClassName Win32_Process -Property Handle, ProcessId, ExecutablePath, CreationDate -ErrorAction Stop)
+        $results = @(foreach ($proc in $cimProcesses) {
+            if ($proc.ExecutablePath) {
+                [pscustomobject]@{
+                    ProcessId      = [int]$proc.ProcessId
+                    ExecutablePath = [string]$proc.ExecutablePath
+                    CreationDate   = $proc.CreationDate
+                    Source         = 'CIM'
+                }
+            }
+        })
+        if ($results.Count -gt 0) { return $results }
+    } catch { }
 
-namespace SlipStream
-{
-    public static class InstallerProcess
-    {
-        private const uint QueryLimitedInformation = 0x1000;
-        private const uint TerminateAccess = 0x0001;
+    try {
+        $searcher = [Management.ManagementObjectSearcher]::new('SELECT Handle, ProcessId, ExecutablePath, CreationDate FROM Win32_Process')
+        try {
+            $collection = $searcher.Get()
+            try {
+                $results = @()
+                foreach ($proc in $collection) {
+                    try {
+                        $path = [string]$proc['ExecutablePath']
+                        if ($path) {
+                            $created = $null
+                            $rawCreated = [string]$proc['CreationDate']
+                            if ($rawCreated) {
+                                try { $created = [Management.ManagementDateTimeConverter]::ToDateTime($rawCreated) }
+                                catch { $created = $null }
+                            }
+                            $results += [pscustomobject]@{
+                                ProcessId      = [int]$proc['ProcessId']
+                                ExecutablePath = $path
+                                CreationDate   = $created
+                                Source         = 'WMI'
+                            }
+                        }
+                    } finally { $proc.Dispose() }
+                }
+                if ($results.Count -gt 0) { return $results }
+            } finally { $collection.Dispose() }
+        } finally { $searcher.Dispose() }
+    } catch { }
 
-        [DllImport("kernel32.dll")]
-        private static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, int processId);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-        private static extern bool QueryFullProcessImageNameW(
-            SafeProcessHandle process, uint flags, StringBuilder image, ref int size);
-
-        [DllImport("kernel32.dll")]
-        private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
-
-        public static SafeProcessHandle Open(int processId, bool forTermination)
-        {
-            uint access = QueryLimitedInformation;
-            if (forTermination) access |= TerminateAccess;
-            return OpenProcess(access, false, processId);
-        }
-
-        public static string GetImagePath(SafeProcessHandle process)
-        {
-            if (process.IsInvalid) return null;
-            var image = new StringBuilder(32768);
-            int size = image.Capacity;
-            return QueryFullProcessImageNameW(process, 0, image, ref size) ? image.ToString() : null;
-        }
-
-        public static void Stop(SafeProcessHandle process)
-        {
-            // The lock check handles exit races and termination failures.
-            TerminateProcess(process, 1);
-        }
+    # Final fallback if WMI/CIM is unavailable: inspect same-architecture processes via .NET.
+    $fallback = @()
+    foreach ($process in [Diagnostics.Process]::GetProcesses()) {
+        try {
+            $path = $null
+            $created = $null
+            try { $path = $process.MainModule.FileName } catch { $path = $null }
+            if ($path) {
+                try { $created = $process.StartTime } catch { $created = $null }
+                $fallback += [pscustomobject]@{
+                    ProcessId      = $process.Id
+                    ExecutablePath = $path
+                    CreationDate   = $created
+                    Source         = 'Process'
+                }
+            }
+        } finally { $process.Dispose() }
     }
-}
-'@
-    } finally {
-        [Environment]::CurrentDirectory = $previousCwd
-    }
+    $fallback
 }
 
 function Test-RunningImage([string]$Image) {
-    $found = $false
-    foreach ($process in [Diagnostics.Process]::GetProcesses()) {
-        try {
-            $handle = [SlipStream.InstallerProcess]::Open($process.Id, $false)
-            try {
-                $processImage = [SlipStream.InstallerProcess]::GetImagePath($handle)
-                if ($processImage -and (Test-SamePath $processImage $Image)) { $found = $true }
-            } finally { $handle.Dispose() }
-        } finally { $process.Dispose() }
+    foreach ($proc in (Get-RunningProcessImages)) {
+        if ($proc.ExecutablePath -and (Test-SamePath $proc.ExecutablePath $Image)) {
+            return $true
+        }
     }
-    $found
+    $false
+}
+
+function Stop-OwnedProcess([string]$Root, $ProcessEntry) {
+    $targetPid = [int]$ProcessEntry.ProcessId
+    if ($targetPid -le 0 -or $targetPid -eq $PID) { return }
+
+    if ($ProcessEntry.Source -eq 'CIM') {
+        try {
+            $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $targetPid" -ErrorAction Stop | Select-Object -First 1
+            if ($null -eq $current -or -not $current.ExecutablePath) { return }
+            if (-not (Test-OwnedProcessPath $Root $current.ExecutablePath)) { return }
+            if ($null -ne $ProcessEntry.CreationDate -and $current.CreationDate -ne $ProcessEntry.CreationDate) {
+                return
+            }
+            $null = Invoke-CimMethod -InputObject $current -MethodName Terminate -ErrorAction Stop
+            return
+        } catch {
+            # The lock check handles exit races and termination failures.
+            return
+        }
+    }
+
+    if ($ProcessEntry.Source -eq 'WMI') {
+        try {
+            $searcher = [Management.ManagementObjectSearcher]::new("SELECT Handle, ProcessId, ExecutablePath, CreationDate FROM Win32_Process WHERE ProcessId = $targetPid")
+            try {
+                $collection = $searcher.Get()
+                try {
+                    foreach ($current in $collection) {
+                        try {
+                            $path = [string]$current['ExecutablePath']
+                            if (-not $path -or -not (Test-OwnedProcessPath $Root $path)) { continue }
+                            if ($null -ne $ProcessEntry.CreationDate) {
+                                $rawCreated = [string]$current['CreationDate']
+                                if (-not $rawCreated) { continue }
+                                $currentCreated = [Management.ManagementDateTimeConverter]::ToDateTime($rawCreated)
+                                if ($currentCreated -ne $ProcessEntry.CreationDate) { continue }
+                            }
+                            $null = $current.InvokeMethod('Terminate', $null)
+                        } finally { $current.Dispose() }
+                    }
+                } finally { $collection.Dispose() }
+            } finally { $searcher.Dispose() }
+            return
+        } catch {
+            # The lock check handles exit races and termination failures.
+            return
+        }
+    }
+
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($targetPid)
+        try {
+            $path = $process.MainModule.FileName
+            if (-not $path -or -not (Test-OwnedProcessPath $Root $path)) { return }
+            if ($null -ne $ProcessEntry.CreationDate -and $process.StartTime -ne $ProcessEntry.CreationDate) { return }
+            $process.Kill()
+        } finally { $process.Dispose() }
+    } catch {
+        # The lock check handles exit races and termination failures.
+    }
 }
 
 function Wait-OwnedExecutables([string]$Root) {
@@ -180,7 +246,6 @@ function Wait-OwnedExecutables([string]$Root) {
     }
 
     # The helper command bounds its own request and exit wait. Bound older or hung copies too.
-    Initialize-ProcessImageLookup
     $desktop = Join-Path $Root 'SlipStream.exe'
     if (Test-RunningImage $desktop) {
         $client = Start-Process -FilePath $desktop -ArgumentList '--shutdown' -PassThru
@@ -192,17 +257,10 @@ function Wait-OwnedExecutables([string]$Root) {
         } finally { $client.Dispose() }
     }
 
-    foreach ($process in [Diagnostics.Process]::GetProcesses()) {
-        try {
-            $handle = [SlipStream.InstallerProcess]::Open($process.Id, $true)
-            try {
-                $processImage = [SlipStream.InstallerProcess]::GetImagePath($handle)
-                # Verify ownership and stop the process using the same handle.
-                if ($processImage -and (Test-OwnedProcessPath $Root $processImage)) {
-                    [SlipStream.InstallerProcess]::Stop($handle)
-                }
-            } finally { $handle.Dispose() }
-        } finally { $process.Dispose() }
+    foreach ($proc in (Get-RunningProcessImages)) {
+        if ($proc.ExecutablePath -and (Test-OwnedProcessPath $Root $proc.ExecutablePath)) {
+            Stop-OwnedProcess $Root $proc
+        }
     }
 
     $until = [Diagnostics.Stopwatch]::StartNew()
