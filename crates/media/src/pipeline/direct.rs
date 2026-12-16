@@ -108,11 +108,15 @@ impl DirectJob<'_> {
                     let _ = progress.try_send(MediaProgressEvent::DirectDownloading(sample));
                 }
             };
+            let sequential_head = self.options.sequential_head_priority
+                && sources.len() == 1
+                && self.preset.is_none();
             let result = downloader
-                .download(
+                .download_with_priority(
                     source.clone(),
                     &checkpoint,
                     &path,
+                    sequential_head,
                     |id| async move {
                         emit(
                             self.progress,

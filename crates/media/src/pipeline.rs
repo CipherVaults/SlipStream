@@ -234,6 +234,7 @@ pub struct DownloadOptions {
     pub cache_dir: Option<PathBuf>,
     pub proxy: Option<String>,
     pub cookies_from_browser: Option<String>,
+    pub cookies_file: Option<PathBuf>,
     pub sponsorblock_remove: Vec<String>,
     pub embed_chapters: bool,
     pub split_chapters: bool,
@@ -244,6 +245,9 @@ pub struct DownloadOptions {
     /// A private, job-owned directory retained across pause and resume.
     pub stream_resume_dir: Option<PathBuf>,
     pub stream_control: Option<crate::stream_downloader::MediaTransferControl>,
+    /// Prioritize downloading chunk 0 (header bytes) first for eligible
+    /// single-file progressive direct media downloads to enable preview-while-downloading.
+    pub sequential_head_priority: bool,
     /// Publish gallery images directly in the job staging directory.
     pub gallery_flat: bool,
     /// Honor the desktop preference and Windows attachment policy.
@@ -347,6 +351,7 @@ impl MediaPipeline {
                     error,
                     options.proxy.as_deref(),
                     options.cookies_from_browser.as_deref(),
+                    options.cookies_file.as_deref(),
                 )
             });
             emit_result(
@@ -545,6 +550,9 @@ impl MediaPipeline {
         if let Some(browser) = &options.cookies_from_browser {
             builder = builder.cookies_from_browser(browser)?;
         }
+        if let Some(cookies_file) = &options.cookies_file {
+            builder = builder.cookies_file(cookies_file)?;
+        }
         let categories = if request.sponsorblock_categories.is_empty() {
             &options.sponsorblock_remove
         } else {
@@ -621,6 +629,7 @@ impl MediaPipeline {
             headers: request.headers.clone(),
             proxy: options.proxy.clone(),
             cookies_from_browser: options.cookies_from_browser.clone(),
+            cookies_file: options.cookies_file.clone(),
         };
         let probe = match options.pre_probe.as_ref().filter(|probe| {
             validate_http_url(&probe.source_url).is_ok_and(|source| source == url)
@@ -651,6 +660,7 @@ impl MediaPipeline {
             && !request.split_chapters
             && options.proxy.is_none()
             && options.cookies_from_browser.is_none()
+            && options.cookies_file.is_none()
         {
             let direct = direct::DirectJob {
                 request,

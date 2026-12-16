@@ -20,6 +20,137 @@ use crate::{
     args::validate_filename, motw::is_reparse_point, toolchain::verify_sha256, MediaError,
 };
 
+/// Outcome of an automatic background helper update check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundUpdateStatus {
+    /// A background update check was spawned.
+    Started,
+    /// Deferred because the active network connection is metered and deferral is enabled.
+    DeferredMetered,
+    /// Skipped because a check already ran within the cooldown window.
+    RecentlyChecked,
+}
+
+/// Returns `true` when the active Windows network connection is marked as metered
+/// (fixed/variable data plan, over data limit, or roaming). Falls back gracefully
+/// to `false` on non-Windows platforms or if the OS query fails.
+pub fn is_metered_connection() -> bool {
+    #[cfg(windows)]
+    {
+        windows_is_metered_connection()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_is_metered_connection() -> bool {
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // CLSID_NetworkListManager = {DCB00C01-570F-4A9B-8D69-199FDBA5723B}
+    const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0C01,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+    // IID_INetworkCostManager = {DCB00008-570F-4A9B-8D69-199FDBA5723B}
+    const IID_INETWORK_COST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0008,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    const NLM_CONNECTION_COST_FIXED: u32 = 0x02;
+    const NLM_CONNECTION_COST_VARIABLE: u32 = 0x04;
+    const NLM_CONNECTION_COST_OVERDATALIMIT: u32 = 0x0001_0000;
+    const NLM_CONNECTION_COST_ROAMING: u32 = 0x0004_0000;
+    const METERED_MASK: u32 = NLM_CONNECTION_COST_FIXED
+        | NLM_CONNECTION_COST_VARIABLE
+        | NLM_CONNECTION_COST_OVERDATALIMIT
+        | NLM_CONNECTION_COST_ROAMING;
+
+    #[repr(C)]
+    struct INetworkCostManagerVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_cost: unsafe extern "system" fn(*mut c_void, *mut u32, *const c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct INetworkCostManager {
+        vtbl: *const INetworkCostManagerVtbl,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    // SAFETY: Standard COM initialization/query/release on the current thread;
+    // any failure returns `false` without dereferencing null pointers.
+    unsafe {
+        let init_hr = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = init_hr == S_OK || init_hr == S_FALSE;
+        if !should_uninit && init_hr != RPC_E_CHANGED_MODE {
+            return false;
+        }
+
+        let mut raw_mgr: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_NETWORK_LIST_MANAGER,
+            ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_INETWORK_COST_MANAGER,
+            &mut raw_mgr,
+        );
+        let mut metered = false;
+        if hr >= 0 && !raw_mgr.is_null() {
+            let mgr = raw_mgr.cast::<INetworkCostManager>();
+            let vtbl = (*mgr).vtbl;
+            if !vtbl.is_null() {
+                let mut cost: u32 = 0;
+                let cost_hr = ((*vtbl).get_cost)(raw_mgr, &mut cost, ptr::null());
+                if cost_hr >= 0 {
+                    metered = (cost & METERED_MASK) != 0;
+                }
+                let _ = ((*vtbl).release)(raw_mgr);
+            }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+        metered
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HelperKind {
     YtDlp,
@@ -349,13 +480,40 @@ impl HelperStore {
         self.ensure_newer_than(kind, check_for_updates, None).await
     }
 
-    pub(crate) fn check_in_background(&self, kind: HelperKind) {
+    pub(crate) fn check_in_background(&self, kind: HelperKind) -> BackgroundUpdateStatus {
+        self.check_in_background_with_policy(kind, true)
+    }
+
+    /// Runs an automatic background helper update check, deferring with
+    /// [`BackgroundUpdateStatus::DeferredMetered`] when `defer_on_metered` is
+    /// enabled and the active network connection is metered.
+    pub fn check_in_background_with_policy(
+        &self,
+        kind: HelperKind,
+        defer_on_metered: bool,
+    ) -> BackgroundUpdateStatus {
+        self.check_in_background_with_detector(kind, defer_on_metered, is_metered_connection)
+    }
+
+    fn check_in_background_with_detector(
+        &self,
+        kind: HelperKind,
+        defer_on_metered: bool,
+        metered: impl FnOnce() -> bool,
+    ) -> BackgroundUpdateStatus {
+        if defer_on_metered && metered() {
+            tracing::debug!(
+                helper = kind.name(),
+                "deferring background media helper update check on metered connection"
+            );
+            return BackgroundUpdateStatus::DeferredMetered;
+        }
         let mut checks = self.0.last_check.lock().unwrap();
         if checks
             .get(&kind)
             .is_some_and(|last| last.elapsed() < Duration::from_secs(86_400))
         {
-            return;
+            return BackgroundUpdateStatus::RecentlyChecked;
         }
         checks.insert(kind, Instant::now());
         let store = self.clone();
@@ -364,6 +522,7 @@ impl HelperStore {
                 tracing::debug!(%error, helper = kind.name(), "media helper update check failed");
             }
         });
+        BackgroundUpdateStatus::Started
     }
 
     pub(crate) async fn ensure_newer_than(
@@ -585,6 +744,41 @@ mod tests {
             store.acquire(kind).await.unwrap().unwrap().version(),
             "2.0.0"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metered_connection_defers_background_check_without_blocking_manual_or_unmetered() {
+        let root = std::env::temp_dir().join(format!("slipstream-metered-{}", Uuid::new_v4()));
+        let store = HelperStore::new(&root).unwrap();
+
+        // Smoke-test the OS probe directly (must never panic).
+        let _ = is_metered_connection();
+
+        // Automatic background check defers on metered connections and does not consume cooldown.
+        assert_eq!(
+            store.check_in_background_with_detector(HelperKind::YtDlp, true, || true),
+            BackgroundUpdateStatus::DeferredMetered
+        );
+
+        // Once unmetered, the check starts immediately instead of returning RecentlyChecked.
+        assert_eq!(
+            store.check_in_background_with_detector(HelperKind::YtDlp, true, || false),
+            BackgroundUpdateStatus::Started
+        );
+
+        // Second check within cooldown returns RecentlyChecked.
+        assert_eq!(
+            store.check_in_background_with_detector(HelperKind::YtDlp, true, || false),
+            BackgroundUpdateStatus::RecentlyChecked
+        );
+
+        // Manual / non-deferred check runs even when the connection is metered.
+        assert_eq!(
+            store.check_in_background_with_detector(HelperKind::Ffmpeg, false, || true),
+            BackgroundUpdateStatus::Started
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

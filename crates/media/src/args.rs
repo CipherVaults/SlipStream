@@ -54,7 +54,7 @@ const YTDLP_FLAGS: &[&str] = &[
     "--download-sections",
     "--",
 ];
-const PRIVILEGED_YTDLP_FLAGS: &[&str] = &["--proxy", "--cookies-from-browser"];
+const PRIVILEGED_YTDLP_FLAGS: &[&str] = &["--proxy", "--cookies-from-browser", "--cookies"];
 pub const COOKIE_BROWSERS: &[&str] = &["chrome", "edge", "brave", "firefox"];
 pub const SPONSORBLOCK_CATEGORIES: &[&str] = &[
     "sponsor",
@@ -363,13 +363,15 @@ pub(crate) fn protect_ytdlp_error(
     mut error: MediaError,
     proxy: Option<&str>,
     cookies_from_browser: Option<&str>,
+    cookies_file: Option<&Path>,
 ) -> MediaError {
     let private_proxy = proxy
         .and_then(|raw| validate_http_url(raw).ok())
         .is_some_and(|url| !url.username().is_empty() || url.password().is_some());
-    if let (true, MediaError::ToolFailed { tool, stderr, .. }) =
-        (private_proxy || cookies_from_browser.is_some(), &mut error)
-    {
+    if let (true, MediaError::ToolFailed { tool, stderr, .. }) = (
+        private_proxy || cookies_from_browser.is_some() || cookies_file.is_some(),
+        &mut error,
+    ) {
         *stderr = format!("{tool} failed while using private network credentials");
     }
     error
@@ -682,6 +684,12 @@ impl BuildYtDlpArgs {
             return Err(MediaError::argument("cookie browser", browser));
         }
         self.privileged_option("--cookies-from-browser", browser);
+        Ok(self)
+    }
+
+    pub fn cookies_file(mut self, path: &Path) -> Result<Self, MediaError> {
+        let validated = crate::cookiefile::validate_netscape_cookie_file(path)?;
+        self.privileged_option("--cookies", validated.path());
         Ok(self)
     }
 
@@ -1054,6 +1062,53 @@ mod tests {
         }
         assert!(builder.clone().download_sections(10, 9).is_err());
         assert!(builder.download_sections(10, 10).is_err());
+    }
+
+    #[test]
+    fn cookies_flag_is_privileged_and_validates_netscape_file() {
+        assert!(validate_ytdlp_flag("--cookies").is_err());
+
+        let path = std::env::temp_dir().join(format!(
+            "slipstream-args-cookies-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "# Netscape HTTP Cookie File\n.example.org\tTRUE\t/\tTRUE\t1893456000\tsid\tval123\n",
+        )
+        .unwrap();
+
+        let args = BuildYtDlpArgs::probe(false)
+            .cookies_file(&path)
+            .unwrap()
+            .build("https://example.org/watch?v=1")
+            .unwrap();
+        let canonical = crate::cookiefile::validate_netscape_cookie_file(&path)
+            .unwrap()
+            .path()
+            .as_os_str()
+            .to_owned();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--cookies" && pair[1] == canonical));
+
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        let protected = protect_ytdlp_error(
+            MediaError::tool_failed(
+                "yt-dlp",
+                std::process::ExitStatus::from_raw(1),
+                "raw secret cookie val123".into(),
+            ),
+            None,
+            None,
+            Some(&path),
+        );
+        assert!(!protected.to_string().contains("val123"));
+
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

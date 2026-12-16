@@ -479,11 +479,28 @@ impl StreamDownloader {
         Ok(ResponseMode::Ranges(representation(&response, 0, 1)?))
     }
 
+    #[cfg(test)]
     pub(crate) async fn download<Refresh>(
+        &self,
+        source: StreamSource,
+        checkpoint_dir: &Path,
+        output: &Path,
+        refresh: impl FnMut(String) -> Refresh,
+        progress: impl Fn(DownloadProgress) + Sync,
+    ) -> Result<u64, MediaError>
+    where
+        Refresh: Future<Output = Result<StreamSource, MediaError>>,
+    {
+        self.download_with_priority(source, checkpoint_dir, output, false, refresh, progress)
+            .await
+    }
+
+    pub(crate) async fn download_with_priority<Refresh>(
         &self,
         mut source: StreamSource,
         checkpoint_dir: &Path,
         output: &Path,
+        sequential_head: bool,
         mut refresh: impl FnMut(String) -> Refresh,
         progress: impl Fn(DownloadProgress) + Sync,
     ) -> Result<u64, MediaError>
@@ -538,8 +555,15 @@ impl StreamDownloader {
                         previous = Some(checkpoint);
                     }
                     let anchor = &previous.as_ref().expect("range checkpoint").representation;
-                    self.ranges(&source, anchor, checkpoint_dir, output, &progress)
-                        .await
+                    self.ranges(
+                        &source,
+                        anchor,
+                        checkpoint_dir,
+                        output,
+                        sequential_head,
+                        &progress,
+                    )
+                    .await
                 }
                 Ok(ResponseMode::Full(response)) if previous.is_none() => {
                     self.full(response, output, &progress).await
@@ -575,6 +599,7 @@ impl StreamDownloader {
         repr: &Representation,
         directory: &Path,
         output: &Path,
+        sequential_head: bool,
         progress: &(impl Fn(DownloadProgress) + Sync),
     ) -> Result<u64, MediaError> {
         let width = if source.youtube {
@@ -613,7 +638,17 @@ impl StreamDownloader {
             progress,
         );
         meter.report();
-        stream::iter(0..saved.len())
+        let start_index = if sequential_head && !saved.is_empty() {
+            // Ensure chunk 0 (header bytes) finishes first so preview-while-downloading
+            // can safely inspect and open initial playable bytes.
+            let (path, start, end, committed) = &saved[0];
+            self.range(source, repr, path, *start..*end, *committed, &meter)
+                .await?;
+            1
+        } else {
+            0
+        };
+        stream::iter(start_index..saved.len())
             .map(|index| {
                 let (path, start, end, committed) = &saved[index];
                 self.range(source, repr, path, *start..*end, *committed, &meter)

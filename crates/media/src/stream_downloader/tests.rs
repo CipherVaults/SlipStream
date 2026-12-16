@@ -315,3 +315,45 @@ fn skips_live_manifest_encrypted_and_rtmp_rtsp_streams() {
         );
     }
 }
+
+#[tokio::test]
+async fn sequential_head_priority_downloads_chunk_zero_before_tail_ranges() {
+    let total = YOUTUBE_RANGE_BYTES * 2 + 128;
+    let server = Fixture::start(total).await;
+    let downloader = StreamDownloader::with_loopback(None, true).unwrap();
+    let scratch = Scratch::new();
+    let output = scratch.0.join("output.mp4");
+
+    let bytes = downloader
+        .download_with_priority(
+            server.source("/media"),
+            &scratch.0,
+            &output,
+            true,
+            async |_| panic!("unexpected refresh"),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, total);
+
+    let requests = server.requests.lock().unwrap().clone();
+    // Request 0 is the 1-byte inspect probe (0..1).
+    // Request 1 must be chunk 0 (0..YOUTUBE_RANGE_BYTES), requested strictly
+    // before any later range starts.
+    assert!(
+        requests.len() >= 4,
+        "expected inspect + 3 ranges: {requests:?}"
+    );
+    assert_eq!(requests[0].1, 0);
+    assert_eq!(requests[0].2, 1);
+    assert_eq!(requests[1].1, 0);
+    assert_eq!(requests[1].2, YOUTUBE_RANGE_BYTES);
+    assert!(requests[2].1 >= YOUTUBE_RANGE_BYTES);
+
+    let readiness = crate::preview::check_preview_ready(
+        &scratch.0.join("0.range"),
+        crate::preview::DEFAULT_PREVIEW_MIN_BYTES,
+    );
+    assert!(readiness.is_ready(), "{readiness:?}");
+}

@@ -271,7 +271,7 @@ pub(crate) async fn download(
         },
     )
     .await
-    .map_err(|error| crate::args::protect_ytdlp_error(error, options.proxy.as_deref(), None))
+    .map_err(|error| crate::args::protect_ytdlp_error(error, options.proxy.as_deref(), None, None))
 }
 
 /// Download a gallery without discovering unrelated video helpers.

@@ -30,6 +30,7 @@ pub struct ProbeOptions {
     pub headers: HashMap<String, String>,
     pub proxy: Option<String>,
     pub cookies_from_browser: Option<String>,
+    pub cookies_file: Option<PathBuf>,
 }
 
 // Keep the preview comfortably below the native IPC frame limit. The count
@@ -49,6 +50,9 @@ pub async fn probe_url(
     url: &str,
     options: ProbeOptions,
 ) -> Result<MediaProbeResult, MediaError> {
+    if let Some(probe) = try_native_dash_probe(url, &options).await {
+        return Ok(probe);
+    }
     let (active, leases) = tools.for_job().await?;
     let previous = active.require_ytdlp()?.clone();
     let probe_options = &options;
@@ -73,6 +77,7 @@ pub async fn probe_url(
             error,
             options.proxy.as_deref(),
             options.cookies_from_browser.as_deref(),
+            options.cookies_file.as_deref(),
         )
     })
 }
@@ -85,6 +90,9 @@ pub async fn probe_url_with_helpers(
     settings: &AppSettings,
     store: Option<&HelperStore>,
 ) -> Result<MediaProbeResult, MediaError> {
+    if let Some(probe) = try_native_dash_probe(url, &options).await {
+        return Ok(probe);
+    }
     let auto_update = settings.media_power.auto_update_helpers;
     let store_for_ytdlp = store.filter(|_| settings.ytdlp_path.is_none());
     let lease = if let Some(store) = store_for_ytdlp {
@@ -138,6 +146,7 @@ pub async fn probe_url_with_helpers(
             error,
             options.proxy.as_deref(),
             options.cookies_from_browser.as_deref(),
+            options.cookies_file.as_deref(),
         )
     })
 }
@@ -165,6 +174,7 @@ pub async fn probe_url_with_runtime_path(
                 error,
                 options.proxy.as_deref(),
                 options.cookies_from_browser.as_deref(),
+                options.cookies_file.as_deref(),
             )
         })
 }
@@ -218,6 +228,9 @@ pub(crate) fn apply_probe_options(
     if let Some(browser) = &options.cookies_from_browser {
         builder = builder.cookies_from_browser(browser)?;
     }
+    if let Some(cookies_file) = &options.cookies_file {
+        builder = builder.cookies_file(cookies_file)?;
+    }
     if let Some(dir) = &options.cache_dir {
         builder = builder.cache_dir(dir)?;
     }
@@ -246,12 +259,37 @@ pub(crate) async fn run_probe(
         })
 }
 
+async fn try_native_dash_probe(url: &str, options: &ProbeOptions) -> Option<MediaProbeResult> {
+    if !crate::dash::is_dash_manifest_url(url)
+        || options.playlist
+        || options.proxy.is_some()
+        || options.cookies_from_browser.is_some()
+        || options.cookies_file.is_some()
+    {
+        return None;
+    }
+    match crate::dash::probe_dash_url(url, options).await {
+        Ok(probe) if !probe.formats.is_empty() => Some(probe),
+        Ok(_) => {
+            tracing::debug!("native DASH probe found no formats; falling back to yt-dlp");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%error, "native DASH probe failed; falling back to yt-dlp");
+            None
+        }
+    }
+}
+
 pub(crate) async fn probe_with_runtime(
     binary: &ResolvedBinary,
     url: &str,
     options: &ProbeOptions,
     runtime: &mut ExtractionRuntime<'_>,
 ) -> Result<MediaProbeResult, MediaError> {
+    if let Some(probe) = try_native_dash_probe(url, options).await {
+        return Ok(probe);
+    }
     let mut result = probe_once(binary, url, options, runtime).await;
     if runtime.needs_fallback()
         && match &result {
