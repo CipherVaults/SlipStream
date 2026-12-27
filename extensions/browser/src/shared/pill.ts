@@ -10,6 +10,10 @@ const INSET = 8;
 const HIDE_DELAY = 250;
 const fallbackFormats: PillFormat[] = [{ id: "4k", label: "4K" }, { id: "1080p", label: "1080p" }];
 const audioFormats: PillFormat[] = [{ id: "mp3_320", label: "MP3 320k" }, { id: "flac", label: "FLAC" }];
+const quickAssetFormats: PillFormat[] = [
+  { id: "subtitles_only", label: "Subtitles only" },
+  { id: "thumbnail_only", label: "Thumbnail" },
+];
 const commands: PillFormat[] = [
   { id: "picker", label: "Open Full Format Picker…" },
   { id: "links", label: "Grab Page Links" },
@@ -369,6 +373,7 @@ export function createMediaPill(
       { items: primaryFormats.length ? primaryFormats : fallbackFormats },
       ...(videoOnlyFormats.length ? [{ heading: "Video only (no audio)", items: videoOnlyFormats }] : []),
       { items: audioFormats },
+      { items: quickAssetFormats },
       { items: [...(playlist ? [{ id: "playlist", label: "Download Playlist…" } as const] : []), ...commands] },
     ];
     const signature = JSON.stringify(sections);

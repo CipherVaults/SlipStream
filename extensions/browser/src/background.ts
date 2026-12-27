@@ -3,9 +3,9 @@ import { browserHandoff, cleanUrl, DownloadTraces, scopedCookie } from "./shared
 import { isInlineOpen } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
 import {
-  blockedSite, canAttributeTab, createSessionSitePauseStore, defaults, downloadLinks, httpUrl, magnetUri, matchesSite,
-  interceptionReason, isYouTubeHostname, readSettings, safeFilename, toggleExcludedSite, togglePausedSite,
-  type InterceptionSettings,
+  blockedSite, canAttributeTab, createSessionSitePauseStore, defaults, downloadLinks, extractFileExtension, httpUrl,
+  magnetUri, matchesSite, interceptionReason, isYouTubeHostname, readSettings, safeFilename, shouldMonitorOrigin,
+  toggleExcludedSite, togglePausedSite, type InterceptionSettings,
 } from "./shared/downloads";
 import { NativeClient } from "./shared/native";
 import { BROWSER_DEADLINE_MS, BrowserDownloadHandoffs } from "./shared/downloadHandoff";
@@ -27,7 +27,22 @@ const network = new ObservedNetwork();
 const traces = new DownloadTraces();
 const topRequests = new Map<number, string>();
 const diagnostics = new Map<number, string>();
-const heldAlt = new Set<number>();
+const heldBypass = new Map<number, Set<number>>();
+function setBypassHeld(tabId: number, frameId: number, held: boolean): void {
+  if (held) {
+    let frames = heldBypass.get(tabId);
+    if (!frames) heldBypass.set(tabId, frames = new Set());
+    frames.add(frameId);
+  } else {
+    const frames = heldBypass.get(tabId);
+    if (!frames) return;
+    frames.delete(frameId);
+    if (!frames.size) heldBypass.delete(tabId);
+  }
+}
+function isBypassHeld(tabId: number | undefined): boolean {
+  return tabId !== undefined && (heldBypass.get(tabId)?.size ?? 0) > 0;
+}
 let settings = defaults;
 let settingsWrites: Promise<unknown> = Promise.resolve();
 const pausedSiteStore = createSessionSitePauseStore(api.storage?.session);
@@ -165,7 +180,8 @@ api.runtime.onConnect.addListener((port) => {
 });
 
 function clearFrame(tabId: number, frameId?: number): void {
-  if (frameId === undefined || frameId === 0) heldAlt.delete(tabId);
+  if (frameId === undefined) heldBypass.delete(tabId);
+  else setBypassHeld(tabId, frameId, false);
   network.clear(tabId, frameId);
   tabLookups.delete(tabId);
   for (const [key, probe] of probes) {
@@ -372,6 +388,9 @@ api.webRequest.onHeadersReceived.addListener((details): undefined => {
   }
   void observedTab(details.tabId).then((tab) => {
     if (!tab?.url) return;
+    if (!shouldMonitorOrigin(tab.url, settings, pausedSites())
+      || !shouldMonitorOrigin(page, settings, pausedSites())
+      || !shouldMonitorOrigin(target, settings, pausedSites())) return;
     if (network.recordStream(origin, tab.url, headers)) notifyStream(details.tabId, Math.max(0, details.frameId));
   }).catch(() => {});
   return undefined;
@@ -459,7 +478,7 @@ async function interceptInline(details: RequestOrigin & {
   const why = interceptionReason({ url: initial.href, finalUrl: url.href, filename: "", fileSize: size ?? -1, mime, referrer: source?.href },
     settings, {
       connected: native.state.connected || await native.ensureConnected(),
-      altHeld: heldAlt.has(details.tabId),
+      bypassHeld: isBypassHeld(details.tabId),
       tabUrl: tab.url,
       pausedSites: pausedSites(),
     });
@@ -558,7 +577,7 @@ async function interceptionRequest(
   if (signal.aborted) return;
   const why = interceptionReason(current, settings, {
     connected,
-    altHeld: sourceTab?.id !== undefined && heldAlt.has(sourceTab.id),
+    bypassHeld: isBypassHeld(sourceTab?.id),
     tabUrl: sourceTab?.url,
     pausedSites: pausedSites(),
   });
@@ -691,8 +710,8 @@ function siteSpot(frame: Frame, value: unknown): Promise<{ ok: true; spot?: Retu
   return operation;
 }
 
-function observedStream(frame: Frame): Stream | undefined {
-  if (!frame.private) return network.stream(frame.tabId, frame.tabUrl, frame.frameId, frame.page.href);
+function observedStream(frame: Frame, preferredUrl?: string): Stream | undefined {
+  if (!frame.private) return network.stream(frame.tabId, frame.tabUrl, frame.frameId, frame.page.href, preferredUrl);
 }
 
 function probeKey(frame: Frame, url: string, playlist: boolean): string {
@@ -761,10 +780,10 @@ function buildMediaHeaders(frame: Frame, target: URL): Record<string, string> {
 
 function directStreamChoice(url: string, mime = "", sizeBytes?: number): PillFormat {
   const parsed = httpUrl(url);
-  const extMatch = parsed ? /\.([a-z0-9]+)$/i.exec(parsed.pathname)?.[1]?.toUpperCase() : undefined;
+  const extMatch = parsed ? extractFileExtension(parsed.pathname)?.toUpperCase() : undefined;
   const mimeExt = mime.startsWith("video/") || mime.startsWith("audio/")
     ? mime.split("/")[1]?.replace(/^x-/, "").replace("matroska", "mkv").replace("quicktime", "mov").toUpperCase()
-    : undefined;
+    : mime === "application/ogg" ? "OGG" : undefined;
   const container = extMatch || mimeExt || "VIDEO";
   const sub = sizeBytes && sizeBytes > 0 ? `${container} · ${formatBytes(sizeBytes)}` : container;
   return { id: `direct:${url}`, label: "Download Video", sub };
@@ -841,7 +860,7 @@ function startOrReuseProbe(frame: Frame, url: string, playlist: boolean, timeout
 
 async function pillOpen(frame: Frame, message: Extract<BrowserMessage, { kind: "pill-open" }>): Promise<ActionResult & { probing?: boolean }> {
   if (!pausedSiteStore.hydrated) await pausedSiteStore.ready;
-  const stream = observedStream(frame);
+  const stream = observedStream(frame, typeof message.url === "string" ? message.url : undefined);
   const url = parseMediaTarget(frame, message.url, stream, message.embedded === true);
   if (frame.private || !url || (message.requestId !== undefined && !Number.isSafeInteger(message.requestId))
     || blockedSite(frame.page, settings, pausedSites())
@@ -909,12 +928,31 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
   }
   if (action === "links") return grabLinks(links);
   if (source.length > MAX_URL_LENGTH) return { ok: false, message: "Media URL is too long." };
-  const observed = observedStream(frame);
+  const observed = observedStream(frame, source || undefined);
   const parsedSource = source ? parseMediaTarget(frame, source, observed, embedded) : undefined;
   if (source && !parsedSource) return { ok: false, message: "SlipStream cannot use this media URL." };
   let url = parsedSource?.href ?? observed?.url ?? page.href;
   if (url.length > MAX_URL_LENGTH) return { ok: false, message: "Media URL is too long." };
   if (blockedSite(httpUrl(url), settings, pausedSites())) return { ok: false, message: "SlipStream is disabled for this site." };
+  if (action === "subtitles_only" || action === "thumbnail_only") {
+    const mediaTarget = httpUrl(url);
+    const mediaHeaders = frame.private
+      ? {}
+      : mediaTarget
+        ? buildMediaHeaders(frame, mediaTarget)
+        : network.mediaHeaders(tabId, url, tabUrl, frameId, page.href);
+    return result(await native.send({
+      type: "add_media_download",
+      request: {
+        url,
+        mode: action,
+        embed_subtitles_langs: [],
+        lossless_remux: false,
+        normalize_audio: false,
+        headers: mediaHeaders,
+      },
+    }), ["transfer_created", "ack"]);
+  }
   if (action === "picker" || action === "playlist") {
     if (action === "playlist") url = youtubePlaylistUrl(url) ?? url;
     const targetUrl = httpUrl(url);
@@ -1000,7 +1038,7 @@ async function mediaAction(action: MediaAction, source: string, links: unknown[]
   }), ["transfer_created", "ack"]);
 }
 
-const actions = new Set<MediaAction>(["4k", "1080p", "mp3_320", "flac", "picker", "playlist", "pause-site", "mute", "links"]);
+const actions = new Set<MediaAction>(["4k", "1080p", "mp3_320", "flac", "subtitles_only", "thumbnail_only", "picker", "playlist", "pause-site", "mute", "links"]);
 function isMediaAction(value: unknown): value is MediaAction {
   return typeof value === "string" && (actions.has(value as MediaAction)
     || (value.startsWith("format:") && validFormatId(value.slice(7)))
@@ -1017,9 +1055,8 @@ api.runtime.onMessage.addListener((message: BrowserMessage, sender, reply) => {
     reply({ ok: true });
     return;
   }
-  if (message.kind === "alt" && frame?.frameId === 0 && typeof message.held === "boolean") {
-    if (message.held) heldAlt.add(frame.tabId);
-    else heldAlt.delete(frame.tabId);
+  if ((message.kind === "bypass" && frame || message.kind === "alt" && frame?.frameId === 0) && typeof message.held === "boolean") {
+    setBypassHeld(frame.tabId, frame.frameId, message.held);
     reply({ ok: true });
     return;
   }

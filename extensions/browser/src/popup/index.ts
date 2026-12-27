@@ -1,10 +1,10 @@
 import type { TransferSnapshot } from "@slipstream/ipc-types";
 import { extension as api } from "../shared/browser";
-import { httpUrl, matchesSite, readPausedSites, readSettings } from "../shared/downloads";
+import { httpUrl, matchesSite, readBypassKey, readPausedSites, readSettings } from "../shared/downloads";
 import { HANDOFF_ISSUE_KEY } from "../shared/downloadHandoff";
 import {
   applyAppearance, emptyState, formatSpeed, isRefreshableHttpTransfer, PAUSED_SITES_KEY, ratio, readState,
-  SETTINGS_KEY, STATE_KEY,
+  SETTINGS_KEY, STATE_KEY, truncateTitle,
   type ActionResult, type BridgeState, type BrowserMessage, type PopupAction,
 } from "../shared/state";
 import "../shared/theme.css";
@@ -50,7 +50,8 @@ function transferRow(item: TransferSnapshot): HTMLLIElement {
   const heading = document.createElement("div");
   heading.className = "transfer-title";
   const filename = document.createElement("strong");
-  filename.title = filename.textContent = item.filename;
+  filename.title = item.filename;
+  filename.textContent = truncateTitle(item.filename, 72);
   const fraction = item.total_bytes ? ratio(item.downloaded_bytes / item.total_bytes) : undefined;
   const progress = document.createElement("span");
   progress.textContent = fraction === undefined ? "—" : Math.floor(fraction * 100) + "%";
@@ -244,6 +245,7 @@ if (refreshId) {
     const preferences = readSettings(changes[SETTINGS_KEY].newValue);
     reflectExcluded(preferences);
     input("excluded").value = preferences.excludedSites.join(", ");
+    element<HTMLSelectElement>("bypass-key").value = preferences.bypassKey;
   });
   const settingsForm = element<HTMLFormElement>("settings");
   const input = (id: string) => element<HTMLInputElement>(id);
@@ -281,6 +283,7 @@ if (refreshId) {
     input("intercept-magnets").checked = preferences.interceptMagnets;
     input("intercept-inline").checked = preferences.interceptInlineOpen === true;
     input("show-in-fullscreen").checked = preferences.showInFullscreen;
+    element<HTMLSelectElement>("bypass-key").value = preferences.bypassKey;
     input("extensions").value = preferences.extensions.join(", ");
     input("min-size").value = String(preferences.minBytes / mib);
     input("excluded").value = preferences.excludedSites.join(", ");
@@ -301,6 +304,7 @@ if (refreshId) {
         interceptMagnets: input("intercept-magnets").checked,
         interceptInlineOpen: input("intercept-inline").checked,
         showInFullscreen: input("show-in-fullscreen").checked,
+        bypassKey: readBypassKey(element<HTMLSelectElement>("bypass-key").value),
         extensions: parseList("extensions"),
         minBytes: Math.min(Number.MAX_SAFE_INTEGER, Math.round(input("min-size").valueAsNumber * mib)),
         excludedSites: parseList("excluded"),

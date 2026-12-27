@@ -1,6 +1,9 @@
-import { isJsPdfViewer, pageImages, selectedLinks } from "./shared/pageTools";
+import { anchorHref, findAnchorInEvent, isJsPdfViewer, pageImages, selectedLinks } from "./shared/pageTools";
 import { extension as api } from "./shared/browser";
-import { blockedSite, defaults, downloadLinks, httpUrl, magnetUri, readPausedSites, readSettings, srcsetUrls } from "./shared/downloads";
+import {
+  blockedSite, defaults, downloadLinks, httpUrl, isBypassKeyEvent, magnetUri, readPausedSites, readSettings,
+  shouldMonitorOrigin, srcsetUrls,
+} from "./shared/downloads";
 import { createMediaPill, pillAnchor, PILL_HEIGHT, PILL_WIDTH } from "./shared/pill";
 import { isPillHost } from "./shared/pillGuard";
 import {
@@ -38,7 +41,9 @@ let privateMuted = false;
 let nextRequestId = 0;
 let lastStreamRequest = 0;
 let scheduled = false;
-let altHeld = false;
+let bypassHeld = false;
+let deleteKeyHeld = false;
+let activeBlobPlayer: HTMLVideoElement | undefined;
 let optionsReady = false;
 let tabOrigin: URL | undefined;
 let fallbackMagnetLink: HTMLAnchorElement | undefined;
@@ -73,7 +78,7 @@ function collectSrcsetUrls(raw: string | null): string[] {
 
 function collectLinks(): string[] {
   return downloadLinks([
-    ...Array.from(document.querySelectorAll<HTMLAnchorElement>("a[href]"), (anchor) => anchor.href),
+    ...Array.from(document.querySelectorAll("a"), (anchor) => anchorHref(anchor, document.baseURI)),
     ...Array.from(
       document.querySelectorAll<HTMLMediaElement | HTMLSourceElement | HTMLImageElement>("video[src], audio[src], source[src], img[src]"),
       (el) => el.src,
@@ -85,14 +90,18 @@ function collectLinks(): string[] {
   ]);
 }
 
-function reportAlt(held: boolean): void {
-  if (!topFrame || altHeld === held) return;
-  altHeld = held;
-  void send({ kind: "alt", held }).catch(() => {});
+function reportBypass(held: boolean): void {
+  if (bypassHeld === held) return;
+  bypassHeld = held;
+  void send({ kind: "bypass", held }).catch(() => {});
 }
 
 function keyEvent(event: KeyboardEvent | MouseEvent): void {
-  if (event.isTrusted) reportAlt(event.altKey);
+  if (!event.isTrusted) return;
+  if ("key" in event && (event.key === "Delete" || event.code === "Delete")) {
+    deleteKeyHeld = event.type === "keydown";
+  }
+  reportBypass(isBypassKeyEvent(event, settings.bypassKey, deleteKeyHeld));
 }
 
 addEventListener("keydown", keyEvent, true);
@@ -104,10 +113,11 @@ document.addEventListener("click", async (event) => {
     event.stopImmediatePropagation();
     return;
   }
-  if (!event.isTrusted || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  const anchor = (event.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+  if (!event.isTrusted || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+    || isBypassKeyEvent(event, settings.bypassKey, deleteKeyHeld)) return;
+  const anchor = findAnchorInEvent(event);
   if (!anchor || event.defaultPrevented) return;
-  const magnet = magnetUri(anchor.href);
+  const magnet = magnetUri(anchorHref(anchor, document.baseURI));
   if (!magnet) return;
   const page = httpUrl(location.href);
   if (!optionsReady || !settings.enabled || !settings.interceptMagnets || !page || blockedSite(page, settings, pausedSites)
@@ -139,18 +149,35 @@ document.addEventListener("click", async (event) => {
     fallback.remove();
   }
 }, true);
-addEventListener("blur", () => reportAlt(false));
+addEventListener("blur", () => {
+  deleteKeyHeld = false;
+  reportBypass(false);
+});
 addEventListener("pagehide", () => {
-  reportAlt(false);
+  deleteKeyHeld = false;
+  reportBypass(false);
   reportPlayer(false);
 });
 addEventListener("pageshow", schedule);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) reportAlt(false);
+  if (document.hidden) {
+    deleteKeyHeld = false;
+    reportBypass(false);
+  }
   schedule();
 });
 
+function videoFromEvent(event: Event): HTMLVideoElement | undefined {
+  const path = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
+  for (const node of path) {
+    if (node instanceof HTMLVideoElement) return node;
+  }
+  return event.target instanceof HTMLVideoElement ? event.target : undefined;
+}
+
 function updateStream(): void {
+  if (optionsReady && (!shouldMonitorOrigin(location.href, settings, pausedSites)
+    || (!topFrame && tabOrigin && !shouldMonitorOrigin(tabOrigin, settings, pausedSites)))) return;
   const href = location.href;
   const epoch = navigation.epoch;
   const requestId = ++lastStreamRequest;
@@ -161,6 +188,13 @@ function updateStream(): void {
     tabOrigin = httpUrl(reply?.tabOrigin);
     if (Array.isArray(reply?.pausedSites)) pausedSites = readPausedSites(reply.pausedSites);
     if (topFrame && typeof reply?.childActive === "boolean") childActive = reply.childActive;
+    if (reply?.url) {
+      const blobVideos = videos.filter((video) => video.isConnected && !httpUrl(videoSourceUrl(video)));
+      const owner = (activeBlobPlayer?.isConnected && !httpUrl(videoSourceUrl(activeBlobPlayer)) ? activeBlobPlayer : undefined)
+        ?? blobVideos.find((video) => !video.paused)
+        ?? (blobVideos.length === 1 ? blobVideos[0] : undefined);
+      if (owner) navigation.pinPlayerStream(owner, reply.url);
+    }
     schedule();
   }).catch(() => {});
 }
@@ -168,6 +202,7 @@ function updateStream(): void {
 function syncNavigation(): void {
   if (!navigation.sync(location.href)) return;
   hlsFormats = [];
+  activeBlobPlayer = undefined;
   dismissed = new WeakMap();
   for (const [player, entry] of pills) removePill(player, entry);
   void send({ kind: "frame-reset" }).catch(() => {}).then(updateStream);
@@ -368,7 +403,7 @@ function resolveTarget(player: Player): string {
     post = { scan: lastScan, url: resolveVideoPostUrl(player) };
     postLinks.set(player, post);
   }
-  return post.url ?? navigation.resolveTarget(sourceIdentity(player), location.href);
+  return post.url ?? navigation.resolvePlayerTarget(player, sourceIdentity(player), location.href, videos.length > 1);
 }
 
 function renderFormats(entry: Entry): void {
@@ -502,11 +537,12 @@ function layout(): void {
   for (const video of videos) {
     if (!video.isConnected || (fullscreen && !composedContains(fullscreen, video))) continue;
     const bounds = visibleBox(video);
-    const blobWithStream = Boolean(navigation.streamUrl)
+    const playerStream = navigation.pinnedPlayerStream(video) ?? (videos.length === 1 ? navigation.streamUrl : undefined);
+    const blobWithStream = Boolean(playerStream)
       && (video.currentSrc.startsWith("blob:") || video.src.startsWith("blob:"));
     if (!bounds || !(httpUrl(sourceIdentity(video)) || video.readyState >= 1 || video.videoWidth > 0
       || blobWithStream || (Number.isFinite(video.duration) && video.duration > 3)
-      || navigation.streamUrl || knownPage)) continue;
+      || playerStream || knownPage)) continue;
     directPlayer = true;
     if (showPlayer(video, bounds, fullscreen)) active.add(video);
   }
@@ -542,7 +578,14 @@ addEventListener("resize", () => {
 addEventListener("popstate", schedule);
 addEventListener("hashchange", schedule);
 document.addEventListener("fullscreenchange", schedule);
-for (const type of ["loadedmetadata", "loadstart", "playing"]) document.addEventListener(type, () => {
+for (const type of ["loadedmetadata", "loadstart", "playing"]) document.addEventListener(type, (event) => {
+  const video = videoFromEvent(event);
+  if (video && !httpUrl(videoSourceUrl(video))) {
+    activeBlobPlayer = video;
+    if (navigation.streamUrl && (type === "playing" || !navigation.pinnedPlayerStream(video))) {
+      navigation.pinPlayerStream(video, navigation.streamUrl);
+    }
+  }
   requestScan();
   schedule();
 }, true);
@@ -574,6 +617,13 @@ api.storage.onChanged.addListener((changes, area) => {
   }
   if (area !== "local") return;
   if (APPEARANCE_KEY in changes) appearance = readAppearance(changes[APPEARANCE_KEY].newValue);
-  if (SETTINGS_KEY in changes) settings = readSettings(changes[SETTINGS_KEY].newValue);
+  if (SETTINGS_KEY in changes) {
+    const previousBypass = settings.bypassKey;
+    settings = readSettings(changes[SETTINGS_KEY].newValue);
+    if (settings.bypassKey !== previousBypass && bypassHeld) {
+      deleteKeyHeld = false;
+      reportBypass(false);
+    }
+  }
   schedule();
 });

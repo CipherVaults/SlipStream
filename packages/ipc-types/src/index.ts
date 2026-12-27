@@ -1,6 +1,13 @@
 export const NATIVE_HOST_NAME = "com.ciphervaults.slipstream";
 export const DEFAULT_CHROMIUM_EXTENSION_ID = "nikdbkenglojniombimjdkneanmponcp";
+export const DEFAULT_EDGE_EXTENSION_ID = DEFAULT_CHROMIUM_EXTENSION_ID;
 export const DEFAULT_FIREFOX_EXTENSION_ID = "slipstream@ciphervaults.com";
+export const BROWSER_STORE_EXTENSION_IDS: Readonly<Record<BrowserKind, string>> = {
+  chrome: DEFAULT_CHROMIUM_EXTENSION_ID,
+  edge: DEFAULT_EDGE_EXTENSION_ID,
+  brave: DEFAULT_CHROMIUM_EXTENSION_ID,
+  firefox: DEFAULT_FIREFOX_EXTENSION_ID,
+};
 
 export type TransferKind = "http" | "media" | "torrent";
 
@@ -175,9 +182,12 @@ export interface SelectedPlaylistEntry {
   url?: string | null;
 }
 
+export type MediaHandoffMode = "subtitles_only" | "thumbnail_only";
+
 export interface AddMediaDownloadRequest {
   strict_format?: boolean;
   url: string;
+  mode?: MediaHandoffMode | null;
   format_id?: string | null;
   audio_only_preset?: AudioPreset | null;
   target_container?: MediaContainer | null;

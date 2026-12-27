@@ -49,14 +49,73 @@ export function pageImages(page: Document): string[] {
   }));
 }
 
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+export function anchorHref(anchor: Element, baseURI: string): string {
+  const raw = anchor.getAttribute("href")
+    ?? anchor.getAttributeNS?.(XLINK_NS, "href")
+    ?? anchor.getAttribute("xlink:href")
+    ?? (typeof (anchor as HTMLAnchorElement).href === "string" ? (anchor as HTMLAnchorElement).href : "");
+  const trimmed = raw?.trim();
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed, anchor.baseURI || baseURI).href;
+  } catch {
+    return "";
+  }
+}
+
+export function extractPlainTextUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s<>"'`]+/gi) ?? [];
+  const results: string[] = [];
+  for (let candidate of matches) {
+    while (candidate.length > 0) {
+      if (/[.,;:!?]$/.test(candidate)) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+      const last = candidate.at(-1);
+      if (last === ")" || last === "]" || last === "}") {
+        const open = last === ")" ? "(" : last === "]" ? "[" : "{";
+        const opens = candidate.split(open).length - 1;
+        const closes = candidate.split(last).length - 1;
+        if (closes > opens) {
+          candidate = candidate.slice(0, -1);
+          continue;
+        }
+      }
+      break;
+    }
+    if (candidate) results.push(candidate);
+  }
+  return results;
+}
+
+export function findAnchorInEvent(event: Event): Element | null {
+  const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+  for (const node of path) {
+    if (node && typeof (node as Element).matches === "function") {
+      const el = node as Element;
+      if (el.matches("a[href]") || (el.localName === "a" && (el.hasAttribute("xlink:href") || el.hasAttributeNS?.(XLINK_NS, "href")))) {
+        return el;
+      }
+    }
+  }
+  const target = event.target as Element | null;
+  return target?.closest?.("a[href]") ?? null;
+}
+
 export function selectedLinks(page: Document): string[] {
   const selection = page.getSelection();
   if (!selection || selection.isCollapsed) return [];
   const ranges = Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index));
+  const anchors = Array.from(page.querySelectorAll("a"))
+    .filter((anchor) => ranges.some((range) => range.intersectsNode(anchor)))
+    .map((anchor) => anchorHref(anchor, page.baseURI))
+    .filter(Boolean);
   return downloadLinks([
-    ...Array.from(page.querySelectorAll<HTMLAnchorElement>("a[href]"))
-      .filter((anchor) => ranges.some((range) => range.intersectsNode(anchor))).map((anchor) => anchor.href),
-    ...(selection.toString().match(/https?:\/\/[^\s<>"']+/gi) ?? []),
+    ...anchors,
+    ...extractPlainTextUrls(selection.toString()),
   ]);
 }
 
@@ -74,6 +133,6 @@ export function isInlineOpen({ type, statusCode, responseHeaders }: {
   const header = (key: string) => responseHeaders?.find(({ name }) => name.toLowerCase() === key)?.value ?? "";
   const mime = header("content-type").split(";", 1)[0].trim().toLowerCase();
   return !/^\s*attachment\b/i.test(header("content-disposition"))
-    && (mime === "application/pdf" || /^(?:audio|video)\/[\w.+-]+$/.test(mime));
+    && (mime === "application/pdf" || mime === "application/ogg" || /^(?:audio|video)\/[\w.+-]+$/.test(mime));
 }
 

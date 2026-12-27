@@ -50,7 +50,8 @@ export function readState(value: unknown): BridgeState {
   const batch = saved?.batch && Array.isArray(saved.batch.transfers) ? saved.batch : null;
   return { ...readAppearance(saved), connected: !!batch && saved?.connected === true, batch };
 }
-export type MediaAction = "4k" | "1080p" | "mp3_320" | "flac" | "picker" | "playlist" | "pause-site" | "mute" | "links"
+export type MediaAction = "4k" | "1080p" | "mp3_320" | "flac" | "subtitles_only" | "thumbnail_only"
+  | "picker" | "playlist" | "pause-site" | "mute" | "links"
   | `format:${string}` | `hls:${string}` | `direct:${string}`;
 export interface PillFormat {
   id: MediaAction;
@@ -71,6 +72,7 @@ export type PopupAction =
   | { type: "open_desktop_window" };
 export type BrowserMessage =
   | { kind: "alt"; held: boolean }
+  | { kind: "bypass"; held: boolean }
   | { kind: "stream" }
   | { kind: "pill-spot"; spot?: PillSpot }
   | { kind: "pill-open"; url: string; isPlaylist: boolean; requestId?: number; embedded?: boolean }
@@ -128,4 +130,21 @@ export function formatSpeed(bytes: number): string {
 
 export function ratio(value: number): number {
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+}
+
+export function splitGraphemes(text: string): string[] {
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    return Array.from(segmenter.segment(text), ({ segment }) => segment);
+  }
+  return Array.from(text);
+}
+
+export function truncateTitle(title: string, maxLength: number, ellipsis = "…"): string {
+  if (maxLength <= 0) return "";
+  const graphemes = splitGraphemes(title);
+  if (graphemes.length <= maxLength) return title;
+  const ellipsisLen = splitGraphemes(ellipsis).length;
+  if (maxLength <= ellipsisLen) return graphemes.slice(0, maxLength).join("");
+  return graphemes.slice(0, maxLength - ellipsisLen).join("") + ellipsis;
 }

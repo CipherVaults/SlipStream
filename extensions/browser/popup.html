@@ -44,6 +44,14 @@
             <label class="checkbox"><input type="checkbox" id="intercept-magnets"> Intercept magnet links</label>
             <label class="checkbox"><input type="checkbox" id="intercept-inline"> Intercept PDF, audio, and video opened in tabs</label>
             <label class="checkbox"><input type="checkbox" id="show-in-fullscreen"> Show video pill in fullscreen</label>
+            <label>Bypass key (hold to download in browser)
+              <select id="bypass-key">
+                <option value="alt">Alt</option>
+                <option value="shift">Shift</option>
+                <option value="ctrl">Ctrl</option>
+                <option value="delete">Delete</option>
+              </select>
+            </label>
             <label>File extensions<input id="extensions" placeholder="zip, mp4, iso"></label>
             <label>Minimum size (MiB)<input id="min-size" type="number" min="0" step="any" required></label>
             <label>Excluded sites<input id="excluded" placeholder="example.com"></label>

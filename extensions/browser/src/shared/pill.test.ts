@@ -145,17 +145,17 @@ describe("floating media pill", () => {
     const items = () => Array.from(pill.menu.querySelectorAll("button"));
     expect(pill.toggle.textContent).toBe("SlipStream ▾");
     expect(items().map((item) => item.textContent)).toEqual([
-      "4K", "1080p", "MP3 320k", "FLAC", "Open Full Format Picker…", "Grab Page Links",
+      "4K", "1080p", "MP3 320k", "FLAC", "Subtitles only", "Thumbnail", "Open Full Format Picker…", "Grab Page Links",
       "Pause on this site (until browser closes)", "Mute site",
     ]);
     pill.updateFormats([{ id: "format:313+bestaudio", label: "1080p60 · H.264 · MP4", sub: "390 MB" }], true);
     expect(pill.toggle.textContent).toBe("Download 1080p ▾");
     expect(items().map((item) => item.dataset.action)).toEqual([
-      "format:313+bestaudio", "mp3_320", "flac", "playlist", "picker", "links", "pause-site", "mute",
+      "format:313+bestaudio", "mp3_320", "flac", "subtitles_only", "thumbnail_only", "playlist", "picker", "links", "pause-site", "mute",
     ]);
     expect(items()[0].querySelector(".label")?.textContent).toBe("1080p60 · H.264 · MP4");
     expect(items()[0].querySelector(".detail")?.textContent).toBe("390 MB");
-    expect(items()[3].textContent).toBe("Download Playlist…");
+    expect(items()[5].textContent).toBe("Download Playlist…");
     for (const item of items()) {
       press(pill, pill.toggle);
       expect(pill.toggle.getAttribute("aria-expanded")).toBe("true");
@@ -208,7 +208,7 @@ describe("floating media pill", () => {
     expect(pill.menu.firstElementChild).toBe(status);
     expect(status.textContent).toBe("Loading qualities…");
     expect([...pill.menu.querySelectorAll("button")].map((button) => button.dataset.action))
-      .toEqual(["4k", "1080p", "mp3_320", "flac", "playlist", "picker", "links", "pause-site", "mute"]);
+      .toEqual(["4k", "1080p", "mp3_320", "flac", "subtitles_only", "thumbnail_only", "playlist", "picker", "links", "pause-site", "mute"]);
     pill.updateFormats([{ id: "format:313", label: "2160p60 · VP9 · WebM", sub: "1.02 GB" }], true);
     pill.setLoading(false);
     expect(status.hidden).toBe(true);

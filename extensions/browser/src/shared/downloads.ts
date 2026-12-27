@@ -1,12 +1,50 @@
 import { getDomain } from "tldts";
 import { PAUSED_SITES_KEY } from "./state";
 
+export type BypassKey = "alt" | "shift" | "ctrl" | "delete";
+
+export const BYPASS_KEYS: readonly BypassKey[] = ["alt", "shift", "ctrl", "delete"];
+
+export function readBypassKey(value: unknown): BypassKey {
+  return typeof value === "string" && (BYPASS_KEYS as readonly string[]).includes(value)
+    ? (value as BypassKey)
+    : "alt";
+}
+
+export function bypassKeyLabel(key: BypassKey): string {
+  switch (key) {
+    case "shift": return "Shift";
+    case "ctrl": return "Ctrl";
+    case "delete": return "Delete";
+    default: return "Alt";
+  }
+}
+
+export function isBypassKeyEvent(
+  event: Pick<KeyboardEvent, "altKey" | "shiftKey" | "ctrlKey"> & { type?: string; key?: string; code?: string },
+  bypassKey: BypassKey,
+  deleteHeld = false,
+): boolean {
+  switch (bypassKey) {
+    case "alt": return Boolean(event.altKey);
+    case "shift": return Boolean(event.shiftKey);
+    case "ctrl": return Boolean(event.ctrlKey);
+    case "delete":
+      if (event.key === "Delete" || event.code === "Delete") {
+        if (event.type === "keydown") return true;
+        if (event.type === "keyup") return false;
+      }
+      return deleteHeld;
+  }
+}
+
 export interface InterceptionSettings {
   enabled: boolean;
   interceptMagnets: boolean;
   interceptInlineOpen?: boolean;
   shareCookies?: boolean;
   showInFullscreen: boolean;
+  bypassKey: BypassKey;
   extensions: string[];
   minBytes: number;
   excludedSites: string[];
@@ -19,6 +57,7 @@ export const defaults: InterceptionSettings = {
   interceptInlineOpen: false,
   shareCookies: false,
   showInFullscreen: false,
+  bypassKey: "alt",
   extensions: [
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "bin", "cab",
     "exe", "msi", "msix", "appx", "dmg", "pkg", "deb", "rpm", "apk",
@@ -48,6 +87,7 @@ export function readSettings(value: unknown): InterceptionSettings {
     showInFullscreen: saved?.showInFullscreen === true,
     interceptInlineOpen: saved?.interceptInlineOpen === true,
     shareCookies: saved?.shareCookies === true,
+    bypassKey: readBypassKey(saved?.bypassKey),
     extensions: strings(saved?.extensions, defaults.extensions),
     minBytes: typeof minBytes === "number" && Number.isSafeInteger(minBytes) && minBytes >= 0 ? minBytes : defaults.minBytes,
     excludedSites: strings(saved?.excludedSites, defaults.excludedSites),
@@ -97,6 +137,30 @@ export function blockedSite(
   return matchesSite(url, settings.excludedSites)
     || matchesSite(url, settings.mutedSites)
     || matchesSite(url, pausedSites);
+}
+
+export function shouldMonitorOrigin(
+  url: URL | string | undefined,
+  settings: InterceptionSettings,
+  pausedSites: readonly string[] = [],
+): boolean {
+  const parsed = typeof url === "string" ? httpUrl(url) : url;
+  if (!parsed) return false;
+  return !blockedSite(parsed, settings, pausedSites);
+}
+
+export function extractFileExtension(raw: string): string | undefined {
+  const segment = raw.split(/[\\/]/).pop();
+  if (!segment) return undefined;
+  let decoded = segment;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    decoded = segment.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+  const name = decoded.split(/[\\/]/).pop() ?? decoded;
+  const match = /\.([^.\\/\s]+)$/.exec(name);
+  return match?.[1].toLowerCase();
 }
 
 export function canAttributeTab(
@@ -185,16 +249,19 @@ const MIME_TO_EXTENSIONS: Record<string, readonly string[]> = {
   "application/metalink4+xml": ["meta4", "metalink"],
   "video/mp4": ["mp4", "m4v"],
   "video/webm": ["webm"],
+  "audio/webm": ["webm"],
   "video/x-matroska": ["mkv"],
   "video/x-msvideo": ["avi"],
   "video/quicktime": ["mov"],
   "audio/mpeg": ["mp3"],
   "audio/flac": ["flac"],
+  "audio/x-flac": ["flac"],
   "audio/wav": ["wav"],
   "audio/x-wav": ["wav"],
   "audio/mp4": ["m4a"],
-  "audio/ogg": ["ogg"],
+  "audio/ogg": ["ogg", "opus"],
   "audio/opus": ["opus"],
+  "application/ogg": ["ogg", "opus"],
 };
 
 const GENERIC_BINARY_EXTENSIONS = new Set([
@@ -206,7 +273,7 @@ const SCRIPT_ENDPOINT_EXTENSIONS = new Set(["php", "aspx", "jsp", "do", "cgi"]);
 
 function matchesAllowedMime(rawMime: string | undefined, allowed: ReadonlySet<string>): boolean {
   const mime = rawMime?.split(";")[0].trim().toLowerCase() ?? "";
-  if (!mime || !DOWNLOADABLE_MIMES.has(mime) && !mime.startsWith("video/") && !mime.startsWith("audio/")) {
+  if (!mime || !DOWNLOADABLE_MIMES.has(mime) && !mime.startsWith("video/") && !mime.startsWith("audio/") && mime !== "application/ogg") {
     return false;
   }
   const inferred = MIME_TO_EXTENSIONS[mime];
@@ -310,10 +377,10 @@ export function createSessionSitePauseStore(
 export function interceptionReason(
   item: { url: string; finalUrl?: string; filename: string; fileSize: number; referrer?: string; mime?: string },
   settings: InterceptionSettings,
-  context: { connected: boolean; altHeld: boolean; tabUrl?: string; pausedSites?: readonly string[] },
+  context: { connected: boolean; altHeld?: boolean; bypassHeld?: boolean; tabUrl?: string; pausedSites?: readonly string[] },
 ): string | undefined {
   if (!context.connected) return "Desktop disconnected";
-  if (context.altHeld) return "Alt held";
+  if (context.bypassHeld ?? context.altHeld) return `${bypassKeyLabel(settings.bypassKey)} held`;
   if (!settings.enabled) return "Interception paused";
   const urls = [item.url, item.finalUrl || item.url];
   if (urls.some((url) => !isPublicHttpUrl(url))) return "Unsupported URL";
@@ -329,11 +396,12 @@ export function interceptionReason(
 export function shouldIntercept(
   item: { url: string; finalUrl?: string; filename: string; fileSize: number; referrer?: string; mime?: string },
   settings: InterceptionSettings,
-  context: { connected: boolean; altHeld: boolean; tabUrl?: string; pausedSites?: readonly string[] },
+  context: { connected: boolean; altHeld?: boolean; bypassHeld?: boolean; tabUrl?: string; pausedSites?: readonly string[] },
 ): boolean {
   const source = httpUrl(item.url);
   const target = httpUrl(item.finalUrl || item.url);
-  if (!context.connected || context.altHeld || !settings.enabled || !source || !target
+  const bypassHeld = Boolean(context.bypassHeld ?? context.altHeld);
+  if (!context.connected || bypassHeld || !settings.enabled || !source || !target
     || !isPublicHttpUrl(source.href) || !isPublicHttpUrl(target.href)) return false;
   if (settings.minBytes > 0 && !(item.fileSize >= settings.minBytes)) return false;
   if ([source, target, httpUrl(item.referrer), httpUrl(context.tabUrl)].some((url) => blockedSite(url, settings, context.pausedSites))) {
@@ -341,8 +409,8 @@ export function shouldIntercept(
   }
   if (!settings.extensions.length) return true;
   const allowed = new Set(settings.extensions.map((value) => value.trim().toLowerCase().replace(/^\./, "")).filter(Boolean));
-  const fileExt = item.filename ? /\.([^.\\/]+)$/.exec(item.filename)?.[1].toLowerCase() : undefined;
-  const urlExt = /\.([^.\\/]+)$/.exec(target.pathname)?.[1].toLowerCase();
+  const fileExt = item.filename ? extractFileExtension(item.filename) : undefined;
+  const urlExt = extractFileExtension(target.pathname);
   if ((fileExt && allowed.has(fileExt)) || (urlExt && allowed.has(urlExt))) return true;
   // Never override an explicit non-matching filename extension via MIME heuristics,
   // unless the filename is empty or only a dynamic script endpoint.

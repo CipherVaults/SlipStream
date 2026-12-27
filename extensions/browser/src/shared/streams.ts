@@ -1,6 +1,6 @@
 import type { MediaProbeResult } from "@slipstream/ipc-types";
-import { httpUrl, isPublicHttpUrl, matchesSite } from "./downloads";
-import { formatBytes, type PillFormat } from "./state";
+import { extractFileExtension, httpUrl, isPublicHttpUrl, matchesSite } from "./downloads";
+import { formatBytes, truncateTitle, type PillFormat } from "./state";
 
 export interface Header { name: string; value?: string }
 export interface HlsVariant { url: string; height?: number; bandwidth?: number; label: string }
@@ -51,15 +51,21 @@ export function streamKind(url: URL, mime: string): "hls" | "dash" | "direct" {
   return "direct";
 }
 
+const DIRECT_MEDIA_EXTENSIONS = new Set(["mp4", "webm", "mkv", "mov", "m4v", "flac", "opus"]);
+const SEGMENT_EXTENSIONS = new Set(["ts", "m4s", "m4f"]);
+
 export function isMediaStream(value: string, mime = "", contentLengthBytes?: number): boolean {
   const url = httpUrl(value);
   if (!url) return false;
   const type = mime.split(";")[0].trim().toLowerCase();
-  if (type === "video/mp2t" || /\.(ts|m4s|m4f)$/i.test(url.pathname) || /\/seg-/i.test(url.pathname)
+  const ext = extractFileExtension(url.pathname);
+  if (type === "video/mp2t" || (ext !== undefined && SEGMENT_EXTENSIONS.has(ext)) || /\/seg-/i.test(url.pathname)
     || [...url.searchParams.keys()].some((param) => /^(range|bytestart|byteend)$/i.test(param))) return false;
   if (isManifest(url, type)) return true;
   if (contentLengthBytes !== undefined && contentLengthBytes < 64 * 1024) return false;
-  return /\.(mp4|webm|mkv|mov|m4v)$/i.test(url.pathname) || /^(video|audio)\/[\w.+-]+$/.test(type);
+  return (ext !== undefined && DIRECT_MEDIA_EXTENSIONS.has(ext))
+    || type === "application/ogg"
+    || /^(video|audio)\/[\w.+-]+$/.test(type);
 }
 
 export function isDirectMediaUrl(value: string, mime = ""): boolean {
@@ -220,7 +226,8 @@ function hasSeparateAudio(probe: MediaProbeResult): boolean {
 }
 
 function cleanFormatLabel(label: string, filesizeBytes: number | null): string {
-  return filesizeBytes && filesizeBytes > 0 ? label.replace(/ · ~?[\d.,]+ (?:[KMGTPE]i?B|B)$/u, "") : label;
+  const cleaned = filesizeBytes && filesizeBytes > 0 ? label.replace(/ · ~?[\d.,]+ (?:[KMGTPE]i?B|B)$/u, "") : label;
+  return truncateTitle(cleaned, 72);
 }
 
 export function formatQualityLabel(height: number): string {
@@ -328,6 +335,7 @@ export class StreamNavigationState {
   streamUrl: string | undefined;
   epoch = 0;
   private lastHref: string;
+  private playerStreams = new WeakMap<object, string>();
 
   constructor(initialHref: string) {
     this.lastHref = withoutFragment(initialHref);
@@ -338,6 +346,7 @@ export class StreamNavigationState {
     if (href === this.lastHref) return false;
     this.lastHref = href;
     this.streamUrl = undefined;
+    this.playerStreams = new WeakMap();
     this.epoch += 1;
     return true;
   }
@@ -346,6 +355,25 @@ export class StreamNavigationState {
     if (epochAtRequest === this.epoch && withoutFragment(hrefAtRequest) === withoutFragment(currentHref)) {
       this.streamUrl = observedUrl;
     }
+  }
+
+  pinPlayerStream(player: object, url: string | undefined): void {
+    if (url && httpUrl(url)) this.playerStreams.set(player, url);
+    else this.playerStreams.delete(player);
+  }
+
+  pinnedPlayerStream(player: object): string | undefined {
+    return this.playerStreams.get(player);
+  }
+
+  resolvePlayerTarget(player: object, videoSrc: string, currentHref: string, multiPlayer = false): string {
+    this.sync(currentHref);
+    const direct = httpUrl(videoSrc)?.href;
+    if (direct) return direct;
+    const pinned = this.playerStreams.get(player);
+    if (pinned) return pinned;
+    if (multiPlayer) return currentHref;
+    return this.streamUrl ?? currentHref;
   }
 
   resolveTarget(videoSrc: string, currentHref: string): string {

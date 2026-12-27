@@ -30,11 +30,13 @@ type Detection = Scope & {
 };
 const TTL = 120_000;
 const frameKey = (tabId: number, frameId: number) => tabId + ":" + frameId;
+const streamUrlKey = (tabId: number, frameId: number, url: string) => tabId + ":" + frameId + ":" + url;
 const requestPage = (details: Request) => httpUrl(details.documentUrl ?? details.initiator ?? details.originUrl);
 
 export class ObservedNetwork {
   private requests = new Map<string, RequestHeaders>();
   private streams = new Map<string, Detection>();
+  private streamsByUrl = new Map<string, Detection>();
 
   get cacheSize(): { requests: number; streams: number } {
     return { requests: this.requests.size, streams: this.streams.size };
@@ -46,6 +48,9 @@ export class ObservedNetwork {
     }
     for (const [key, entry] of this.streams) {
       if (now - entry.time >= TTL) this.streams.delete(key);
+    }
+    for (const [key, entry] of this.streamsByUrl) {
+      if (now - entry.time >= TTL) this.streamsByUrl.delete(key);
     }
   }
 
@@ -84,30 +89,46 @@ export class ObservedNetwork {
     const detectBytes = hasRange ? sizeBytes : (sizeBytes ?? mediaLength(headers));
     if (!scope || !target || !isMediaStream(target.href, mime, detectBytes)) return false;
     const key = frameKey(details.tabId, scope.frameId);
+    const urlKey = streamUrlKey(details.tabId, scope.frameId, target.href);
     const current = this.streams.get(key);
+    const existingByUrl = this.streamsByUrl.get(urlKey);
     const matchesScope = current?.origin === scope.origin && current.topOrigin === scope.topOrigin;
-    if (current && matchesScope && isManifest(new URL(current.url), current.mime) && !isManifest(target, mime)) return false;
-    if (current && matchesScope && current.variants?.some(({ url }) => url === target.href)) return false;
     const sameStream = matchesScope && current?.url === target.href;
+    const prevForUrl = existingByUrl && existingByUrl.origin === scope.origin && existingByUrl.topOrigin === scope.topOrigin
+      ? existingByUrl : (sameStream ? current : undefined);
     const kind = streamKind(target, mime);
     const reqHeaders = this.requestHeaders(details.tabId, target.href, tabUrl, scope.frameId, scope.origin)?.media;
-    this.keep(this.streams, key, {
-      ...(sameStream ? current : undefined),
+    const entry: Detection = {
+      ...prevForUrl,
       ...scope,
       url: target.href,
       kind,
       mime,
-      sizeBytes: sizeBytes ?? (sameStream ? current?.sizeBytes : undefined),
-      headers: reqHeaders ?? (sameStream ? current?.headers : undefined),
-    }, 150);
+      sizeBytes: sizeBytes ?? prevForUrl?.sizeBytes,
+      headers: reqHeaders ?? prevForUrl?.headers,
+    };
+    this.keep(this.streamsByUrl, urlKey, entry, 250);
+    if (current && matchesScope && isManifest(new URL(current.url), current.mime) && !isManifest(target, mime)) return false;
+    if (current && matchesScope && current.variants?.some(({ url }) => url === target.href)) return false;
+    this.keep(this.streams, key, entry, 150);
     return !sameStream;
   }
 
-  stream(tabId: number, tabUrl: string | undefined, frameId?: number, frameUrl = tabUrl): Detection | undefined {
+  stream(
+    tabId: number,
+    tabUrl: string | undefined,
+    frameId?: number,
+    frameUrl = tabUrl,
+    preferredUrl?: string,
+  ): Detection | undefined {
     this.prune();
     const origin = httpUrl(frameUrl)?.origin;
     const topOrigin = httpUrl(tabUrl)?.origin;
     const matches = (entry: Detection) => entry.tabId === tabId && entry.origin === origin && entry.topOrigin === topOrigin;
+    if (preferredUrl && frameId !== undefined) {
+      const byUrl = this.streamsByUrl.get(streamUrlKey(tabId, frameId, preferredUrl));
+      if (byUrl && matches(byUrl)) return byUrl;
+    }
     const exact = frameId === undefined ? undefined : this.streams.get(frameKey(tabId, frameId));
     if (exact && matches(exact)) return exact;
     if ((frameId !== undefined && frameId > 0) || origin !== topOrigin) return;
@@ -118,10 +139,18 @@ export class ObservedNetwork {
     this.prune();
     const key = frameKey(expected.tabId, expected.frameId);
     const stream = this.streams.get(key);
-    if (!stream || stream.origin !== expected.origin || stream.topOrigin !== expected.topOrigin
-      || !isHls(new URL(expected.url), expected.mime)
-      || (stream.url !== expected.url && !variants.some(({ url }) => url === stream.url))) return false;
-    this.keep(this.streams, key, { ...expected, time: stream.time, variants, separateAudio }, 150);
+    const urlKey = streamUrlKey(expected.tabId, expected.frameId, expected.url);
+    const byUrl = this.streamsByUrl.get(urlKey);
+    const target = stream && stream.origin === expected.origin && stream.topOrigin === expected.topOrigin
+      && (stream.url === expected.url || variants.some(({ url }) => url === stream.url))
+      ? stream
+      : byUrl && byUrl.origin === expected.origin && byUrl.topOrigin === expected.topOrigin
+        ? byUrl
+        : undefined;
+    if (!target || !isHls(new URL(expected.url), expected.mime)) return false;
+    const updated: Detection = { ...expected, time: target.time, variants, separateAudio };
+    this.keep(this.streamsByUrl, urlKey, updated, 250);
+    if (stream === target) this.keep(this.streams, key, updated, 150);
     return true;
   }
 
@@ -147,6 +176,9 @@ export class ObservedNetwork {
   clear(tabId: number, frameId?: number): void {
     for (const [key, entry] of this.streams) {
       if (entry.tabId === tabId && (frameId === undefined || entry.frameId === frameId)) this.streams.delete(key);
+    }
+    for (const [key, entry] of this.streamsByUrl) {
+      if (entry.tabId === tabId && (frameId === undefined || entry.frameId === frameId)) this.streamsByUrl.delete(key);
     }
     for (const [id, entry] of this.requests) {
       if (entry.tabId === tabId && (frameId === undefined || entry.frameId === frameId)) this.requests.delete(id);
