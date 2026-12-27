@@ -92,7 +92,7 @@ export component PowerSettingsPanel inherits VerticalLayout {
         StyledLineEdit { mono: true; text <=> root.rule-headers; placeholder: "Headers (Name: value, separated by |)"; }
         HorizontalLayout {
             spacing: 8px;
-            CheckBoxRow { horizontal-stretch: 1; checked <=> root.rule-browser; label: "Use browser-like requests"; }
+            CheckBoxRow { horizontal-stretch: 1; y: (parent.height - self.height) / 2; checked <=> root.rule-browser; label: "Use browser-like requests"; }
             StyledSelect {
                 horizontal-stretch: 1;
                 options: ["Default proxy", "Direct", "Custom proxy"];
@@ -144,7 +144,7 @@ export component PowerSettingsPanel inherits VerticalLayout {
             current-index <=> root.debrid-provider;
             current-value: self.options[root.debrid-provider];
         }
-        if root.debrid-provider == 4 : StyledLineEdit { text <=> root.debrid-user; placeholder: "Mega-Debrid username"; input-type: InputType.password; }
+        if root.debrid-provider == 4 : StyledLineEdit { text <=> root.debrid-user; placeholder: "Mega-Debrid username"; }
         HorizontalLayout {
             spacing: 6px;
             StyledLineEdit {
@@ -161,7 +161,7 @@ export component PowerSettingsPanel inherits VerticalLayout {
         title: "Local integrations and remote control";
         HorizontalLayout {
             spacing: 8px;
-            CheckBoxRow { horizontal-stretch: 1; checked <=> root.aria-enabled; label: "Enable aria2 JSON-RPC · 127.0.0.1"; }
+            CheckBoxRow { horizontal-stretch: 1; y: (parent.height - self.height) / 2; checked <=> root.aria-enabled; label: "Enable aria2 JSON-RPC · 127.0.0.1"; }
             StyledLineEdit { width: 100px; mono: true; text <=> root.aria-port; placeholder: "Port"; }
         }
         if root.aria-enabled : HorizontalLayout {

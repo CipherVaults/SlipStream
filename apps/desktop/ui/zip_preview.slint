@@ -25,6 +25,7 @@ export component ZipPreviewOverlay inherits Rectangle {
         border-radius: 14px;
         border-color: Theme.border-strong;
         border-width: 1px;
+        clip: true;
         VerticalLayout {
             padding: 18px;
             spacing: 10px;
@@ -70,6 +71,7 @@ export component ZipPreviewOverlay inherits Rectangle {
                         padding-right: 8px;
                         spacing: 8px;
                         CheckBoxRow {
+                            y: (parent.height - self.height) / 2;
                             checked: entry.selected;
                             controlled: true;
                             enabled: entry.selectable && !root.extracting;

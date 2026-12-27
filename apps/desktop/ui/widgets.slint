@@ -30,7 +30,7 @@ export component PrimaryButton inherits Rectangle {
         y: 1px;
         width: Math.max(0px, parent.width - 8px);
         height: 1px;
-        background: #FFFFFF30;
+        background: Theme.is-mono && !Theme.is-light ? transparent : #FFFFFF30;
         border-radius: 1px;
     }
 
@@ -116,7 +116,7 @@ export component GhostButton inherits Rectangle {
             text: root.label;
             font-family: Theme.font-sans;
             font-size: 12px;
-            font-weight: 550;
+            font-weight: 500;
             color: root.ink;
             vertical-alignment: center;
         }
@@ -220,7 +220,7 @@ export component PillSwitch inherits HorizontalLayout {
         text: root.label;
         font-family: Theme.font-sans;
         font-size: 12.5px;
-        font-weight: 550;
+        font-weight: 500;
         color: root.porcelain ? Theme.add-text : Theme.text-1;
         vertical-alignment: center;
     }
@@ -261,7 +261,7 @@ export component CheckBoxRow inherits Rectangle {
                 source: @image-url("icons/check.svg");
                 width: 11px;
                 height: 11px;
-                colorize: #FFFFFF;
+                colorize: root.porcelain ? Theme.add-accent-ink : Theme.accent-ink;
                 x: 2px;
                 y: 2px;
             }
@@ -442,6 +442,7 @@ export component StyledLineEdit inherits Rectangle {
 
     height: root.box-height;
     border-radius: 7px;
+    clip: true;
     background: root.porcelain ? Theme.add-input : Theme.bg-input;
     border-width: 1px;
     border-color: ti.has-focus
@@ -457,7 +458,6 @@ export component StyledLineEdit inherits Rectangle {
         font-family: root.mono ? Theme.font-mono : Theme.font-sans;
         font-size: root.mono ? 11.5px : 12.5px;
         color: root.porcelain ? Theme.add-muted : Theme.text-3;
-        opacity: 0.78;
         vertical-alignment: center;
     }
 
@@ -498,10 +498,27 @@ export component StyledSelect inherits Rectangle {
     border-radius: 7px;
     background: root.porcelain ? Theme.add-input : Theme.bg-input;
     border-width: 1px;
-    border-color: root.popup-open
+    border-color: (root.popup-open || select-fs.has-focus)
         ? (root.porcelain ? Theme.add-accent : Theme.accent)
         : (root.porcelain ? Theme.add-border-strong : Theme.border-strong);
     opacity: root.enabled ? 1.0 : 0.5;
+
+    select-fs := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.popup-open = false;
+            }
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.popup-open) {
+                root.popup-open = false;
+                popup.close();
+                return accept;
+            }
+            reject
+        }
+    }
 
     HorizontalLayout {
         padding-left: 9px;
@@ -532,15 +549,22 @@ export component StyledSelect inherits Rectangle {
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { popup.show(); }
+        clicked => {
+            select-fs.focus();
+            root.popup-open = true;
+            popup.show();
+        }
     }
 
     popup := PopupWindow {
         x: 0px;
         y: root.height + 3px;
         width: root.width;
+        height: Math.min(root.options.length * 28px + 10px, 232px);
 
         Rectangle {
+            width: parent.width;
+            height: parent.height;
             border-radius: 7px;
             background: root.porcelain ? Theme.add-surface : Theme.bg-elevated;
             border-width: 1px;
@@ -548,36 +572,45 @@ export component StyledSelect inherits Rectangle {
             drop-shadow-blur: 14px;
             drop-shadow-offset-y: 4px;
             drop-shadow-color: Theme.popover-shadow;
+            clip: true;
 
-            VerticalLayout {
-                padding: 4px;
-                spacing: 2px;
-                for opt[idx] in root.options : Rectangle {
-                    height: 26px;
-                    border-radius: 5px;
-                    background: item-ta.has-hover
-                        ? (root.porcelain ? Theme.add-hover : Theme.bg-hover)
-                        : (idx == root.current-index ? (root.porcelain ? Theme.add-accent-soft : Theme.accent-soft) : transparent);
+            ScrollView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
 
-                    Text {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        height: parent.height;
-                        text: opt;
-                        font-family: Theme.font-sans;
-                        font-size: 12px;
-                        font-weight: idx == root.current-index ? 600 : 500;
-                        color: root.porcelain ? Theme.add-text : Theme.text-1;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+                    for opt[idx] in root.options : Rectangle {
+                        height: 26px;
+                        border-radius: 5px;
+                        background: item-ta.has-hover
+                            ? (root.porcelain ? Theme.add-hover : Theme.bg-hover)
+                            : (idx == root.current-index ? (root.porcelain ? Theme.add-accent-soft : Theme.accent-soft) : transparent);
 
-                    item-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.current-index = idx;
-                            root.selected(idx, opt);
-                            popup.close();
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: opt;
+                            font-family: Theme.font-sans;
+                            font-size: 12px;
+                            font-weight: idx == root.current-index ? 600 : 500;
+                            color: root.porcelain ? Theme.add-text : Theme.text-1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        item-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = idx;
+                                root.selected(idx, opt);
+                                root.popup-open = false;
+                                popup.close();
+                            }
                         }
                     }
                 }
@@ -638,8 +671,9 @@ export component TransferTableRow inherits Rectangle {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.heading ? column.label : column.value;
+                    font-family: !root.heading && (column.id == "size" || column.id == "progress" || column.id == "speed" || column.id == "eta" || column.id == "date") ? Theme.font-mono : Theme.font-sans;
                     font-size: 11px;
-                    font-weight: root.heading || column.id == "name" ? 650 : 400;
+                    font-weight: root.heading || column.id == "name" ? Theme.semibold : 400;
                     vertical-alignment: center;
                     overflow: elide;
                     color: root.heading && column.id == root.sort-column ? Theme.accent
@@ -701,10 +735,10 @@ export component DualSpeedGraph inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height - 20px;
         for layer in [
-            { path: root.graph.down-fill, fill: #378AFF29, stroke: #00000000 },
-            { path: root.graph.up-fill, fill: #21B89C2E, stroke: #00000000 },
-            { path: root.graph.down-line, fill: #00000000, stroke: #378AFF },
-            { path: root.graph.up-line, fill: #00000000, stroke: #21B89C },
+            { path: root.graph.down-fill, fill: Theme.graph-down-soft, stroke: #00000000 },
+            { path: root.graph.up-fill, fill: Theme.graph-up-soft, stroke: #00000000 },
+            { path: root.graph.down-line, fill: #00000000, stroke: Theme.graph-down },
+            { path: root.graph.up-line, fill: #00000000, stroke: Theme.graph-up },
         ] : Path {
             width: parent.width;
             height: parent.height;
@@ -721,8 +755,9 @@ export component DualSpeedGraph inherits Rectangle {
 component PeerCell inherits Text {
     in property <bool> heading: false;
     color: root.heading ? Theme.text-2 : Theme.text-1;
+    font-family: root.heading ? Theme.font-sans : Theme.font-mono;
     font-size: 10px;
-    font-weight: root.heading ? 650 : 450;
+    font-weight: root.heading ? Theme.semibold : 400;
     vertical-alignment: center;
     overflow: elide;
 }

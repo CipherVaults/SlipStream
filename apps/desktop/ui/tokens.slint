@@ -41,7 +41,19 @@ export global Theme {
     out property <color> green-soft: is-light ? #1E9E491C : #34C75924;
     out property <color> amber: is-light ? #D9820B : #FFB340;
     out property <color> amber-soft: is-light ? #D9820B1F : #FFB34024;
-    out property <color> amber-border: #FFB34040;
+    out property <color> amber-border: is-light ? #D9820B40 : #FFB34040;
+    out property <color> graph-down: is-mono
+        ? (is-light ? #181B22 : #E4E7EE)
+        : (is-light ? #0066CC : #378AFF);
+    out property <color> graph-down-soft: is-mono
+        ? (is-light ? #181B221F : #E4E7EE24)
+        : (is-light ? #0066CC24 : #378AFF29);
+    out property <color> graph-up: is-mono
+        ? (is-light ? #5C6374 : #8F98AD)
+        : (is-light ? #0F7B6C : #21B89C);
+    out property <color> graph-up-soft: is-mono
+        ? (is-light ? #5C63741F : #8F98AD24)
+        : (is-light ? #0F7B6C24 : #21B89C2E);
     out property <color> danger: is-light ? #B82433 : #FF797F;
     out property <color> red-hover: is-light ? #E81123 : #E81123D9;
 

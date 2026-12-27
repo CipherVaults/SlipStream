@@ -75,8 +75,8 @@ export component DropBasketWindow inherits Window {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 2px;
-                Text { vertical-alignment: center; min-width: 0px; text: "↓ " + root.down-speed; color: Theme.accent; font-size: 11px; overflow: elide; }
-                Text { vertical-alignment: center; min-width: 0px; text: "↑ " + root.up-speed; color: Theme.green; font-size: 11px; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: "↓ " + root.down-speed; color: Theme.accent; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                Text { vertical-alignment: center; min-width: 0px; text: "↑ " + root.up-speed; color: Theme.green; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
                 HorizontalLayout {
                     alignment: start;
                     PillBadge { text: root.active-count + " active"; tone: root.active-count > 0 ? 1 : 0; }
@@ -113,6 +113,8 @@ export component CompletionBannerWindow inherits Window {
     callback dismissed();
 
     Rectangle {
+        border-radius: 9px;
+        clip: true;
         border-width: 1px;
         border-color: Theme.accent;
         HorizontalLayout {
@@ -435,7 +437,7 @@ export component DownloadConfirmWindow inherits Window {
                                 width: 72px;
                                 text: "URL";
                                 font-size: 12px;
-                                font-weight: 550;
+                                font-weight: 500;
                                 color: Theme.text-2;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -456,7 +458,7 @@ export component DownloadConfirmWindow inherits Window {
                                 width: 72px;
                                 text: "Category";
                                 font-size: 12px;
-                                font-weight: 550;
+                                font-weight: 500;
                                 color: Theme.text-2;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -530,7 +532,7 @@ export component DownloadConfirmWindow inherits Window {
                                 width: 72px;
                                 text: "Save As";
                                 font-size: 12px;
-                                font-weight: 550;
+                                font-weight: 500;
                                 color: Theme.text-2;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -589,7 +591,7 @@ export component DownloadConfirmWindow inherits Window {
                                 width: 72px;
                                 text: "Description";
                                 font-size: 12px;
-                                font-weight: 550;
+                                font-weight: 500;
                                 color: Theme.text-2;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
@@ -890,17 +892,11 @@ export component DownloadProgressWindow inherits Window {
             if root.active-tab == 0 : VerticalLayout {
                 vertical-stretch: 1;
 
-                status-scroll := Flickable {
+                status-body := VerticalLayout {
                     vertical-stretch: 1;
                     min-height: 0px;
-                    content-width: self.width;
-                    content-height: Math.max(self.height, status-body.min-height);
-
-                    status-body := VerticalLayout {
-                        width: status-scroll.content-width;
-                        height: status-scroll.content-height;
-                        padding-top: 12px; padding-right: 14px; padding-bottom: 8px; padding-left: 14px;
-                        spacing: 8px;
+                    padding-top: 12px; padding-right: 14px; padding-bottom: 8px; padding-left: 14px;
+                    spacing: 8px;
 
                         Text {
                             vertical-alignment: center;
@@ -1061,7 +1057,6 @@ export component DownloadProgressWindow inherits Window {
                             }
                         }
                     }
-                }
 
                 // Action row
                 HorizontalLayout {
@@ -1281,6 +1276,7 @@ export component DownloadCompleteWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             if root.sha-verified == 1 : PillBadge {
+                                y: (parent.height - self.height) / 2;
                                 text: "SHA-256 Verified";
                                 tone: 2;
                                 has-check: true;
@@ -1437,7 +1433,8 @@ export component MiniModeWindow inherits Window {
                 Rectangle {
                     height: 5px;
                     border-radius: 3px;
-                    background: Theme.bg-elevated;
+                    background: Theme.track;
+                    clip: true;
                     Rectangle {
                         x: 0px;
                         y: 0px;
@@ -1448,44 +1445,57 @@ export component MiniModeWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
+                if root.items.length == 0 : VerticalLayout {
                     vertical-stretch: 1;
-                    spacing: 4px;
-                    if root.items.length == 0 : Text {
+                    alignment: center;
+                    Text {
                         text: "No active downloads";
                         font-size: 11.5px;
                         color: Theme.text-3;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
-                    for item in root.items : HorizontalLayout {
-                        height: 22px;
-                        spacing: 6px;
-                        Text {
-                            min-width: 0px;
-                            horizontal-stretch: 1;
-                            text: item.filename;
-                            font-size: 11.5px;
-                            color: item.is-paused ? Theme.text-3 : Theme.text-1;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: Math.round(item.percent) + "%";
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            color: Theme.text-2;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            width: 68px;
-                            text: item.speed-text;
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            color: Theme.accent;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                            vertical-alignment: center;
+                }
+
+                if root.items.length > 0 : ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    content-width: self.visible-width;
+                    content-height: Math.max(self.visible-height, mini-items-list.min-height);
+
+                    mini-items-list := VerticalLayout {
+                        alignment: start;
+                        padding-right: 10px;
+                        spacing: 4px;
+                        for item in root.items : HorizontalLayout {
+                            height: 22px;
+                            spacing: 6px;
+                            Text {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                text: item.filename;
+                                font-size: 11.5px;
+                                color: item.is-paused ? Theme.text-3 : Theme.text-1;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: Math.round(item.percent) + "%";
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-2;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: 68px;
+                                text: item.speed-text;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.accent;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }

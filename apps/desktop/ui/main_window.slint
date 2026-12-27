@@ -280,24 +280,28 @@ component ActiveTransferCard inherits Rectangle {
             alignment: center;
 
             if root.item.can-pause-resume : CircleIconButton {
+                y: (parent.height - self.height) / 2;
                 icon: root.item.is-paused ? @image-url("icons/play-filled.svg") : @image-url("icons/pause-filled.svg");
                 icon-size: 12px;
                 clicked => { root.toggle-pause-clicked(root.item.id, root.item.is-paused); }
             }
 
             if !root.item.is-completed : CircleIconButton {
+                y: (parent.height - self.height) / 2;
                 icon: @image-url("icons/app-window.svg");
                 icon-size: 13px;
                 clicked => { root.open-floating-clicked(root.item.id); }
             }
 
             if root.item.is-error : CircleIconButton {
+                y: (parent.height - self.height) / 2;
                 icon: @image-url("icons/refresh-cw.svg");
                 icon-size: 13px;
                 clicked => { root.refresh-link-clicked(root.item.id); }
             }
 
             CircleIconButton {
+                y: (parent.height - self.height) / 2;
                 icon: @image-url("icons/trash-2.svg");
                 icon-size: 13px;
                 ghost-square: true;
@@ -312,8 +316,8 @@ component InspectorMetric inherits VerticalLayout {
     in property <string> value;
     horizontal-stretch: 1;
     spacing: 3px;
-    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: 9px; font-weight: Theme.bold; color: Theme.text-3; }
-    Text { vertical-alignment: center; min-width: 0px; text: root.value; font-size: 11px; font-weight: 550; color: Theme.text-1; overflow: elide; }
+    Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.label; font-size: 10px; font-weight: Theme.bold; color: Theme.text-3; }
+    Text { vertical-alignment: center; min-width: 0px; text: root.value; font-size: 11px; font-weight: 500; color: Theme.text-1; overflow: elide; }
 }
 
 enum TransferAction { pause, stop, floating, open-file, open-folder, copy, refresh, verify, remove }
@@ -335,11 +339,12 @@ component TransferActions inherits VerticalLayout {
     callback bulk-category(int);
     callback bulk-queue(int);
     callback action(TransferAction);
+    in property <bool> compact: false;
     spacing: 5px;
 
     if root.selected-count > 1 : VerticalLayout {
         spacing: 4px;
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
             spacing: 4px;
             alignment: start;
             PillBadge { text: root.selected-count + " selected"; tone: 1; y: (parent.height - self.height) / 2; }
@@ -358,6 +363,43 @@ component TransferActions inherits VerticalLayout {
                     } else {
                         root.bulk-editor = 0;
                         root.bulk-action(label, "");
+                    }
+                }
+            }
+        }
+        if root.compact : VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                PillBadge { text: root.selected-count + " selected"; tone: 1; y: (parent.height - self.height) / 2; }
+                for label in ["Pause", "Resume", "Stop", "Remove…"] : TransferActionButton {
+                    label: label;
+                    clicked => {
+                        root.bulk-editor = 0;
+                        root.bulk-action(label, "");
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                for label in ["Category", "Queue", "Limit", "Export URLs"] : TransferActionButton {
+                    label: label;
+                    active-highlight: (label == "Category" && root.bulk-editor == 1)
+                        || (label == "Limit" && root.bulk-editor == 2)
+                        || (label == "Queue" && root.bulk-editor == 3);
+                    clicked => {
+                        if label == "Category" {
+                            root.bulk-editor = root.bulk-editor == 1 ? 0 : 1;
+                        } else if label == "Limit" {
+                            root.bulk-editor = root.bulk-editor == 2 ? 0 : 2;
+                        } else if label == "Queue" {
+                            root.bulk-editor = root.bulk-editor == 3 ? 0 : 3;
+                        } else {
+                            root.bulk-editor = 0;
+                            root.bulk-action(label, "");
+                        }
                     }
                 }
             }
@@ -414,19 +456,40 @@ component TransferActions inherits VerticalLayout {
             label: "Open File";
             clicked => { root.action(TransferAction.open-file); }
         }
-        if !root.expanded : TransferActionButton {
+        if !root.expanded && !root.compact : TransferActionButton {
             label: "Open Folder";
             clicked => { root.action(TransferAction.open-folder); }
         }
-        if !root.expanded : TransferActionButton {
+        if !root.expanded && !root.compact : TransferActionButton {
             label: "Copy Link";
             clicked => { root.action(TransferAction.copy); }
         }
-        if !root.expanded : TransferActionButton {
+        if !root.expanded && !root.compact : TransferActionButton {
             label: "Export URLs";
             clicked => { root.bulk-action("Export URLs", ""); }
         }
-        if !root.expanded : TransferActionButton {
+        if !root.expanded && !root.compact : TransferActionButton {
+            label: "Remove…";
+            clicked => { root.action(TransferAction.remove); }
+        }
+    }
+
+    if !root.expanded && root.compact && root.selected-count <= 1 : HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        TransferActionButton {
+            label: "Open Folder";
+            clicked => { root.action(TransferAction.open-folder); }
+        }
+        TransferActionButton {
+            label: "Copy Link";
+            clicked => { root.action(TransferAction.copy); }
+        }
+        TransferActionButton {
+            label: "Export URLs";
+            clicked => { root.bulk-action("Export URLs", ""); }
+        }
+        TransferActionButton {
             label: "Remove…";
             clicked => { root.action(TransferAction.remove); }
         }
@@ -507,8 +570,8 @@ component SpeedGraphPanel inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 6px;
-        Text { vertical-alignment: center; text: "↓ Download"; color: #378AFF; font-size: 11px; }
-        Text { vertical-alignment: center; text: "↑ Upload"; color: #21B89C; font-size: 11px; }
+        Text { vertical-alignment: center; text: "↓ Download"; color: Theme.graph-down; font-size: 11px; }
+        Text { vertical-alignment: center; text: "↑ Upload"; color: Theme.graph-up; font-size: 11px; }
         Rectangle { horizontal-stretch: 1; }
         Text { vertical-alignment: center; min-width: 0px; overflow: elide; text: root.graph.scale-max; color: Theme.text-2; font-size: 11px; }
     }
@@ -1222,6 +1285,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.stats-open) { root.stats-open = false; return accept; }
                 if (root.zip-preview-open) { root.zip-preview-close-clicked(); return accept; }
                 if (root.create-torrent-open) { root.create-torrent-close-requested(); return accept; }
                 if (root.context-menu-open) { root.context-menu-open = false; return accept; }
@@ -1305,6 +1369,7 @@ export component MainWindow inherits Window {
                                 }
 
                                 if root.demo-mode : PillBadge {
+                                    y: (parent.height - self.height) / 2;
                                     text: "DEMO";
                                     tone: 3;
                                 }
@@ -1600,8 +1665,8 @@ export component MainWindow inherits Window {
                     spacing: 0px;
 
                     top-bar := Rectangle {
-                        property <length> inset: root.width < 1160px ? 10px : 18px;
-                        property <length> gap: root.width < 1160px ? 5px : 9px;
+                        property <length> inset: root.width < 1160px ? 10px : 14px;
+                        property <length> gap: root.width < 1160px ? 5px : 7px;
                         property <bool> two-rows: self.width
                             < top-navigation.min-width + top-tools.preferred-width
                                 + top-chrome.width + self.inset + 8px + 2 * self.gap;
@@ -1641,6 +1706,7 @@ export component MainWindow inherits Window {
                                 background: Theme.bg-input;
                                 border-width: 1px;
                                 border-color: search-ti.has-focus ? Theme.accent : Theme.border;
+                                clip: true;
 
                                 HorizontalLayout {
                                     padding-left: 9px;
@@ -1655,17 +1721,33 @@ export component MainWindow inherits Window {
                                         y: (parent.height - self.height) / 2;
                                     }
 
-                                    search-ti := TextInput {
+                                    Rectangle {
                                         horizontal-stretch: 1;
-                                        text <=> root.search-query;
-                                        font-family: Theme.font-sans;
-                                        font-size: 12px;
-                                        color: Theme.text-1;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                        edited => { root.search-changed(self.text); }
-                                    }
+                                        clip: true;
 
+                                        if root.search-query == "" : Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: "Search...";
+                                            font-family: Theme.font-sans;
+                                            font-size: 12px;
+                                            color: Theme.text-3;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        search-ti := TextInput {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text <=> root.search-query;
+                                            font-family: Theme.font-sans;
+                                            font-size: 12px;
+                                            color: Theme.text-1;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            edited => { root.search-changed(self.text); }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1746,6 +1828,7 @@ export component MainWindow inherits Window {
                                 icon: @image-url("icons/timer.svg");
                                 has-icon: true;
                                 btn-height: 30px;
+                                pad-x: 8px;
                                 active-highlight: root.alt-speed-active;
                                 clicked => { root.toggle-alt-speed-clicked(); }
                             }
@@ -1755,27 +1838,24 @@ export component MainWindow inherits Window {
                                 icon: @image-url("icons/gauge.svg");
                                 has-icon: true;
                                 btn-height: 30px;
+                                pad-x: 8px;
                                 active-highlight: root.speed-limit-active;
                                 clicked => {
                                     root.speed-popover-open = !root.speed-popover-open;
                                 }
                             }
 
-                            if root.missing-completed-count > 0 : GhostButton {
-                                label: "Remove Missing (" + root.missing-completed-count + ")";
-                                btn-height: 30px;
-                                clicked => { root.remove-missing-completed-clicked(); }
-                            }
-
                             GhostButton {
                                 label: "Stats";
                                 btn-height: 30px;
+                                pad-x: 7px;
                                 clicked => { root.open-stats-clicked(); }
                             }
 
                             GhostButton {
                                 label: "Mini";
                                 btn-height: 30px;
+                                pad-x: 7px;
                                 clicked => { root.toggle-mini-mode-clicked(); }
                             }
 
@@ -1872,6 +1952,8 @@ export component MainWindow inherits Window {
                             padding-right: 14px;
                             spacing: 10px;
                             Text {
+                                min-width: 0px;
+                                overflow: elide;
                                 horizontal-stretch: 1;
                                 text: "All downloads finished. SlipStream will exit in " + root.exit-countdown-seconds + "s...";
                                 font-size: 12.5px;
@@ -1880,9 +1962,39 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             PrimaryButton {
+                                y: (parent.height - self.height) / 2;
                                 label: "Cancel Exit";
                                 btn-height: 26px;
                                 clicked => { root.cancel-exit-countdown-clicked(); }
+                            }
+                        }
+                    }
+
+                    if root.missing-completed-count > 0 : Rectangle {
+                        height: 36px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 10px;
+                            Text {
+                                min-width: 0px;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                text: root.missing-completed-count == 1
+                                    ? "1 completed download is missing from disk."
+                                    : root.missing-completed-count + " completed downloads are missing from disk.";
+                                font-size: 12px;
+                                color: Theme.text-2;
+                                vertical-alignment: center;
+                            }
+                            GhostButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "Remove Missing (" + root.missing-completed-count + ")";
+                                btn-height: 26px;
+                                clicked => { root.remove-missing-completed-clicked(); }
                             }
                         }
                     }
@@ -2198,7 +2310,7 @@ export component MainWindow inherits Window {
                                                     horizontal-stretch: 1;
                                                     text: c.filename;
                                                     font-size: 12.5px;
-                                                    font-weight: 550;
+                                                    font-weight: 500;
                                                     color: Theme.text-1;
                                                     overflow: elide;
                                                     vertical-alignment: center;
@@ -2264,6 +2376,7 @@ export component MainWindow inherits Window {
                                     y: 6px;
                                     width: parent.width - 20px;
                                     height: self.preferred-height;
+                                    compact: (root.width - 228px - (root.inspector-collapsed ? 0px : 360px)) < 600px;
                                     transfer: root.inspector;
                                     selected-count: root.selected-count;
                                     category-options: root.category-options;
@@ -2392,30 +2505,39 @@ export component MainWindow inherits Window {
                                                         value: root.inspector.ratio-text + " • " + root.inspector.pieces-text;
                                                     }
                                                 }
-                                                if !root.inspector.is-torrent && !root.inspector.is-completed : HorizontalLayout {
+                                                if !root.inspector.is-torrent && !root.inspector.is-completed : VerticalLayout {
                                                     spacing: 6px;
-                                                    alignment: start;
-                                                    GhostButton {
-                                                        label: "- Conn";
-                                                        btn-height: 26px;
-                                                        enabled: root.inspector.connections-count > 1;
-                                                        clicked => { root.inspector-change-connections(root.inspector.id, -1); }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        GhostButton {
+                                                            horizontal-stretch: 1;
+                                                            label: "- Conn";
+                                                            btn-height: 26px;
+                                                            enabled: root.inspector.connections-count > 1;
+                                                            clicked => { root.inspector-change-connections(root.inspector.id, -1); }
+                                                        }
+                                                        GhostButton {
+                                                            horizontal-stretch: 1;
+                                                            label: "+ Conn";
+                                                            btn-height: 26px;
+                                                            enabled: root.inspector.connections-count < 32;
+                                                            clicked => { root.inspector-change-connections(root.inspector.id, 1); }
+                                                        }
                                                     }
-                                                    GhostButton {
-                                                        label: "+ Conn";
-                                                        btn-height: 26px;
-                                                        enabled: root.inspector.connections-count < 32;
-                                                        clicked => { root.inspector-change-connections(root.inspector.id, 1); }
-                                                    }
-                                                    if root.inspector.can-preview : GhostButton {
-                                                        label: "Preview";
-                                                        btn-height: 26px;
-                                                        clicked => { root.inspector-preview-transfer(root.inspector.id); }
-                                                    }
-                                                    if root.inspector.can-export-sspart : GhostButton {
-                                                        label: "Export .sspart";
-                                                        btn-height: 26px;
-                                                        clicked => { root.inspector-export-sspart(root.inspector.id); }
+                                                    if root.inspector.can-preview || root.inspector.can-export-sspart : HorizontalLayout {
+                                                        spacing: 6px;
+                                                        if root.inspector.can-preview : GhostButton {
+                                                            horizontal-stretch: 1;
+                                                            label: "Preview";
+                                                            btn-height: 26px;
+                                                            clicked => { root.inspector-preview-transfer(root.inspector.id); }
+                                                        }
+                                                        if root.inspector.can-export-sspart : GhostButton {
+                                                            horizontal-stretch: 1;
+                                                            label: "Export .sspart";
+                                                            btn-height: 26px;
+                                                            clicked => { root.inspector-export-sspart(root.inspector.id); }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2431,26 +2553,32 @@ export component MainWindow inherits Window {
                                                 spacing: 6px;
                                                 HorizontalLayout {
                                                     spacing: 6px;
-                                                    alignment: start;
                                                     GhostButton {
+                                                        horizontal-stretch: 1;
                                                         label: "Recheck";
                                                         btn-height: 28px;
                                                         enabled: !root.torrent-action-pending;
                                                         clicked => { root.force-recheck-torrent(root.inspector.id); }
                                                     }
                                                     GhostButton {
+                                                        horizontal-stretch: 1;
                                                         label: "Move Folder";
                                                         btn-height: 28px;
                                                         enabled: !root.torrent-action-pending;
                                                         clicked => { root.move-torrent-storage(root.inspector.id); }
                                                     }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
                                                     GhostButton {
+                                                        horizontal-stretch: 1;
                                                         label: "Reannounce";
                                                         btn-height: 28px;
                                                         enabled: !root.torrent-action-pending;
                                                         clicked => { root.reannounce-torrent(root.inspector.id); }
                                                     }
                                                     GhostButton {
+                                                        horizontal-stretch: 1;
                                                         label: "Save .torrent";
                                                         btn-height: 28px;
                                                         enabled: !root.torrent-action-pending;
@@ -2631,24 +2759,26 @@ export component MainWindow inherits Window {
                                             edited(text) => { root.torrent-file-filter-changed(text); }
                                         }
                                     }
-                                    if root.inspector.is-torrent : HorizontalLayout {
+                                    if root.inspector.is-torrent : VerticalLayout {
                                         spacing: 6px;
                                         StyledLineEdit {
-                                            horizontal-stretch: 1;
                                             text <=> root.torrent-rename-old;
                                             placeholder: "Current relative path";
                                         }
-                                        StyledLineEdit {
-                                            horizontal-stretch: 1;
-                                            text <=> root.torrent-rename-new;
-                                            placeholder: "New relative path";
-                                            accepted => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
-                                        }
-                                        GhostButton {
-                                            label: "Rename";
-                                            btn-height: 28px;
-                                            enabled: root.torrent-rename-old != "" && root.torrent-rename-new != "";
-                                            clicked => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            StyledLineEdit {
+                                                horizontal-stretch: 1;
+                                                text <=> root.torrent-rename-new;
+                                                placeholder: "New relative path";
+                                                accepted => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
+                                            }
+                                            GhostButton {
+                                                label: "Rename";
+                                                btn-height: 31px;
+                                                enabled: root.torrent-rename-old != "" && root.torrent-rename-new != "";
+                                                clicked => { root.torrent-rename-entry(root.inspector.id, root.torrent-rename-old, root.torrent-rename-new); }
+                                            }
                                         }
                                     }
                                     if root.inspector.torrent-files.length == 0 : Text {
@@ -3385,14 +3515,18 @@ export component MainWindow inherits Window {
                     background: Theme.modal-backdrop;
                     TouchArea {}
                     Rectangle {
-                        width: 436px;
-                        height: remove-content.preferred-height;
+                        width: Math.min(470px, parent.width - 32px);
+                        height: Math.min(remove-content.preferred-height, parent.height - 24px);
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         border-radius: Theme.radius-lg;
                         background: Theme.bg-elevated;
                         border-width: 1px;
                         border-color: Theme.border-strong;
+                        clip: true;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.popover-shadow;
                         remove-content := VerticalLayout {
                             padding: 16px;
                             spacing: 12px;
