@@ -513,12 +513,15 @@ fn open_registered(
     Ok(file)
 }
 
+pub(crate) type PayloadDeleter<'a> = &'a mut dyn FnMut(&Path) -> io::Result<()>;
+
 // A missing file is already clean. An existing unrecognized file is reported to the caller.
 pub(crate) fn remove_owned_payload(
     path: &Path,
     relative: &Path,
     index: usize,
     files: &PayloadFiles,
+    mut custom_deleter: Option<PayloadDeleter<'_>>,
 ) -> Result<bool, TorrentError> {
     let observed = match open_regular_file(path) {
         Ok(file) => file,
@@ -538,15 +541,35 @@ pub(crate) fn remove_owned_payload(
         return Ok(false);
     }
     let key = path_key(path)?;
-    #[cfg(windows)]
-    delete_object(&observed)?;
-    #[cfg(unix)]
-    {
-        let current = open_regular_file(path)?;
+    if let Some(deleter) = custom_deleter.as_mut() {
+        // Release the handle before invoking a custom deleter (such as OS Recycle Bin)
+        // so external shell file operations do not hit a sharing violation.
+        drop(observed);
+        let current = match open_regular_file(path) {
+            Ok(file) => file,
+            Err(TorrentError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                files.lock().files.remove(&key);
+                return Ok(true);
+            }
+            Err(TorrentError::InvalidState(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         if payload_identity(&current)? != identity {
             return Ok(false);
         }
-        fs::remove_file(path)?;
+        drop(current);
+        deleter(path)?;
+    } else {
+        #[cfg(windows)]
+        delete_object(&observed)?;
+        #[cfg(unix)]
+        {
+            let current = open_regular_file(path)?;
+            if payload_identity(&current)? != identity {
+                return Ok(false);
+            }
+            fs::remove_file(path)?;
+        }
     }
     files.lock().files.remove(&key);
     Ok(true)

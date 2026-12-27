@@ -193,7 +193,11 @@ impl MediaJob {
         let snapshot = TransferSnapshot {
             id: Uuid::new_v4().to_string(),
             kind: TransferKind::Media,
-            status: TransferStatus::Queued,
+            status: if request.start_paused {
+                TransferStatus::Paused
+            } else {
+                TransferStatus::Queued
+            },
             filename: filename.unwrap_or_else(|| "Media download".into()),
             source_url: public_media_url(&request.url),
             source_domain: url.host_str().unwrap_or_default().to_owned(),
@@ -205,6 +209,7 @@ impl MediaJob {
             upload_speed_bps: 0,
             eta_seconds: None,
             active_connections: 0,
+            max_connections: 0,
             active_peers: 0,
             protocol_label: "yt-dlp".into(),
             format_tags,

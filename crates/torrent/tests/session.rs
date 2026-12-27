@@ -151,6 +151,70 @@ async fn delete_preserves_unselected_and_preexisting_files_and_default_add_reuse
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_with_deleter_preserves_preexisting_files_and_cleans_created_dirs() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("pack-recycle");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("existing.bin"), b"existing").unwrap();
+    fs::write(output.join("skip.bin"), b"user data").unwrap();
+    let manifest = build_v1_multi_file_torrent(
+        "pack-recycle",
+        &[
+            ("existing.bin", &b"existing"[..]),
+            ("nested/owned.bin", &b"owned"[..]),
+            ("untouched.bin", &b"untouched"[..]),
+            ("skip.bin", &b"skip"[..]),
+        ],
+        PIECE as u32,
+    )
+    .unwrap();
+    let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
+    let id = manager
+        .add_torrent_bytes(
+            &manifest,
+            TorrentAddOptions {
+                start_paused: true,
+                overwrite: true,
+                selected_file_indices: Some(vec![0, 1, 2]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Deselect untouched.bin before removal; existing.bin is user-approved pre-existing.
+    manager.set_file_selected(&id, 2, false).await.unwrap();
+    assert!(output.join("nested").join("owned.bin").is_file());
+
+    let recycled = Arc::new(Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let recycled_cb = Arc::clone(&recycled);
+    let skipped = manager
+        .remove_with_deleter(
+            &id,
+            true,
+            Some(move |path: &Path| {
+                recycled_cb.lock().unwrap().push(path.to_path_buf());
+                fs::remove_file(path)
+            }),
+        )
+        .await
+        .unwrap();
+
+    let recycled_paths = recycled.lock().unwrap().clone();
+    assert_eq!(recycled_paths.len(), 1);
+    assert_eq!(recycled_paths[0], output.join("nested").join("owned.bin"));
+    // SlipStream-created empty subdirectory must be cleaned up after custom deleter runs.
+    assert!(!output.join("nested").exists());
+    // Pre-existing and unselected files must NEVER be passed to the deleter or removed.
+    assert_eq!(fs::read(output.join("existing.bin")).unwrap(), b"existing");
+    assert_eq!(fs::read(output.join("skip.bin")).unwrap(), b"user data");
+    assert!(output.join("untouched.bin").is_file());
+    assert!(skipped.contains(&output.join("existing.bin")));
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overwrite_refuses_hard_links_for_normal_and_archive_payloads() {
     let dir = tempdir().unwrap();
     let elsewhere = tempdir().unwrap();

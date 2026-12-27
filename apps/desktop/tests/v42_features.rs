@@ -69,6 +69,7 @@ fn sample_snapshot(save_dir: &Path, filename: &str, status: TransferStatus) -> T
         upload_speed_bps: 0,
         eta_seconds: None,
         active_connections: 4,
+        max_connections: 8,
         active_peers: 0,
         protocol_label: "HTTPS".into(),
         format_tags: vec![],
@@ -233,6 +234,10 @@ async fn daemon_diagnostics_returns_all_health_checks() {
         dir.path().to_path_buf(),
         ui,
         DaemonOptions {
+            pipe_name: Some(format!(
+                r"\\.\pipe\slipstream-v42-diag-{}",
+                std::process::id()
+            )),
             allow_loopback: true,
             ..DaemonOptions::default()
         },
@@ -270,4 +275,293 @@ fn slint_ui_v410_bug_regressions_and_v420_versions() {
     // v4.2.0 version labels
     assert!(dialogs.contains("in property <string> about-version: \"4.2.0\";"));
     assert!(main_win.contains("in property <string> version-label: \"4.2.0\";"));
+}
+
+#[test]
+fn is_completed_file_missing_handles_http_multifile_torrent_and_media_playlist() {
+    let dir = tempdir().unwrap();
+
+    // 1. Single-file HTTP: present vs genuinely missing.
+    fs::write(dir.path().join("single.bin"), b"data").unwrap();
+    let http_present = sample_snapshot(dir.path(), "single.bin", TransferStatus::Completed);
+    assert!(!AppState::is_completed_file_missing(&http_present));
+    let http_missing = sample_snapshot(dir.path(), "gone.bin", TransferStatus::Completed);
+    assert!(AppState::is_completed_file_missing(&http_missing));
+
+    // 2. Multi-file torrent: effective_torrent_dir already appended `<torrent_name>` to `save_dir`.
+    let torrent_dir = dir.path().join("MyPack");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    fs::write(torrent_dir.join("track01.flac"), b"audio").unwrap();
+    let mut torrent_snap = sample_snapshot(&torrent_dir, "MyPack", TransferStatus::Completed);
+    torrent_snap.kind = TransferKind::Torrent;
+    assert!(!AppState::is_completed_file_missing(&torrent_snap));
+
+    // Deleting the torrent's files (empty dir or removed dir) marks it missing.
+    fs::remove_file(torrent_dir.join("track01.flac")).unwrap();
+    assert!(AppState::is_completed_file_missing(&torrent_snap));
+    fs::remove_dir(&torrent_dir).unwrap();
+    assert!(AppState::is_completed_file_missing(&torrent_snap));
+
+    // 3. Multi-file media playlist: filename is `"<title> (N files)"`, files live in `save_dir`.
+    let playlist_dir = dir.path().join("PlaylistOut");
+    fs::create_dir_all(&playlist_dir).unwrap();
+    fs::write(playlist_dir.join("01 - Intro.mp4"), b"video1").unwrap();
+    fs::write(playlist_dir.join("02 - Part2.mp4"), b"video2").unwrap();
+    let mut media_snap =
+        sample_snapshot(&playlist_dir, "Course (2 files)", TransferStatus::Completed);
+    media_snap.kind = TransferKind::Media;
+    media_snap.playlist_total = Some(2);
+    assert!(!AppState::is_completed_file_missing(&media_snap));
+
+    // Removing all outputs marks the playlist missing.
+    fs::remove_file(playlist_dir.join("01 - Intro.mp4")).unwrap();
+    fs::remove_file(playlist_dir.join("02 - Part2.mp4")).unwrap();
+    assert!(AppState::is_completed_file_missing(&media_snap));
+}
+
+#[tokio::test]
+async fn sspart_export_import_resumes_from_partial_offset_without_redownloading_prefix() {
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    let total_len = payload.len() as u64;
+    let prefix_len: u64 = 32 * 1024;
+    let etag = "\"sspart-test-etag-v1\"";
+
+    let requested_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let ranges_clone = Arc::clone(&requested_ranges);
+    let payload_clone = Arc::new(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let ranges = Arc::clone(&ranges_clone);
+            let data = Arc::clone(&payload_clone);
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let Ok(n) = socket.read(&mut req_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let mut range_header = None;
+                let mut is_head = false;
+                for (idx, line) in req.lines().enumerate() {
+                    if idx == 0 && line.starts_with("HEAD ") {
+                        is_head = true;
+                    }
+                    if let Some(val) = line
+                        .strip_prefix("Range: ")
+                        .or_else(|| line.strip_prefix("range: "))
+                    {
+                        range_header = Some(val.trim().to_owned());
+                    }
+                }
+                if is_head {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if let Some(rh) = range_header {
+                    if let Some(spec) = rh.strip_prefix("bytes=") {
+                        if let Some((s, e)) = spec.split_once('-') {
+                            let start: u64 = s.parse().unwrap_or(0);
+                            let end: u64 = if e.is_empty() {
+                                data.len() as u64 - 1
+                            } else {
+                                e.parse().unwrap_or(data.len() as u64 - 1)
+                            };
+                            ranges.lock().unwrap().push((start, end));
+                            let slice = &data[start as usize..=end as usize];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                start,
+                                end,
+                                data.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.write_all(slice).await;
+                            return;
+                        }
+                    }
+                }
+                ranges.lock().unwrap().push((0, data.len() as u64 - 1));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&data).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let export_dir = dir.path().join("export");
+    let import_dir = dir.path().join("import");
+    fs::create_dir_all(&export_dir).unwrap();
+    fs::create_dir_all(&import_dir).unwrap();
+
+    // Create a partial `.part` file containing the first 32 KiB and export it as `.sspart`.
+    let part_src = export_dir.join("resume_me.bin.part");
+    fs::write(&part_src, &payload[..prefix_len as usize]).unwrap();
+    let mut snap = sample_snapshot(&export_dir, "resume_me.bin", TransferStatus::Paused);
+    snap.source_url = format!("http://{addr}/resume_me.bin");
+    snap.total_bytes = Some(total_len);
+    snap.downloaded_bytes = prefix_len;
+    let sspart_path = dir.path().join("resume_me.sspart");
+    slipstream_desktop_lib::transfer_backup::export_sspart_package_with_validators(
+        &snap,
+        &part_src,
+        &sspart_path,
+        None,
+        Some(etag.to_owned()),
+        None,
+    )
+    .unwrap();
+
+    let ui = Arc::new(TestUi {
+        exit_countdowns: AtomicUsize::new(0),
+    });
+    let state = AppState::start(
+        dir.path().join("app-data"),
+        ui,
+        DaemonOptions {
+            pipe_name: Some(format!(
+                r"\\.\pipe\slipstream-v42-sspart-{}",
+                std::process::id()
+            )),
+            allow_loopback: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let new_id = state
+        .import_transfer_sspart(&sspart_path, Some(&import_dir))
+        .await
+        .unwrap();
+
+    // No orphan `<filename>.part` should remain in `import_dir`.
+    assert!(!import_dir.join("resume_me.bin.part").exists());
+    // The engine's `.{new_id}.slipstream-part` should exist and snapshot should show seeded progress.
+    assert!(import_dir
+        .join(format!(".{new_id}.slipstream-part"))
+        .is_file());
+    let imported_snap = state
+        .snapshot()
+        .await
+        .transfers
+        .into_iter()
+        .find(|t| t.id == new_id)
+        .unwrap();
+    assert_eq!(imported_snap.status, TransferStatus::Paused);
+    assert_eq!(imported_snap.downloaded_bytes, prefix_len);
+    assert_eq!(imported_snap.total_bytes, Some(total_len));
+    assert!(imported_snap.resumable);
+
+    // Resume and wait for completion.
+    state.resume_transfer(&new_id).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let cur = state
+            .snapshot()
+            .await
+            .transfers
+            .into_iter()
+            .find(|t| t.id == new_id)
+            .unwrap();
+        if cur.status == TransferStatus::Completed {
+            break;
+        }
+        assert_ne!(
+            cur.status,
+            TransferStatus::Failed,
+            "transfer failed: {:?}",
+            cur.error_message
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for resume completion"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Verify byte-exact output and that the server never served bytes below `prefix_len`.
+    let output_bytes = fs::read(import_dir.join("resume_me.bin")).unwrap();
+    assert_eq!(output_bytes, payload);
+    let ranges = requested_ranges.lock().unwrap().clone();
+    assert!(!ranges.is_empty(), "expected at least one Range request");
+    for (start, _end) in &ranges {
+        assert!(
+            *start >= prefix_len,
+            "server was asked to re-download prefix byte {start} < {prefix_len}; ranges={ranges:?}"
+        );
+    }
+
+    state.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn import_download_list_backup_keeps_media_entries_paused() {
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("downloads");
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    let mut media_snap = sample_snapshot(&dl_dir, "lecture.mp4", TransferStatus::Paused);
+    media_snap.kind = TransferKind::Media;
+    media_snap.source_url = "https://media.example.org/watch?v=test123".into();
+
+    let backup_path = dir.path().join("list-backup.json");
+    export_download_list_backup(&backup_path, &[media_snap], "4.2.0").unwrap();
+
+    let ui = Arc::new(TestUi {
+        exit_countdowns: AtomicUsize::new(0),
+    });
+    let state = AppState::start(
+        dir.path().join("app-data"),
+        ui,
+        DaemonOptions {
+            pipe_name: Some(format!(
+                r"\\.\pipe\slipstream-v42-media-paused-{}",
+                std::process::id()
+            )),
+            allow_loopback: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let imported = state
+        .import_download_list_backup(&backup_path)
+        .await
+        .unwrap();
+    assert_eq!(imported, 1);
+
+    // Give a brief moment to verify no background worker transitioned it out of Paused.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let transfers = state.snapshot().await.transfers;
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].kind, TransferKind::Media);
+    assert_eq!(transfers[0].status, TransferStatus::Paused);
+
+    state.shutdown().await.unwrap();
 }

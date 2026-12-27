@@ -17,7 +17,7 @@ use crate::{
     storage::{
         is_link, open_regular_file, payload_identity, reject_existing_links, remove_owned_payload,
         validate_local_path, validate_output, validate_save_directory, FileHandleCache,
-        LiveStorageHandle, SharedBitmap, SharedPathOverrides, TorrentAccess,
+        LiveStorageHandle, PayloadDeleter, SharedBitmap, SharedPathOverrides, TorrentAccess,
     },
     trackers::{self, validated_tracker_urls},
     ConfinedStorageFactory, ParsedMagnet, PieceBitmap, TorrentError, TorrentMetadata,
@@ -1342,6 +1342,24 @@ impl TorrentManager {
 
     /// Returns existing paths that were preserved by the ownership or selection check.
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<Vec<PathBuf>, TorrentError> {
+        self.remove_with_deleter(id, delete_files, None::<fn(&Path) -> std::io::Result<()>>)
+            .await
+    }
+
+    /// Remove a torrent and, when `delete_files` is true, delete only SlipStream-owned
+    /// payload files. When `custom_deleter` is `Some`, each verified owned file path is
+    /// passed to `custom_deleter` (for example, to move it to the OS Recycle Bin) instead
+    /// of permanently unlinking it. Empty directories created by SlipStream are cleaned up
+    /// identically in both modes.
+    pub async fn remove_with_deleter<F>(
+        &self,
+        id: &str,
+        delete_files: bool,
+        mut custom_deleter: Option<F>,
+    ) -> Result<Vec<PathBuf>, TorrentError>
+    where
+        F: FnMut(&Path) -> std::io::Result<()> + Send + 'static,
+    {
         let _running = self.inner.running().await?;
         let entry = self.inner.entry(id)?;
         let _operation = entry.operation.lock().await;
@@ -1356,14 +1374,33 @@ impl TorrentManager {
         }
         let mut skipped = Vec::new();
         if delete_files {
-            let state = entry.state.lock().unwrap();
-            if let Some(metadata) = &state.metadata {
-                skipped = cleanup_deleted_files(
-                    &state.base_save_dir,
-                    metadata,
-                    state.options.selected_file_indices.as_deref(),
-                    &entry.files,
-                )?;
+            let cleanup_args = {
+                let state = entry.state.lock().unwrap();
+                state.metadata.as_ref().map(|metadata| {
+                    (
+                        state.base_save_dir.clone(),
+                        metadata.clone(),
+                        state.options.selected_file_indices.clone(),
+                        entry.files.clone(),
+                    )
+                })
+            };
+            if let Some((base_save_dir, metadata, selected, files)) = cleanup_args {
+                skipped = tokio::task::spawn_blocking(move || {
+                    cleanup_deleted_files(
+                        &base_save_dir,
+                        &metadata,
+                        selected.as_deref(),
+                        &files,
+                        custom_deleter
+                            .as_mut()
+                            .map(|f| f as &mut dyn FnMut(&Path) -> std::io::Result<()>),
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    TorrentError::Session(format!("torrent file cleanup task failed: {error}"))
+                })??;
             }
         }
         self.inner.unregister(id)?;
@@ -2666,6 +2703,7 @@ fn cleanup_deleted_files(
     metadata: &TorrentMetadata,
     selected: Option<&[usize]>,
     files: &PayloadFiles,
+    mut custom_deleter: Option<PayloadDeleter<'_>>,
 ) -> Result<Vec<PathBuf>, TorrentError> {
     let mut skipped = Vec::new();
     for (index, (file, path)) in metadata
@@ -2680,7 +2718,15 @@ fn cleanup_deleted_files(
         let deleted = if selected.is_some_and(|indices| indices.binary_search(&index).is_err()) {
             matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
         } else {
-            remove_owned_payload(path, Path::new(&file.relative_path), index, files)?
+            remove_owned_payload(
+                path,
+                Path::new(&file.relative_path),
+                index,
+                files,
+                custom_deleter
+                    .as_mut()
+                    .map(|f| &mut **f as &mut dyn FnMut(&Path) -> std::io::Result<()>),
+            )?
         };
         if !deleted {
             skipped.push(path.clone());

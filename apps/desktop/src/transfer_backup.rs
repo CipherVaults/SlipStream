@@ -33,6 +33,10 @@ pub struct SspartManifest {
     pub part_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
     pub created_at_epoch_ms: i64,
 }
 
@@ -188,6 +192,24 @@ pub fn export_sspart_package(
     output_path: &Path,
     expected_sha256: Option<String>,
 ) -> Result<SspartManifest, String> {
+    export_sspart_package_with_validators(
+        snapshot,
+        part_path,
+        output_path,
+        expected_sha256,
+        None,
+        None,
+    )
+}
+
+pub fn export_sspart_package_with_validators(
+    snapshot: &TransferSnapshot,
+    part_path: &Path,
+    output_path: &Path,
+    expected_sha256: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+) -> Result<SspartManifest, String> {
     if snapshot.kind != TransferKind::Http {
         return Err("Only unfinished HTTP transfers can be exported as .sspart packages".into());
     }
@@ -199,7 +221,12 @@ pub fn export_sspart_package(
     if !meta.file_type().is_file() {
         return Err("Transfer .part path is not a regular file".into());
     }
-    let part_size_bytes = meta.len();
+    let file_len = meta.len();
+    let part_size_bytes = if snapshot.segments.is_empty() {
+        file_len
+    } else {
+        contiguous_prefix_bytes(&snapshot.segments).min(file_len)
+    };
     if part_size_bytes > MAX_SSPART_PAYLOAD_BYTES {
         return Err("Transfer .part file exceeds maximum .sspart package size".into());
     }
@@ -212,16 +239,18 @@ pub fn export_sspart_package(
     validate_http_url(&redacted_url)
         .map_err(|e| format!("Invalid source URL for .sspart export: {e}"))?;
 
-    let part_sha256 = sha256_file(part_path)?;
+    let part_sha256 = sha256_file_prefix(part_path, part_size_bytes)?;
     let manifest = SspartManifest {
         schema_version: SSPART_SCHEMA_VERSION,
         filename: safe_name,
         source_url: redacted_url,
         total_bytes: snapshot.total_bytes,
-        downloaded_bytes: snapshot.downloaded_bytes,
+        downloaded_bytes: part_size_bytes,
         part_size_bytes,
         part_sha256,
         expected_sha256,
+        etag,
+        last_modified,
         created_at_epoch_ms: Utc::now().timestamp_millis(),
     };
     let manifest_bytes = serde_json::to_vec(&manifest)
@@ -241,7 +270,7 @@ pub fn export_sspart_package(
         writer.write_all(SSPART_MAGIC)?;
         writer.write_all(&(manifest_bytes.len() as u32).to_be_bytes())?;
         writer.write_all(&manifest_bytes)?;
-        let mut reader = BufReader::new(File::open(part_path)?);
+        let mut reader = BufReader::new(File::open(part_path)?).take(part_size_bytes);
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut copied = 0u64;
         loop {
@@ -653,10 +682,29 @@ pub fn parse_url_shortcut_text(text: &str) -> Result<String, String> {
     Err("No valid URL entry found in .url shortcut".into())
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+fn contiguous_prefix_bytes(segments: &[slipstream_protocol::SegmentSnapshot]) -> u64 {
+    let mut ordered: Vec<_> = segments.iter().collect();
+    ordered.sort_unstable_by_key(|s| s.start_byte);
+    let mut prefix = 0u64;
+    for seg in ordered {
+        if seg.start_byte != prefix {
+            break;
+        }
+        let seg_len = seg.end_byte.saturating_sub(seg.start_byte);
+        let written = seg.downloaded_bytes.min(seg_len);
+        prefix = prefix.saturating_add(written);
+        if written < seg_len {
+            break;
+        }
+    }
+    prefix
+}
+
+fn sha256_file_prefix(path: &Path, limit: u64) -> Result<String, String> {
     let mut reader = BufReader::new(
         File::open(path).map_err(|e| format!("Could not open file for hashing: {e}"))?,
-    );
+    )
+    .take(limit);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
     loop {
@@ -745,6 +793,7 @@ mod tests {
             upload_speed_bps: 0,
             eta_seconds: None,
             active_connections: 0,
+            max_connections: 8,
             active_peers: 0,
             protocol_label: "HTTPS".into(),
             format_tags: vec![],

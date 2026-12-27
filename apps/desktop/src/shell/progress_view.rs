@@ -142,7 +142,7 @@ pub fn populate_progress_window(
     );
     win.set_can_stop(can_stop(t));
     win.set_is_torrent(t.kind == TransferKind::Torrent);
-    win.set_connections_count(i32::from(t.active_connections.max(1)));
+    win.set_connections_count(i32::from(super::effective_connections_count(t)));
     win.set_can_preview(
         matches!(t.kind, TransferKind::Http | TransferKind::Media)
             && matches!(t.status, TransferStatus::Active | TransferStatus::Paused)

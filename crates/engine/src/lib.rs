@@ -578,6 +578,127 @@ impl DownloadEngine {
         Ok(id)
     }
 
+    /// Return persisted HTTP validators `(etag, last_modified)` for a transfer, if any.
+    pub fn transfer_validators(&self, id: &str) -> Option<(Option<String>, Option<String>)> {
+        let state = self.inner.lock();
+        let job = state.jobs.get(id)?;
+        Some((
+            job.record.validators.etag.clone(),
+            job.record.validators.last_modified.clone(),
+        ))
+    }
+
+    /// Import a partial HTTP transfer by attaching `part_path` as `.{new_id}.slipstream-part`
+    /// (atomic same-volume move with copy+delete fallback) and seeding SQLite segment progress
+    /// so resuming continues from `part_size_bytes` without re-downloading `0..part_size_bytes`.
+    pub async fn import_partial_http_download(
+        &self,
+        mut request: AddHttpDownloadRequest,
+        part_path: &Path,
+        part_size_bytes: u64,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    ) -> Result<String> {
+        request.start_paused = true;
+        let mut record = self.new_http_record(request, ExtendedHttpOptions::default())?;
+        {
+            let state = self.inner.lock();
+            state.open()?;
+            if !state.queues.contains_key(&record.queue_id) {
+                return Err(EngineError::NotFound(record.queue_id));
+            }
+        }
+        tokio::fs::create_dir_all(&record.save_dir).await?;
+        record.save_dir = tokio::fs::canonicalize(&record.save_dir).await?;
+        let (dest_part, _) = record.paths()?;
+
+        let src = part_path.to_path_buf();
+        let dst = dest_part.clone();
+        let total_opt = record.total;
+        let seeded_bytes = total_opt
+            .map(|total| part_size_bytes.min(total))
+            .unwrap_or(part_size_bytes);
+
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if src != dst && std::fs::rename(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst)?;
+                let file = std::fs::OpenOptions::new().write(true).open(&dst)?;
+                file.sync_all()?;
+                let _ = std::fs::remove_file(&src);
+            }
+            if let Some(total) = total_opt {
+                if seeded_bytes > 0 {
+                    let file = std::fs::OpenOptions::new().write(true).open(&dst)?;
+                    if file.metadata()?.len() < total {
+                        file.set_len(total)?;
+                    }
+                    file.sync_all()?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Io(std::io::Error::other(e)))??;
+
+        let mut segments = Segments::new();
+        if let Some(total) = total_opt {
+            if seeded_bytes > 0 && seeded_bytes <= total {
+                let mut file = tokio::fs::File::open(&dest_part).await?;
+                let boundary = output::checkpoint_boundary(&mut file, 0, seeded_bytes).await?;
+                let mut seg = storage::Segment::new(
+                    0,
+                    0,
+                    Some(total),
+                    if seeded_bytes == total {
+                        SegmentState::Completed
+                    } else {
+                        SegmentState::Paused
+                    },
+                );
+                seg.cursor = seeded_bytes;
+                seg.reserved_end = seeded_bytes;
+                seg.sample_cursor = seeded_bytes;
+                seg.durable = Some(storage::DurableProgress {
+                    latest: boundary,
+                    previous: None,
+                });
+                segments.insert(0, seg);
+                record.ranges = true;
+                record.validators = http::Validators {
+                    etag_present: etag.is_some(),
+                    etag,
+                    etag_raw: None,
+                    last_modified,
+                };
+            }
+        }
+
+        let mut state = self.inner.lock();
+        state.open()?;
+        if state.jobs.contains_key(&record.id) {
+            return Ok(record.id);
+        }
+        state
+            .database
+            .as_mut()
+            .ok_or(EngineError::Closed)?
+            .replace_segments(&record, &segments)?;
+        let id = record.id.clone();
+        let status = record.status;
+        state.jobs.insert(
+            id.clone(),
+            Job {
+                limiter: Arc::new(Limiter::new(record.speed_limit_bps)),
+                record,
+                segments,
+                connect_rtt_ms: None,
+                connection: None,
+            },
+        );
+        self.inner.status(&id, status);
+        Ok(id)
+    }
+
     /// Validate an HTTP request without registering a transfer or touching disk.
     pub fn preview_http_request(
         &self,
@@ -1895,6 +2016,7 @@ impl Job {
                 .iter()
                 .filter(|s| s.state == SegmentState::Active)
                 .count() as u16,
+            max_connections: record.max_connections,
             active_peers: 0,
             protocol_label: record.protocol.clone(),
             format_tags: Vec::new(),

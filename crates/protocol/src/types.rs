@@ -70,6 +70,10 @@ pub enum MediaPhase {
     Completed,
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferSnapshot {
     pub id: String,
@@ -86,6 +90,8 @@ pub struct TransferSnapshot {
     pub upload_speed_bps: u64,
     pub eta_seconds: Option<u64>,
     pub active_connections: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub max_connections: u8,
     pub active_peers: u32,
     pub protocol_label: String,
     pub format_tags: Vec<String>,
@@ -416,6 +422,9 @@ pub struct AddMediaDownloadRequest {
     /// Optional path to a validated Netscape `cookies.txt` file for authenticated media downloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies_file: Option<String>,
+    /// Register the media download in `Paused` state without immediately starting yt-dlp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_paused: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

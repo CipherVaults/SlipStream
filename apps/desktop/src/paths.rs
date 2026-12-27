@@ -631,6 +631,12 @@ pub(crate) fn delete_files_with_policy(
     Ok(())
 }
 
+/// Move a verified existing absolute file path to the OS Recycle Bin.
+pub(crate) fn recycle_existing_file(path: &Path) -> io::Result<()> {
+    let target = local_drive_path(path)?;
+    crate::win32::move_to_recycle_bin(&target).map_err(io::Error::other)
+}
+
 pub(crate) fn decode_sha256(expected: &str) -> io::Result<[u8; 32]> {
     let expected = expected.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {

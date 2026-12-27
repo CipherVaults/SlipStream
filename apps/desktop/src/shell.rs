@@ -1369,7 +1369,7 @@ impl DesktopModels {
             can_export_sspart: t.kind == TransferKind::Http
                 && !is_completed
                 && t.status != TransferStatus::Canceled,
-            connections_count: i32::from(t.active_connections.max(1)),
+            connections_count: i32::from(effective_connections_count(t)),
             speed_text: if t.download_speed_bps > 0 {
                 format_speed(t.download_speed_bps)
             } else {
@@ -6611,13 +6611,21 @@ impl ControllerState {
 
     fn change_transfer_connections(&mut self, id: &str, delta: i32) {
         let Some(app) = self.app.clone() else { return };
-        let current = self
+        let target = self
             .transfer(id)
-            .map(|t| i32::from(t.active_connections.max(1)))
-            .unwrap_or(1);
-        let target = (current + delta).clamp(1, 32) as u8;
+            .map(|t| compute_next_connections(t, delta))
+            .unwrap_or_else(|| (1 + delta).clamp(1, 32) as u8);
         match app.set_transfer_connections(id, target) {
             Ok(applied) => {
+                if let Some(batch) = self.last_batch.as_mut() {
+                    if let Some(t) = batch.transfers.iter_mut().find(|t| t.id == id) {
+                        t.max_connections = applied;
+                    }
+                }
+                if let Some(entry) = self.progress_windows.get_mut(id) {
+                    entry.snapshot.max_connections = applied;
+                }
+                self.refresh_views();
                 self.show_toast(format!("Connections adjusted to {applied}"), false);
             }
             Err(err) => {
@@ -8868,6 +8876,20 @@ fn with_runtime() -> Option<tokio::runtime::Handle> {
     CONTROLLER.with(|cell| cell.borrow().as_ref().map(|rc| rc.borrow().runtime.clone()))
 }
 
+pub(crate) fn effective_connections_count(t: &TransferSnapshot) -> u8 {
+    if t.max_connections > 0 {
+        t.max_connections.clamp(1, 32)
+    } else {
+        u8::try_from(t.active_connections)
+            .unwrap_or(32)
+            .clamp(1, 32)
+    }
+}
+
+pub(crate) fn compute_next_connections(t: &TransferSnapshot, delta: i32) -> u8 {
+    (i32::from(effective_connections_count(t)) + delta).clamp(1, 32) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9334,5 +9356,34 @@ mod tests {
         ));
         assert!(!should_auto_preview("magnet:?xt=urn:btih:01234567"));
         assert!(!should_auto_preview("https://example.org/movie.mp4"));
+    }
+
+    #[test]
+    fn live_connections_delta_uses_max_connections_when_ramping_or_paused() {
+        let mut transfer = demo_telemetry_batch()
+            .transfers
+            .into_iter()
+            .find(|t| t.kind == TransferKind::Http)
+            .unwrap();
+        // Ramp-up / tail: active_connections (2) < max_connections (8).
+        transfer.active_connections = 2;
+        transfer.max_connections = 8;
+        assert_eq!(effective_connections_count(&transfer), 8);
+        assert_eq!(compute_next_connections(&transfer, 1), 9);
+        assert_eq!(compute_next_connections(&transfer, -1), 7);
+
+        // Paused: active_connections == 0, max_connections == 8.
+        transfer.status = TransferStatus::Paused;
+        transfer.active_connections = 0;
+        transfer.max_connections = 8;
+        assert_eq!(effective_connections_count(&transfer), 8);
+        assert_eq!(compute_next_connections(&transfer, 1), 9);
+        assert_eq!(compute_next_connections(&transfer, -1), 7);
+
+        // Clamping at boundaries 1..=32.
+        transfer.max_connections = 1;
+        assert_eq!(compute_next_connections(&transfer, -1), 1);
+        transfer.max_connections = 32;
+        assert_eq!(compute_next_connections(&transfer, 1), 32);
     }
 }

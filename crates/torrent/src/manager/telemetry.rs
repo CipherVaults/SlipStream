@@ -295,6 +295,7 @@ impl Entry {
             upload_speed_bps,
             eta_seconds,
             active_connections: u16::try_from(active_peers).unwrap_or(u16::MAX),
+            max_connections: 0,
             active_peers,
             protocol_label: "BitTorrent".into(),
             format_tags,

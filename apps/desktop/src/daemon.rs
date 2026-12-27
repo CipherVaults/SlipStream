@@ -2945,10 +2945,11 @@ impl AppState {
             validate_playlist_items(items).map_err(message)?;
         }
         let explicit_entries = request.selected_entries.take();
-        let playlist = explicit_entries.is_some()
-            || request.download_playlist
-            || request.playlist_items.is_some()
-            || is_pure_playlist_url(&url);
+        let playlist = !request.start_paused
+            && (explicit_entries.is_some()
+                || request.download_playlist
+                || request.playlist_items.is_some()
+                || is_pure_playlist_url(&url));
         let key = ProbeKey::new(url.as_str(), playlist, &request.headers)?;
         let selection = if playlist {
             Some(
@@ -2977,6 +2978,7 @@ impl AppState {
             self.open_progress_if_enabled(&id, &settings);
             return Ok(id);
         }
+        let start_paused = request.start_paused;
         let job =
             Arc::new(MediaJob::new(request, directory, None)?.with_store(self.media_store.clone()));
         let id = job.snapshot().id;
@@ -2984,16 +2986,18 @@ impl AppState {
             .insert([job.record()], None)
             .map_err(message)?;
         self.media.write().unwrap().insert(id.clone(), job.clone());
-        if let Err(error) = self.start_media_job(&job, None).await {
-            self.media_store
-                .remove(std::slice::from_ref(&id), None)
-                .map_err(message)?;
-            self.media.write().unwrap().remove(&id);
-            self.log_event("error", "media", format!("Download failed to start ({id})"));
-            return Err(error);
+        if !start_paused {
+            if let Err(error) = self.start_media_job(&job, None).await {
+                self.media_store
+                    .remove(std::slice::from_ref(&id), None)
+                    .map_err(message)?;
+                self.media.write().unwrap().remove(&id);
+                self.log_event("error", "media", format!("Download failed to start ({id})"));
+                return Err(error);
+            }
+            self.open_progress_if_enabled(&id, &settings);
         }
         self.log_event("info", "media", format!("Download added ({id})"));
-        self.open_progress_if_enabled(&id, &settings);
         Ok(id)
     }
 
@@ -3954,40 +3958,27 @@ impl AppState {
             }
             self.remove_media_job(id, snapshot.playlist_id.as_deref())?;
         } else {
-            let recycle_info = if remove_files && !permanent {
-                let torrent = self.torrent.read().await;
-                let snap = torrent.manager.snapshot(id).ok();
-                let files = torrent.manager.list_files(id).ok();
-                snap.zip(files).map(|(s, f)| {
-                    let paths: Vec<String> = f
-                        .into_iter()
-                        .filter(|entry| entry.selected)
-                        .map(|entry| entry.relative_path)
-                        .collect();
-                    (PathBuf::from(s.save_dir), paths)
-                })
-            } else {
-                None
-            };
-            let manager_delete = remove_files && permanent;
-            let skipped = self
-                .torrent
-                .read()
-                .await
-                .manager
-                .remove(id, manager_delete)
-                .await
-                .map_err(message)?;
-            if let Some((save_dir, paths)) = recycle_info {
-                if !paths.is_empty() {
-                    tokio::task::spawn_blocking(move || {
-                        delete_files_with_policy(&save_dir, &paths, false)
-                    })
+            let skipped = if remove_files && !permanent {
+                self.torrent
+                    .read()
+                    .await
+                    .manager
+                    .remove_with_deleter(
+                        id,
+                        true,
+                        Some(|path: &Path| crate::paths::recycle_existing_file(path)),
+                    )
                     .await
                     .map_err(message)?
-                    .map_err(message)?;
-                }
-            }
+            } else {
+                self.torrent
+                    .read()
+                    .await
+                    .manager
+                    .remove(id, remove_files)
+                    .await
+                    .map_err(message)?
+            };
             if !skipped.is_empty() {
                 self.log_event(
                     "info",
@@ -4090,22 +4081,112 @@ impl AppState {
         if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
             return false;
         }
-        let Ok(path) =
-            slipstream_protocol::safe_join_under(Path::new(&snapshot.save_dir), &snapshot.filename)
-        else {
+        let save_dir = Path::new(&snapshot.save_dir);
+        match snapshot.kind {
+            TransferKind::Http => {
+                let Ok(path) = slipstream_protocol::safe_join_under(save_dir, &snapshot.filename)
+                else {
+                    return false;
+                };
+                !path.exists()
+            }
+            TransferKind::Torrent => {
+                if slipstream_protocol::safe_join_under(save_dir, &snapshot.filename)
+                    .is_ok_and(|p| p.exists())
+                {
+                    return false;
+                }
+                // For multi-file torrents, `effective_torrent_dir` already appends `<torrent_name>`
+                // to `save_dir`, so `save_dir` itself is the torrent directory.
+                let dir_matches_torrent = save_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|dir_name| {
+                        let sanitized = slipstream_protocol::sanitize_filename(&snapshot.filename)
+                            .unwrap_or_else(|_| snapshot.filename.clone());
+                        dir_name.eq_ignore_ascii_case(&snapshot.filename)
+                            || dir_name.eq_ignore_ascii_case(&sanitized)
+                    });
+                if dir_matches_torrent {
+                    return !(save_dir.is_dir()
+                        && std::fs::read_dir(save_dir)
+                            .ok()
+                            .and_then(|mut it| it.next())
+                            .is_some());
+                }
+                true
+            }
+            TransferKind::Media => {
+                if slipstream_protocol::safe_join_under(save_dir, &snapshot.filename)
+                    .is_ok_and(|p| p.exists())
+                {
+                    return false;
+                }
+                // Multi-file media playlists set `snapshot.filename` to a display label such as
+                // `"<title> (N files)"`, not a single file path.
+                let is_multi_output_label = snapshot.filename.ends_with(" files)")
+                    || snapshot.playlist_total.is_some_and(|total| total > 1);
+                if is_multi_output_label {
+                    return !(save_dir.is_dir()
+                        && std::fs::read_dir(save_dir)
+                            .ok()
+                            .and_then(|mut it| it.next())
+                            .is_some());
+                }
+                true
+            }
+        }
+    }
+
+    pub async fn is_transfer_completed_file_missing(&self, snapshot: &TransferSnapshot) -> bool {
+        if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
             return false;
-        };
-        !path.exists()
+        }
+        let save_dir = Path::new(&snapshot.save_dir);
+        match snapshot.kind {
+            TransferKind::Http => Self::is_completed_file_missing(snapshot),
+            TransferKind::Torrent => {
+                let files = self
+                    .torrent
+                    .read()
+                    .await
+                    .manager
+                    .list_files(&snapshot.id)
+                    .ok();
+                if let Some(files) = files {
+                    let selected: Vec<_> = files.into_iter().filter(|f| f.selected).collect();
+                    if !selected.is_empty() {
+                        return !selected.iter().any(|entry| {
+                            slipstream_protocol::safe_join_under(save_dir, &entry.relative_path)
+                                .is_ok_and(|p| p.exists())
+                        });
+                    }
+                }
+                Self::is_completed_file_missing(snapshot)
+            }
+            TransferKind::Media => {
+                if let Some(job) = self.media_job(&snapshot.id) {
+                    let outputs = job.outputs();
+                    if !outputs.is_empty() {
+                        return !outputs.iter().any(|rel| {
+                            slipstream_protocol::safe_join_under(save_dir, rel)
+                                .is_ok_and(|p| p.exists())
+                        });
+                    }
+                }
+                Self::is_completed_file_missing(snapshot)
+            }
+        }
     }
 
     pub async fn remove_missing_completed(&self) -> usize {
         let batch = self.snapshot().await;
-        let missing_ids: Vec<String> = batch
-            .transfers
-            .iter()
-            .filter(|t| Self::is_completed_file_missing(t))
-            .map(|t| t.id.clone())
-            .collect();
+        let mut missing_ids = Vec::new();
+        for t in &batch.transfers {
+            if self.is_transfer_completed_file_missing(t).await {
+                missing_ids.push(t.id.clone());
+            }
+        }
         let mut removed = 0usize;
         for id in &missing_ids {
             if self
@@ -4127,6 +4208,7 @@ impl AppState {
         let Some(snapshot) = self.http_snapshot(id) else {
             return Err("Transfer not found or not an HTTP download".into());
         };
+        let (etag, last_modified) = self.engine.transfer_validators(id).unwrap_or((None, None));
         let part_path = slipstream_protocol::safe_join_under(
             Path::new(&snapshot.save_dir),
             &format!(".{id}.slipstream-part"),
@@ -4134,7 +4216,14 @@ impl AppState {
         .map_err(message)?;
         let out = output_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            crate::transfer_backup::export_sspart_package(&snapshot, &part_path, &out, None)
+            crate::transfer_backup::export_sspart_package_with_validators(
+                &snapshot,
+                &part_path,
+                &out,
+                None,
+                etag,
+                last_modified,
+            )
         })
         .await
         .map_err(message)?
@@ -4155,16 +4244,34 @@ impl AppState {
         })
         .await
         .map_err(message)??;
-        self.add_http_download(AddHttpDownloadRequest {
-            url: imported.manifest.source_url,
-            filename: Some(imported.manifest.filename),
+        let part_path = imported.part_path;
+        let manifest = imported.manifest;
+        let request = AddHttpDownloadRequest {
+            url: manifest.source_url,
+            filename: Some(manifest.filename),
             save_dir: Some(save_dir.to_string_lossy().into_owned()),
-            expected_sha256: imported.manifest.expected_sha256,
-            expected_size_bytes: imported.manifest.total_bytes,
+            expected_sha256: manifest.expected_sha256,
+            expected_size_bytes: manifest.total_bytes,
             start_paused: true,
             ..AddHttpDownloadRequest::default()
-        })
-        .await
+        };
+        match self
+            .engine
+            .import_partial_http_download(
+                request,
+                &part_path,
+                manifest.part_size_bytes,
+                manifest.etag,
+                manifest.last_modified,
+            )
+            .await
+        {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                Err(message(err))
+            }
+        }
     }
 
     pub async fn export_download_list_backup(&self, path: &Path) -> Result<usize> {
@@ -4214,6 +4321,7 @@ impl AppState {
                         url: entry.source_url,
                         filename: Some(entry.filename),
                         save_dir: Some(entry.save_dir),
+                        start_paused: true,
                         ..AddMediaDownloadRequest::default()
                     })
                     .await
