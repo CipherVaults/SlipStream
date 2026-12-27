@@ -312,7 +312,10 @@ async fn fast_probe_and_single_video_download_reuse_matching_probe() {
             .unwrap()
             .join("02 - Transport Stream.webm")]
     );
-    assert_eq!(fs::read(&result[0]).unwrap(), b"single playlist item");
+    assert_eq!(
+        fs::read(&result[0]).unwrap(),
+        b"\x1A\x45\xDF\xA3single playlist item"
+    );
 }
 
 fn sha256(path: &Path) -> String {

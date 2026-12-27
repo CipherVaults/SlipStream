@@ -168,6 +168,9 @@ pub(crate) fn parse_dash_manifest_with_loopback(
         let effective_period_base = period_base.as_ref().unwrap_or(effective_mpd_base);
 
         for adaptation in period.children_named("AdaptationSet") {
+            if is_trickplay_adaptation_set(adaptation) {
+                continue;
+            }
             let adaptation_id = adaptation.attr("id").map(str::to_owned);
             let adaptation_content_type = adaptation.attr("contentType").map(str::to_owned);
             let adaptation_mime = adaptation.attr("mimeType").map(str::to_owned);
@@ -561,6 +564,84 @@ fn validate_dash_url(raw: &str, allow_loopback: bool) -> Result<Url, MediaError>
         _ => {}
     }
     Ok(url)
+}
+
+fn is_trickplay_adaptation_set(adaptation: &XmlElement) -> bool {
+    if adaptation.attr("maxPlayoutRate").is_some() {
+        return true;
+    }
+    for prop_name in ["EssentialProperty", "SupplementalProperty"] {
+        for prop in adaptation.children_named(prop_name) {
+            if prop
+                .attr("schemeIdUri")
+                .is_some_and(|uri| uri.to_ascii_lowercase().contains("trickmode"))
+            {
+                return true;
+            }
+        }
+    }
+    for role in adaptation.children_named("Role") {
+        if role.attr("value").is_some_and(|val| {
+            let lower = val.to_ascii_lowercase();
+            lower == "trick" || lower == "trickmode"
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Downloads a parsed [`DashRepresentation`] whose segments are listed via
+/// `SegmentList` using the resilient segmented downloader (bounded 404/410
+/// fault budget, 0-byte/HTML retry, progress-bounded URL refresh, and final
+/// container validation).
+pub async fn download_dash_representation<Refresh, RefreshFut>(
+    representation: &DashRepresentation,
+    output_path: &std::path::Path,
+    headers: &HashMap<String, String>,
+    mut refresh_segments: Refresh,
+) -> Result<crate::hls::SegmentedDownloadReport, MediaError>
+where
+    Refresh: FnMut(usize) -> RefreshFut,
+    RefreshFut: std::future::Future<Output = Result<Option<Vec<String>>, MediaError>>,
+{
+    download_dash_representation_with_loopback(
+        representation,
+        output_path,
+        headers,
+        &mut refresh_segments,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn download_dash_representation_with_loopback<Refresh, RefreshFut>(
+    representation: &DashRepresentation,
+    output_path: &std::path::Path,
+    headers: &HashMap<String, String>,
+    refresh_segments: &mut Refresh,
+    allow_loopback: bool,
+) -> Result<crate::hls::SegmentedDownloadReport, MediaError>
+where
+    Refresh: FnMut(usize) -> RefreshFut,
+    RefreshFut: std::future::Future<Output = Result<Option<Vec<String>>, MediaError>>,
+{
+    let Some(list) = representation.segment_list.as_ref() else {
+        return Err(MediaError::argument(
+            "DASH representation",
+            "representation does not contain a SegmentList",
+        ));
+    };
+    let mut urls = list.segment_urls.clone();
+    crate::hls::download_segments_resilient_with_loopback(
+        list.initialization_url.clone(),
+        &mut urls,
+        output_path,
+        headers,
+        refresh_segments,
+        allow_loopback,
+    )
+    .await
 }
 
 fn resolve_child_base_url(
@@ -1401,5 +1482,29 @@ mod tests {
         assert_eq!(probe.formats[0].height, Some(720));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn skips_dash_trickplay_adaptation_sets() {
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT60S">
+  <Period id="0">
+    <AdaptationSet id="trick1" contentType="video" mimeType="video/mp4">
+      <EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1" />
+      <Representation id="trick-720" codecs="avc1.64001f" width="1280" height="720" bandwidth="500000" />
+    </AdaptationSet>
+    <AdaptationSet id="trick2" contentType="video" mimeType="video/mp4">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="trick" />
+      <Representation id="trick-role" codecs="avc1.64001f" width="640" height="360" bandwidth="200000" />
+    </AdaptationSet>
+    <AdaptationSet id="main" contentType="video" mimeType="video/mp4">
+      <Representation id="main-1080" codecs="avc1.640028" width="1920" height="1080" bandwidth="5000000" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let manifest =
+            parse_dash_manifest(mpd.as_bytes(), "https://cdn.example.com/video.mpd").unwrap();
+        assert_eq!(manifest.representations.len(), 1);
+        assert_eq!(manifest.representations[0].id, "main-1080");
     }
 }

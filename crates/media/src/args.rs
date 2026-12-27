@@ -52,6 +52,7 @@ const YTDLP_FLAGS: &[&str] = &[
     "--split-chapters",
     "--embed-thumbnail",
     "--download-sections",
+    "--no-cookies",
     "--",
 ];
 const PRIVILEGED_YTDLP_FLAGS: &[&str] = &["--proxy", "--cookies-from-browser", "--cookies"];
@@ -356,6 +357,33 @@ pub(crate) fn is_http_403_error(error: &MediaError) -> bool {
                     })
                 })
             })
+    )
+}
+
+/// Returns `true` when `yt-dlp` stderr indicates a YouTube cookie / session
+/// reload error (e.g. `"The page needs to be reloaded"`) that often resolves
+/// when retried once without browser cookies.
+pub fn is_youtube_cookie_reload_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase().replace('’', "'");
+    [
+        "page needs to be reloaded",
+        "reload the page",
+        "cookies are no longer valid",
+        "youtube cookies are no longer valid",
+        "session has expired",
+        "account has been logged out",
+        "sign in to confirm your age",
+        "sign in to confirm you're not a bot",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn is_youtube_cookie_reload_error(error: &MediaError) -> bool {
+    matches!(
+        error,
+        MediaError::ToolFailed { tool: "yt-dlp", stderr, .. }
+            if is_youtube_cookie_reload_stderr(stderr)
     )
 }
 
@@ -691,6 +719,32 @@ impl BuildYtDlpArgs {
         let validated = crate::cookiefile::validate_netscape_cookie_file(path)?;
         self.privileged_option("--cookies", validated.path());
         Ok(self)
+    }
+
+    /// Returns a copy of these arguments with all `--cookies` and
+    /// `--cookies-from-browser` flags stripped and `--no-cookies` appended.
+    pub fn without_cookies(&self) -> Self {
+        let mut stripped = Vec::with_capacity(self.args.len() + 1);
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--cookies-from-browser" || arg == "--cookies" {
+                let _ = iter.next();
+                continue;
+            }
+            if arg == "--no-cookies" {
+                continue;
+            }
+            stripped.push(arg.clone());
+        }
+        let mut out = Self { args: stripped };
+        out.flag("--no-cookies");
+        out
+    }
+
+    pub fn has_cookie_args(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| arg == "--cookies-from-browser" || arg == "--cookies")
     }
 
     pub fn sponsorblock_remove(mut self, categories: &[String]) -> Result<Self, MediaError> {
@@ -1631,5 +1685,32 @@ mod tests {
                 "should inject default UA for {other_url}"
             );
         }
+    }
+
+    #[test]
+    fn without_cookies_strips_cookie_args_and_classifies_youtube_reload_errors() {
+        let builder = BuildYtDlpArgs::probe(false)
+            .cookies_from_browser("chrome")
+            .unwrap();
+        assert!(builder.has_cookie_args());
+        let stripped = builder.without_cookies();
+        assert!(!stripped.has_cookie_args());
+        let args = stripped
+            .build("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .unwrap();
+        assert!(!args.iter().any(|a| a == "--cookies-from-browser"));
+        assert!(!args.iter().any(|a| a == "chrome"));
+        assert!(args.iter().any(|a| a == "--no-cookies"));
+
+        for stderr in [
+            "ERROR: [youtube] abc: The page needs to be reloaded.",
+            "ERROR: [youtube] abc: Sign in to confirm you’re not a bot",
+            "ERROR: YouTube cookies are no longer valid",
+        ] {
+            assert!(is_youtube_cookie_reload_stderr(stderr), "{stderr}");
+        }
+        assert!(!is_youtube_cookie_reload_stderr(
+            "ERROR: HTTP Error 404: Not Found"
+        ));
     }
 }

@@ -536,7 +536,11 @@ impl StreamDownloader {
             ));
         }
 
-        for attempt in 0..2 {
+        let mut refresh_tracker = crate::hls::ProgressBoundedRefresh::new(
+            committed_checkpoint_bytes(checkpoint_dir).await,
+        );
+
+        loop {
             let mode = self.inspect(&source).await;
             let result = match mode {
                 Ok(ResponseMode::Ranges(repr)) => {
@@ -574,7 +578,11 @@ impl StreamDownloader {
                 Err(error) => Err(error),
             };
             match result {
-                Err(MediaError::ExpiredStream) if attempt == 0 => {
+                Err(MediaError::ExpiredStream) => {
+                    let current_bytes = committed_checkpoint_bytes(checkpoint_dir).await;
+                    if !refresh_tracker.allow_refresh(current_bytes) {
+                        return Err(MediaError::ExpiredStream);
+                    }
                     let replacement = refresh(source.format_id.clone()).await?;
                     if source.identity != replacement.identity
                         || source.format_id != replacement.format_id
@@ -590,7 +598,6 @@ impl StreamDownloader {
                 result => return result,
             }
         }
-        unreachable!()
     }
 
     async fn ranges(
@@ -755,7 +762,16 @@ impl StreamDownloader {
         meter: &Meter<'_, impl Fn(DownloadProgress)>,
     ) -> Result<u64, MediaError> {
         let mut downloaded = 0;
+        let mut checked_head = false;
         while let Some(bytes) = response.chunk().await.map_err(stream_error)? {
+            if !checked_head && !bytes.is_empty() {
+                checked_head = true;
+                if crate::hls::is_html_error_payload(&bytes) {
+                    return Err(failure(
+                        "media stream returned an HTML error page instead of media bytes",
+                    ));
+                }
+            }
             if length.is_some_and(|size| downloaded + bytes.len() as u64 > size) {
                 return Err(failure("oversized media range"));
             }
@@ -771,11 +787,33 @@ impl StreamDownloader {
                 meter.record(block.len() as u64);
             }
         }
+        if downloaded == 0 {
+            return Err(failure("media stream response was empty (0 bytes)"));
+        }
         if length.is_some_and(|size| downloaded != size) {
             return Err(failure("incomplete media range"));
         }
         Ok(downloaded)
     }
+}
+
+async fn committed_checkpoint_bytes(checkpoint_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(mut entries) = fs::read_dir(checkpoint_dir).await else {
+        return 0;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".range"))
+        {
+            if let Ok(meta) = entry.metadata().await {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn representation(response: &Response, start: u64, end: u64) -> Result<Representation, MediaError> {

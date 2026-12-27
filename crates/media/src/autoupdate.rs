@@ -584,6 +584,64 @@ impl HelperStore {
         self.activate(kind, slots)?;
         Ok(true)
     }
+
+    /// Reinstalls a managed helper binary when its active copy went missing or
+    /// failed SHA-256 verification (e.g. antivirus quarantine), verifying the
+    /// freshly installed binary's checksum before returning a new lease.
+    pub async fn repair(&self, kind: HelperKind) -> Result<Option<HelperLease>, MediaError> {
+        let _update = self.0.updates[kind as usize].lock().await;
+        // If the active binary is actually intact and hash-verified, return it.
+        if let Ok(Some(lease)) = self.acquire(kind).await {
+            return Ok(Some(lease));
+        }
+        let release = releases::latest(kind).await?;
+        let installed = release.install(kind, &self.directory(kind)?).await?;
+        self.stage_and_activate_repair(kind, installed).await
+    }
+
+    /// Testable core of [`HelperStore::repair`] that stages, activates, and
+    /// hash-verifies a replacement helper installation.
+    #[cfg(test)]
+    async fn repair_with_installer<F, Fut>(
+        &self,
+        kind: HelperKind,
+        installer: F,
+    ) -> Result<Option<HelperLease>, MediaError>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: Future<Output = Result<Installed, MediaError>>,
+    {
+        let _update = self.0.updates[kind as usize].lock().await;
+        if let Ok(Some(lease)) = self.acquire(kind).await {
+            return Ok(Some(lease));
+        }
+        let dir = self.directory(kind)?;
+        let installed = installer(dir).await?;
+        self.stage_and_activate_repair(kind, installed).await
+    }
+
+    async fn stage_and_activate_repair(
+        &self,
+        kind: HelperKind,
+        installed: Installed,
+    ) -> Result<Option<HelperLease>, MediaError> {
+        verify_binaries(
+            kind,
+            &self.0.root.join(kind.name()).join(&installed.directory),
+            &installed.binaries,
+        )
+        .await?;
+        {
+            let mut state = self.0.slots.lock().unwrap();
+            let slots = self.slots(&mut state, kind)?;
+            let mut next = slots.clone();
+            let broken = next.current.replace(installed);
+            self.save(kind, &next)?;
+            *slots = next;
+            self.remove(kind, broken);
+        }
+        self.acquire(kind).await
+    }
 }
 
 async fn verify_binaries(
@@ -778,6 +836,82 @@ mod tests {
             store.check_in_background_with_detector(HelperKind::Ffmpeg, false, || true),
             BackgroundUpdateStatus::Started
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_repair_reinstalls_and_verifies_quarantined_managed_ffmpeg() {
+        let root = std::env::temp_dir().join(format!("slipstream-repair-{}", Uuid::new_v4()));
+        let store = HelperStore::new(&root).unwrap();
+        let kind = HelperKind::Ffmpeg;
+        let exe = kind.executable();
+
+        // Install an initial managed ffmpeg binary.
+        let v1_dir = store.directory(kind).unwrap().join("v1");
+        fs::create_dir(&v1_dir).unwrap();
+        fs::write(v1_dir.join(&exe), b"ffmpeg-v1").unwrap();
+        store
+            .stage(
+                kind,
+                Installed {
+                    directory: "v1".into(),
+                    revision: "v1".into(),
+                    version: "7.0.0".into(),
+                    binaries: [(exe.clone(), hex::encode(Sha256::digest(b"ffmpeg-v1")))].into(),
+                },
+            )
+            .unwrap();
+        assert!(store.acquire(kind).await.unwrap().is_some());
+
+        // Simulate AV quarantine deleting ffmpeg.exe on disk.
+        fs::remove_file(v1_dir.join(&exe)).unwrap();
+        assert!(store.acquire(kind).await.is_err());
+
+        // Self-repair rejects a mismatched checksum installation.
+        let bad_repair = store
+            .repair_with_installer(kind, |helper_dir| {
+                let exe = exe.clone();
+                async move {
+                    let bad_dir = helper_dir.join("v2-bad");
+                    fs::create_dir(&bad_dir).unwrap();
+                    fs::write(bad_dir.join(&exe), b"tampered-bytes").unwrap();
+                    Ok(Installed {
+                        directory: "v2-bad".into(),
+                        revision: "v2-bad".into(),
+                        version: "7.1.0".into(),
+                        binaries: [(exe, hex::encode(Sha256::digest(b"expected-bytes")))].into(),
+                    })
+                }
+            })
+            .await;
+        assert!(matches!(
+            bad_repair,
+            Err(MediaError::ChecksumMismatch { .. })
+        ));
+
+        // Self-repair succeeds with a valid hash-verified replacement binary.
+        let repaired = store
+            .repair_with_installer(kind, |helper_dir| {
+                let exe = exe.clone();
+                async move {
+                    let v2_dir = helper_dir.join("v2-good");
+                    fs::create_dir(&v2_dir).unwrap();
+                    fs::write(v2_dir.join(&exe), b"ffmpeg-v2-clean").unwrap();
+                    Ok(Installed {
+                        directory: "v2-good".into(),
+                        revision: "v2-good".into(),
+                        version: "7.1.0".into(),
+                        binaries: [(exe, hex::encode(Sha256::digest(b"ffmpeg-v2-clean")))].into(),
+                    })
+                }
+            })
+            .await
+            .unwrap()
+            .expect("repaired lease");
+        assert_eq!(repaired.version(), "7.1.0");
+        assert!(repaired.path().is_file());
+        drop(repaired);
 
         fs::remove_dir_all(root).unwrap();
     }

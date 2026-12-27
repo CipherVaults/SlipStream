@@ -14,13 +14,134 @@ use slipstream_protocol::{
 
 use crate::{
     args::{
-        ensure_default_user_agent_for_url, is_http_403_error, is_youtube_url, validate_format_id,
-        validate_subtitle_language,
+        ensure_default_user_agent_for_url, is_http_403_error, is_youtube_cookie_reload_error,
+        is_youtube_url, validate_format_id, validate_subtitle_language,
     },
     autoupdate::{retry_stale, HelperKind, HelperStore},
     toolchain::{capture, command, ExtractionRuntime},
     BuildYtDlpArgs, MediaError, MediaToolchain, ResolvedBinary,
 };
+
+/// Detailed classification for a URL referencing both a single video and a real
+/// user playlist (e.g. `youtube.com/watch?v=...&list=...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInPlaylistClassification {
+    pub single_video_url: String,
+    pub playlist_url: String,
+    pub video_id: String,
+    pub playlist_id: String,
+}
+
+/// Classifies URLs that reference both a single video AND a real user playlist
+/// (such as `youtube.com/watch?v=...&list=...` or `youtu.be/<id>?list=...`),
+/// returning `(single_video_url, playlist_url)` so desktop can prompt
+/// *This video* vs *Whole playlist* before probing.
+///
+/// Explicitly skips YouTube auto-mixes and special personal lists
+/// (`list=RD...`, `list=LL`, `list=WL`, `list=LM`), returning `None` so those
+/// are treated as single-video URLs.
+pub fn classify_video_in_playlist_url(url: &str) -> Option<(String, String)> {
+    classify_video_in_playlist_details(url)
+        .map(|details| (details.single_video_url, details.playlist_url))
+}
+
+/// Like [`classify_video_in_playlist_url`], also returning the extracted video
+/// and playlist IDs.
+pub fn classify_video_in_playlist_details(url: &str) -> Option<VideoInPlaylistClassification> {
+    let parsed = validate_http_url(url).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_youtu_be = host == "youtu.be" || host.ends_with(".youtu.be");
+    let is_youtube = is_youtu_be
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com");
+    if !is_youtube {
+        return None;
+    }
+
+    let query_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let playlist_id = query_pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("list"))
+        .map(|(_, v)| v.trim())
+        .filter(|id| !id.is_empty())?;
+
+    if is_youtube_auto_mix_or_personal_list(playlist_id) {
+        return None;
+    }
+
+    let path_segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|segs| segs.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    let video_id = if is_youtu_be {
+        path_segments.first().copied().filter(|id| !id.is_empty())?
+    } else if parsed.path().eq_ignore_ascii_case("/watch") {
+        query_pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("v"))
+            .map(|(_, v)| v.trim())
+            .filter(|id| !id.is_empty())?
+    } else if matches!(
+        path_segments.first().copied(),
+        Some("shorts" | "live" | "embed")
+    ) {
+        path_segments.get(1).copied().filter(|id| !id.is_empty())?
+    } else {
+        return None;
+    };
+
+    if !is_plausible_youtube_id(video_id) || !is_plausible_youtube_id(playlist_id) {
+        return None;
+    }
+
+    let canonical_host = if is_youtu_be || host == "youtube.com" {
+        "www.youtube.com"
+    } else {
+        host.as_str()
+    };
+
+    // Preserve timestamp parameter (`t`) on the single-video URL if present,
+    // while stripping playlist-specific parameters (`list`, `index`, `start_radio`).
+    let mut single_url = format!("https://{canonical_host}/watch?v={video_id}");
+    if let Some((_, t_val)) = query_pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("t"))
+        .filter(|(_, v)| !v.trim().is_empty())
+    {
+        single_url.push_str("&t=");
+        single_url.push_str(t_val.trim());
+    }
+    let playlist_url = format!("https://{canonical_host}/playlist?list={playlist_id}");
+
+    Some(VideoInPlaylistClassification {
+        single_video_url: single_url,
+        playlist_url,
+        video_id: video_id.to_owned(),
+        playlist_id: playlist_id.to_owned(),
+    })
+}
+
+fn is_youtube_auto_mix_or_personal_list(list_id: &str) -> bool {
+    let upper = list_id.trim().to_ascii_uppercase();
+    upper.starts_with("RD") || matches!(upper.as_str(), "LL" | "WL" | "LM")
+}
+
+fn is_plausible_youtube_id(id: &str) -> bool {
+    (2..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
@@ -330,12 +451,20 @@ async fn probe_once(
     runtime: &ExtractionRuntime<'_>,
 ) -> Result<MediaProbeResult, MediaError> {
     let builder = probe_builder(url, options, runtime.selected())?;
+    let has_cookies = builder.has_cookie_args();
+    let youtube = is_youtube_url(url);
     let timeout = runtime
         .startup_timeout()
         .unwrap_or(Duration::from_secs(30))
         .min(Duration::from_secs(30));
     let output = tokio::time::timeout(timeout, async {
         match run_probe(binary, builder.clone(), url, timeout).await {
+            Err(err) if youtube && has_cookies && is_youtube_cookie_reload_error(&err) => {
+                tracing::warn!(
+                    "YouTube probe returned a cookie/session reload error; retrying once without cookies"
+                );
+                run_probe(binary, builder.without_cookies(), url, timeout).await
+            }
             Err(err) if is_http_403_error(&err) => {
                 run_probe(binary, builder.force_ipv4(), url, timeout).await
             }
@@ -1771,5 +1900,67 @@ mod tests {
             .any(|f| f.format_id == "137" && f.has_video && !f.is_audio_only));
         assert!(parse_ytdlp_probe_json("[]", URL).is_err());
         assert!(parse_ytdlp_probe_json("{}", "file:///clip.mp4").is_err());
+    }
+
+    #[test]
+    fn classifies_video_in_playlist_urls_and_skips_auto_mixes() {
+        // Standard watch URL with user playlist
+        assert_eq!(
+            classify_video_in_playlist_url(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abcdef&index=3"
+            ),
+            Some((
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                "https://www.youtube.com/playlist?list=PL1234567890abcdef".into(),
+            ))
+        );
+
+        // Preserves timestamp on single video URL
+        assert_eq!(
+            classify_video_in_playlist_url(
+                "https://www.youtube.com/watch?v=abc123XYZ&list=PLabc999&t=42s"
+            ),
+            Some((
+                "https://www.youtube.com/watch?v=abc123XYZ&t=42s".into(),
+                "https://www.youtube.com/playlist?list=PLabc999".into(),
+            ))
+        );
+
+        // Short youtu.be link with playlist
+        assert_eq!(
+            classify_video_in_playlist_url("https://youtu.be/abc123XYZ?list=PLshortList1"),
+            Some((
+                "https://www.youtube.com/watch?v=abc123XYZ".into(),
+                "https://www.youtube.com/playlist?list=PLshortList1".into(),
+            ))
+        );
+
+        // YouTube Music host preserved
+        assert_eq!(
+            classify_video_in_playlist_url(
+                "https://music.youtube.com/watch?v=songId123&list=OLAK5uy_k1234"
+            ),
+            Some((
+                "https://music.youtube.com/watch?v=songId123".into(),
+                "https://music.youtube.com/playlist?list=OLAK5uy_k1234".into(),
+            ))
+        );
+
+        // Explicitly skip auto-mixes and personal lists (RD..., LL, WL, LM)
+        for skipped in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=LL",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=WL",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=LM",
+            // Pure playlist URL without video ID
+            "https://www.youtube.com/playlist?list=PL1234567890abcdef",
+            // Pure single video without list
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            // Non-YouTube site
+            "https://vimeo.com/watch?v=123&list=PL123",
+        ] {
+            assert_eq!(classify_video_in_playlist_url(skipped), None, "{skipped}");
+        }
     }
 }

@@ -21,7 +21,7 @@ fn main() {
     assert!(args.iter().any(|arg| arg == "--ignore-errors"));
     if let Some(items) = args.windows(2).find(|pair| pair[0] == "--playlist-items") {
         assert_eq!(items[1], "2");
-        fs::write("media-000002-000001.webm", "single playlist item").unwrap();
+        fs::write("media-000002-000001.webm", b"\x1A\x45\xDF\xA3single playlist item").unwrap();
         return;
     }
     let executable = env::current_exe().unwrap();
@@ -70,6 +70,6 @@ fn single_video(args: &[String]) {
             Some("bestvideo*[height<=720]+bestaudio/bestvideo*[height<=720]")
         );
         assert!(option("--ffmpeg-location").is_some());
-        fs::write("media-000001.mp4", "single-video fixture").unwrap();
+        fs::write("media-000001.mp4", b"\x00\x00\x00\x18ftypisomsingle-video").unwrap();
     }
 }

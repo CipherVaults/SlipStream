@@ -243,6 +243,42 @@ impl MediaToolchain {
         self.ytdlp()
             .ok_or(MediaError::MissingTool { tool: YTDLP.name })
     }
+
+    /// Returns `true` when FFmpeg is managed by SlipStream's [`HelperStore`]
+    /// rather than a custom user-configured binary path.
+    pub fn is_managed_ffmpeg(&self) -> bool {
+        !self.custom_ffmpeg && self.managed.is_some()
+    }
+
+    /// Returns `true` when the resolved FFmpeg executable is missing on disk
+    /// (for example, after antivirus quarantine).
+    pub fn ffmpeg_binary_missing(&self) -> bool {
+        !self.ffmpeg.path.is_file()
+    }
+
+    /// Attempts a single hash-verified self-repair reinstall of the managed
+    /// `ffmpeg` helper if it is missing on disk. Returns an updated toolchain
+    /// and its lease on success, or `Ok(None)` if FFmpeg is custom-configured
+    /// or no managed store is attached.
+    pub async fn repair_managed_ffmpeg(&self) -> Result<Option<(Self, HelperLease)>, MediaError> {
+        if self.custom_ffmpeg {
+            return Ok(None);
+        }
+        let Some(store) = &self.managed else {
+            return Ok(None);
+        };
+        tracing::warn!(
+            path = %self.ffmpeg.path.display(),
+            "managed ffmpeg binary is missing; triggering hash-verified self-repair reinstall"
+        );
+        let Some(lease) = store.repair(HelperKind::Ffmpeg).await? else {
+            return Ok(None);
+        };
+        let mut repaired = self.clone();
+        repaired.ffprobe = managed_ffprobe(&lease);
+        repaired.ffmpeg = lease.resolved();
+        Ok(Some((repaired, lease)))
+    }
 }
 
 fn managed_ffprobe(lease: &HelperLease) -> Option<ResolvedBinary> {
@@ -439,15 +475,54 @@ pub async fn discover_ytdlp_only(
     resolve_ytdlp(&config.into()).await
 }
 
+/// Minimum supported `yt-dlp` release date (`YYYY.MM.DD`) for custom
+/// user-supplied `yt-dlp` executables.
+pub const MIN_CUSTOM_YTDLP_VERSION: (u32, u32, u32) = (2024, 1, 1);
+
+/// Parses a `yt-dlp` calendar version string (`YYYY.MM.DD` with optional
+/// leading `v` or trailing revision/suffix).
+pub fn parse_ytdlp_calver(version: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    let mut parts = core.split('.');
+    let year: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if (2000..=2999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        Some((year, month, day))
+    } else {
+        None
+    }
+}
+
+/// Validates that a custom user-supplied `yt-dlp` version is not older than
+/// `2024.01.01`, returning a clear actionable error for stale versions.
+pub fn validate_custom_ytdlp_version(version: &str) -> Result<(), MediaError> {
+    if let Some(parsed) = parse_ytdlp_calver(version) {
+        if parsed < MIN_CUSTOM_YTDLP_VERSION {
+            return Err(MediaError::RuntimeDiagnostic(format!(
+                "Your custom yt-dlp version ({version}) is too old and incompatible with SlipStream (minimum supported is 2024.01.01). Update your yt-dlp binary or clear the custom path in Settings to use SlipStream's managed yt-dlp."
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn resolve_ytdlp(config: &ToolchainConfig) -> Result<ResolvedBinary, MediaError> {
-    resolve(
+    let resolved = resolve(
         YTDLP,
         config.ytdlp_path.as_deref(),
         None,
         config.expected_ytdlp_sha256.as_deref(),
     )
     .await?
-    .ok_or(MediaError::BinaryNotFound { tool: YTDLP.name })
+    .ok_or(MediaError::BinaryNotFound { tool: YTDLP.name })?;
+    if config.ytdlp_path.is_some() {
+        validate_custom_ytdlp_version(&resolved.version)?;
+    }
+    Ok(resolved)
 }
 
 async fn resolve_ffmpeg_tools(
@@ -877,5 +952,22 @@ mod tests {
                 Err(MediaError::InvalidBinary { .. })
             ));
         }
+    }
+
+    #[test]
+    fn custom_ytdlp_version_guard_refuses_ancient_releases() {
+        assert_eq!(parse_ytdlp_calver("2023.12.30"), Some((2023, 12, 30)));
+        assert_eq!(parse_ytdlp_calver("v2024.01.01"), Some((2024, 1, 1)));
+        assert_eq!(parse_ytdlp_calver("2025.03.21.232705"), Some((2025, 3, 21)));
+
+        let err = validate_custom_ytdlp_version("2023.11.16").unwrap_err();
+        assert!(matches!(err, MediaError::RuntimeDiagnostic(_)));
+        assert!(err.to_string().contains("2024.01.01"));
+
+        let err_old = validate_custom_ytdlp_version("2022.05.18").unwrap_err();
+        assert!(matches!(err_old, MediaError::RuntimeDiagnostic(_)));
+
+        assert!(validate_custom_ytdlp_version("2024.01.01").is_ok());
+        assert!(validate_custom_ytdlp_version("2026.02.04").is_ok());
     }
 }

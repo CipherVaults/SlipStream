@@ -282,6 +282,7 @@ impl DirectJob<'_> {
             MediaProgressEvent::Phase(MediaPhase::Verifying),
         )
         .await;
+        pipeline.verify_staged_media(&staged).await?;
         let paths = self
             .stage
             .publish(
@@ -458,14 +459,13 @@ impl DirectJob<'_> {
             MediaProgressEvent::Remuxing(FfmpegProgress::default()),
         )
         .await;
-        run_streaming(
-            pipeline.tools.ffmpeg(),
-            "ffmpeg",
-            &args.build(output, container)?,
-            Some(&self.stage.path),
-            self.progress,
-        )
-        .await
+        pipeline
+            .run_ffmpeg_with_self_repair(
+                &args.build(output, container)?,
+                Some(&self.stage.path),
+                self.progress,
+            )
+            .await
     }
 
     async fn write_chapters(&self, info: &Value) -> Result<Option<PathBuf>, MediaError> {

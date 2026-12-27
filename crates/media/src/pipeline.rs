@@ -25,10 +25,15 @@ mod direct;
 use crate::{
     args::{
         container_extension, ensure_default_user_agent_for_url, extension, is_http_403_error,
-        local_demuxer, sidecar_path, validate_filename, validate_local_path,
-        validate_subtitle_language, DOWNLOAD_PROGRESS_PREFIX,
+        is_youtube_cookie_reload_error, local_demuxer, sidecar_path, validate_filename,
+        validate_local_path, validate_subtitle_language, DOWNLOAD_PROGRESS_PREFIX,
     },
     motw::{is_regular_file, is_reparse_point, write_mark_of_the_web},
+    subtitles::{
+        deduplicate_subtitle_file, download_thumbnail_url, resolve_best_thumbnail_from_probe,
+        select_subtitle_language, SubtitlesOnlyOptions, SubtitlesOnlyOutcome,
+        ThumbnailDownloadOptions, ThumbnailOutcome,
+    },
     toolchain::{command, spawn_sidecar, ExtractionRuntime, ResolvedBinary},
     BuildFfmpegArgs, BuildYtDlpArgs, MediaError, MediaToolchain, ProbeOptions,
 };
@@ -468,6 +473,161 @@ impl MediaPipeline {
         .await
     }
 
+    /// 1-click subtitles-only download for a single video or batch playlist.
+    ///
+    /// Selects language in priority order (`preferred_lang` with `"original"` alias ->
+    /// `original_lang` -> first available track), runs `yt-dlp --skip-download`,
+    /// optionally de-duplicates YouTube rolling SRT/VTT overlaps, and publishes
+    /// the clean subtitle files into `save_dir`.
+    pub async fn download_subtitles_only(
+        &self,
+        url: &str,
+        save_dir: Option<&Path>,
+        options: &SubtitlesOnlyOptions,
+        progress: Option<&Sender<MediaProgressEvent>>,
+    ) -> Result<SubtitlesOnlyOutcome, MediaError> {
+        validate_http_url(url)?;
+        let (tools, _leases) = self.tools.for_job().await?;
+        let binary = tools.require_ytdlp()?;
+        let save_dir = canonical_save_dir(
+            save_dir.unwrap_or(&self.default_save_dir),
+            self.create_save_dir,
+        )
+        .await?;
+        let stage = Stage::create(&save_dir).await?;
+        let mut runtime = tools.extraction_runtime(url).await?;
+        let probe_options = ProbeOptions {
+            playlist: options.playlist,
+            playlist_page_start: None,
+            cache_dir: options.cache_dir.clone(),
+            headers: options.headers.clone(),
+            proxy: options.proxy.clone(),
+            cookies_from_browser: options.cookies_from_browser.clone(),
+            cookies_file: options.cookies_file.clone(),
+        };
+
+        emit(progress, MediaProgressEvent::Probing).await;
+        let probe =
+            crate::probe::probe_with_runtime(binary, url, &probe_options, &mut runtime).await?;
+
+        let selected_lang = if options.playlist {
+            options
+                .preferred_lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("original"))
+                .map(str::to_owned)
+                .or_else(|| options.original_lang.clone())
+                .unwrap_or_else(|| "en".to_owned())
+        } else {
+            select_subtitle_language(
+                &probe.subtitles,
+                options.preferred_lang.as_deref(),
+                options.original_lang.as_deref(),
+            )
+            .ok_or(MediaError::NoMedia)?
+        };
+        validate_subtitle_language(&selected_lang)?;
+
+        let mut builder = crate::probe::apply_probe_options(
+            BuildYtDlpArgs::download(options.playlist),
+            url,
+            &probe_options,
+            runtime.selected(),
+        )?
+        .skip_download()
+        .subtitles(std::slice::from_ref(&selected_lang))?;
+        if let Some(items) = options.playlist_items.as_deref() {
+            builder = builder.playlist_items(items)?;
+        }
+
+        emit(progress, MediaProgressEvent::Phase(MediaPhase::Connecting)).await;
+        run_ytdlp_download(binary, &builder, url, &stage, progress, &mut runtime).await?;
+
+        let mut staged_subs = Vec::new();
+        let mut entries = fs::read_dir(&stage.path)
+            .await
+            .map_err(|err| MediaError::io("read downloaded subtitles", &stage.path, err))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| MediaError::io("read staged subtitle", &stage.path, err))?
+        {
+            let path = entry.path();
+            let ext = extension(&path);
+            if matches!(ext.as_str(), "srt" | "vtt") {
+                if options.deduplicate {
+                    deduplicate_subtitle_file(&path).await?;
+                }
+                let meta = fs::metadata(&path)
+                    .await
+                    .map_err(|err| MediaError::io("inspect staged subtitle", &path, err))?;
+                if meta.len() > 0 {
+                    staged_subs.push(path);
+                }
+            }
+        }
+        staged_subs.sort();
+        if staged_subs.is_empty() {
+            return Err(MediaError::NoMedia);
+        }
+
+        let mut ready = Vec::with_capacity(staged_subs.len());
+        let multiple = staged_subs.len() > 1;
+        for (idx, staged) in staged_subs.into_iter().enumerate() {
+            let ext = extension(&staged);
+            let stem = if multiple {
+                format!("{}-{:03}.{selected_lang}", probe.title, idx + 1)
+            } else {
+                format!("{}.{selected_lang}", probe.title)
+            };
+            let name = sanitize_title_to_filename(&stem, &ext)?;
+            let dest = destination(&save_dir, &name).await?;
+            ready.push((staged, dest));
+        }
+
+        let paths = stage
+            .publish(&ready, (!options.skip_download_mark).then_some(url))
+            .await?;
+        Ok(SubtitlesOnlyOutcome {
+            language: selected_lang,
+            paths,
+        })
+    }
+
+    /// 1-click thumbnail-only download for a video URL or pre-probed metadata.
+    pub async fn download_thumbnail_only(
+        &self,
+        url: &str,
+        save_dir: Option<&Path>,
+        options: &ThumbnailDownloadOptions,
+    ) -> Result<ThumbnailOutcome, MediaError> {
+        validate_http_url(url)?;
+        let probe = match options.pre_probe.clone() {
+            Some(probe) => probe,
+            None => {
+                let probe_options = ProbeOptions {
+                    playlist: false,
+                    playlist_page_start: None,
+                    cache_dir: options.cache_dir.clone(),
+                    headers: options.headers.clone(),
+                    proxy: options.proxy.clone(),
+                    cookies_from_browser: options.cookies_from_browser.clone(),
+                    cookies_file: options.cookies_file.clone(),
+                };
+                crate::probe_url(&self.tools, url, probe_options).await?
+            }
+        };
+        let thumb_url = resolve_best_thumbnail_from_probe(&probe).ok_or(MediaError::NoMedia)?;
+        let title_stem = options
+            .filename_stem
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&probe.title);
+        let target_dir = save_dir.unwrap_or(&self.default_save_dir);
+        download_thumbnail_url(&thumb_url, target_dir, title_stem, &options.headers).await
+    }
+
     async fn process_local(
         &self,
         job: LocalJob<'_>,
@@ -686,6 +846,7 @@ impl MediaPipeline {
         }
         emit(progress, MediaProgressEvent::Phase(MediaPhase::Connecting)).await;
         let mut used_ipv4 = false;
+        let has_cookies = builder.has_cookie_args();
         let mut download = match run_ytdlp_download(
             binary,
             &builder,
@@ -696,6 +857,21 @@ impl MediaPipeline {
         )
         .await
         {
+            Err(err) if youtube && has_cookies && is_youtube_cookie_reload_error(&err) => {
+                tracing::warn!(
+                    "YouTube download returned a cookie/session reload error; retrying once without cookies"
+                );
+                stage.clear_failed_attempt().await?;
+                run_ytdlp_download(
+                    binary,
+                    &builder.without_cookies(),
+                    &request.url,
+                    &stage,
+                    progress,
+                    &mut runtime,
+                )
+                .await
+            }
             Err(err) if !playlist && is_http_403_error(&err) => {
                 used_ipv4 = true;
                 emit(
@@ -969,6 +1145,9 @@ impl MediaPipeline {
             return Err(first_processing_error.unwrap_or(MediaError::NoMedia));
         }
         emit(progress, MediaProgressEvent::Phase(MediaPhase::Verifying)).await;
+        for (staged, _) in &ready {
+            self.verify_staged_media(staged).await?;
+        }
         let paths = stage
             .publish(
                 &ready,
@@ -1179,15 +1358,106 @@ impl MediaPipeline {
             MediaProgressEvent::Remuxing(FfmpegProgress::default()),
         )
         .await;
-        let ffmpeg = self.tools.ffmpeg();
-        let result = run_streaming(ffmpeg, "ffmpeg", &ffmpeg_args, output.parent(), progress).await;
+        let result = self
+            .run_ffmpeg_with_self_repair(&ffmpeg_args, output.parent(), progress)
+            .await;
         if try_all_subtitles && matches!(result, Err(MediaError::ToolFailed { .. })) {
             // Unknown subtitle codecs can fail conversion. Keep external
             // subtitles when retrying without the embedded streams.
             let fallback = build_args(args, &[])?;
-            return run_streaming(ffmpeg, "ffmpeg", &fallback, output.parent(), progress).await;
+            return self
+                .run_ffmpeg_with_self_repair(&fallback, output.parent(), progress)
+                .await;
         }
         result
+    }
+
+    pub(crate) async fn run_ffmpeg_with_self_repair(
+        &self,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        progress: Option<&Sender<MediaProgressEvent>>,
+    ) -> Result<(), MediaError> {
+        if self.tools.ffmpeg_binary_missing() && self.tools.is_managed_ffmpeg() {
+            if let Some((repaired, _lease)) = self.tools.repair_managed_ffmpeg().await? {
+                return run_streaming(repaired.ffmpeg(), "ffmpeg", args, cwd, progress).await;
+            }
+        }
+        let first = run_streaming(self.tools.ffmpeg(), "ffmpeg", args, cwd, progress).await;
+        if matches!(
+            &first,
+            Err(MediaError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
+        ) && self.tools.is_managed_ffmpeg()
+        {
+            if let Some((repaired, _lease)) = self.tools.repair_managed_ffmpeg().await? {
+                return run_streaming(repaired.ffmpeg(), "ffmpeg", args, cwd, progress).await;
+            }
+        }
+        first
+    }
+
+    /// Validates that a staged media output file is non-empty, is not an HTML
+    /// error page, and has either a recognized container header or valid media
+    /// streams confirmed by `ffprobe`.
+    pub(crate) async fn verify_staged_media(&self, path: &Path) -> Result<(), MediaError> {
+        let metadata = fs::metadata(path)
+            .await
+            .map_err(|err| MediaError::io("inspect final media output", path, err))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(MediaError::Stream(format!(
+                "final media output is empty (0 bytes): {}",
+                path.display()
+            )));
+        }
+        let mut file = fs::File::open(path)
+            .await
+            .map_err(|err| MediaError::io("open final media output", path, err))?;
+        let mut head = [0u8; 512];
+        let read = file
+            .read(&mut head)
+            .await
+            .map_err(|err| MediaError::io("read final media output", path, err))?;
+        if read == 0 || crate::hls::is_html_error_payload(&head[..read]) {
+            return Err(MediaError::Stream(
+                "final media output is empty or contains an HTML error page".into(),
+            ));
+        }
+        if crate::hls::validate_media_container_header(path, &head[..read]).is_ok() {
+            return Ok(());
+        }
+        if let Some(ffprobe) = self.tools.ffprobe() {
+            let mut cmd = command(&ffprobe.path, "ffprobe");
+            cmd.args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-show_entries",
+                "format=format_name:stream=codec_type:stream_disposition=attached_pic",
+                "-of",
+                "json",
+                "--",
+            ])
+            .arg(sidecar_path(path)?);
+            if let Some(output) = capture_ffprobe(cmd, ffprobe).await {
+                if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&output) {
+                    if data["streams"].as_array().is_some_and(|streams| {
+                        streams.iter().any(|stream| {
+                            stream["codec_type"] == "audio"
+                                || (stream["codec_type"] == "video"
+                                    && stream["disposition"]["attached_pic"] != 1)
+                        })
+                    }) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(MediaError::Stream(format!(
+                "final media output contains no valid audio or video tracks: {}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     async fn detects_demuxer(&self, input: &Path, whitelist: &'static str, name: &str) -> bool {
