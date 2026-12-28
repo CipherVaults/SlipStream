@@ -66,6 +66,7 @@ export component AddDownloadOverlay inherits Rectangle {
     in property <string> probe-meta: "";
     in property <bool> is-playlist: false;
     in property <bool> can-load-playlist: false;
+    in property <bool> video-in-playlist-prompt: false;
     in-out property <int> playlist-quality-index: 0;
     in property <int> playlist-count: 0;
     in property <bool> whole-playlist: false;
@@ -131,6 +132,10 @@ export component AddDownloadOverlay inherits Rectangle {
     callback source-edited(string);
     callback probe-clicked();
     callback load-playlist-clicked();
+    callback choose-single-video-clicked();
+    callback choose-whole-playlist-clicked();
+    callback download-subtitles-only-clicked();
+    callback download-thumbnail-only-clicked();
     callback cancel-torrent-preview-clicked();
     callback browse-torrent-clicked();
     callback torrent-preview-file-toggled(int);
@@ -242,6 +247,49 @@ export component AddDownloadOverlay inherits Rectangle {
                                 } else {
                                     root.probe-clicked();
                                 }
+                            }
+                        }
+                    }
+
+                    if root.video-in-playlist-prompt && !root.has-probe && !root.probing : Rectangle {
+                        height: 40px;
+                        border-radius: 8px;
+                        background: Theme.add-accent-soft;
+                        border-width: 1px;
+                        border-color: Theme.add-accent;
+                        clip: true;
+
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            Text {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                text: "This link is part of a playlist";
+                                font-size: 12px;
+                                font-weight: Theme.semibold;
+                                color: Theme.add-text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            PrimaryButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "This video";
+                                porcelain: true;
+                                btn-height: 26px;
+                                enabled: !root.submitting;
+                                clicked => { root.choose-single-video-clicked(); }
+                            }
+                            GhostButton {
+                                y: (parent.height - self.height) / 2;
+                                label: "Whole playlist";
+                                porcelain: true;
+                                btn-height: 26px;
+                                pad-x: 9px;
+                                enabled: !root.submitting;
+                                clicked => { root.choose-whole-playlist-clicked(); }
                             }
                         }
                     }
@@ -435,6 +483,51 @@ export component AddDownloadOverlay inherits Rectangle {
                                     porcelain: true;
                                     enabled: !root.probing && !root.submitting;
                                     clicked => { root.load-playlist-clicked(); }
+                                }
+                            }
+                        }
+
+                        // 1-click Subtitles-only & Thumbnail-only quick actions
+                        if root.has-probe && !root.is-direct-http && !root.is-torrent-input && root.active-tab <= 2 : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: Theme.add-raised;
+                            border-width: 1px;
+                            border-color: Theme.add-border;
+                            clip: true;
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 8px;
+                                spacing: 8px;
+
+                                Text {
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    text: root.is-playlist ? "Quick extract (playlist)" : "Quick extract";
+                                    font-size: Theme.caption-size;
+                                    font-weight: Theme.semibold;
+                                    color: Theme.add-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                GhostButton {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Subtitles Only";
+                                    porcelain: true;
+                                    btn-height: 25px;
+                                    pad-x: 9px;
+                                    enabled: !root.submitting && !root.probing;
+                                    clicked => { root.download-subtitles-only-clicked(); }
+                                }
+                                if !root.is-playlist : GhostButton {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Thumbnail Only";
+                                    porcelain: true;
+                                    btn-height: 25px;
+                                    pad-x: 9px;
+                                    enabled: !root.submitting && !root.probing;
+                                    clicked => { root.download-thumbnail-only-clicked(); }
                                 }
                             }
                         }
@@ -767,6 +860,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                         for fmt in root.format-options : Rectangle {
                                             height: 36px;
                                             border-radius: 8px;
+                                            clip: true;
                                             background: fmt.selected
                                                 ? Theme.add-accent-soft
                                                 : (f-ta.has-hover ? Theme.add-hover : Theme.add-raised);
@@ -782,7 +876,7 @@ export component AddDownloadOverlay inherits Rectangle {
                                                     horizontal-stretch: 1;
                                                     text: fmt.title;
                                                     font-size: 12.5px;
-                                                    font-weight: 600;
+                                                    font-weight: Theme.semibold;
                                                     color: Theme.add-text;
                                                     vertical-alignment: center;
                                                     overflow: elide;
@@ -1278,6 +1372,9 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <string> max-concurrent: "4";
     in-out property <string> speed-limit-mbps: "";
     in-out property <bool> close-to-tray: true;
+    in-out property <bool> hide-tray-icon: false;
+    in-out property <bool> show-row-numbers: false;
+    in-out property <bool> show-seeds-column: false;
     in-out property <bool> auto-defender-scan: true;
     in-out property <bool> monitor-clipboard: false;
     in-out property <bool> helper-auto: true;
@@ -1308,6 +1405,7 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <string> rule-cap: "";
     in-out property <string> rule-agent: "";
     in-out property <bool> rule-browser: false;
+    in-out property <bool> rule-allow-https-to-http-auth: false;
     in-out property <string> rule-headers: "";
     in-out property <string> rule-proxy-url: "";
     in-out property <int> rule-proxy: 0;
@@ -1380,6 +1478,11 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <int> new-queue-post-action: 0;
     in property <[WatchFolderItem]> watch-folders: [];
     in-out property <bool> watch-delete-after-add: false;
+    // 0=Keep, 1=Rename (.added), 2=Move to Recycle Bin
+    in-out property <int> watch-post-action-index: 0;
+    in-out property <string> watch-save-dir: "";
+    in property <[string]> watch-queue-options: ["Default queue"];
+    in-out property <int> watch-queue-index: 0;
     in-out property <bool> auto-extract-enabled: false;
     in-out property <bool> auto-extract-subfolder: true;
     in-out property <bool> auto-extract-overwrite: false;
@@ -1402,6 +1505,7 @@ export component SettingsOverlay inherits Rectangle {
     in-out property <string> bt-max-seed-minutes: "";
     in-out property <string> bt-max-other-seeds: "";
     in-out property <bool> bt-stop-seeding-on-limit: true;
+    in-out property <string> bt-excluded-patterns: "";
     // v4.2.0 Settings Properties
     in-out property <bool> delete-to-recycle-bin: true;
     in-out property <bool> speed-unit-bits: false;
@@ -1462,6 +1566,9 @@ export component SettingsOverlay inherits Rectangle {
     callback toggle-rss-feed-clicked(string);
     callback poll-rss-now-clicked();
     callback open-create-torrent-clicked();
+    callback open-about-clicked();
+    callback browse-watch-save-dir-clicked();
+    callback load-recommended-exclusions-clicked();
 
     if root.open : OverlayBackdrop {
         backdrop-clicked => { root.close-requested(); }
@@ -1585,6 +1692,7 @@ export component SettingsOverlay inherits Rectangle {
                             rule-cap <=> root.rule-cap;
                             rule-agent <=> root.rule-agent;
                             rule-browser <=> root.rule-browser;
+                            rule-allow-https-to-http-auth <=> root.rule-allow-https-to-http-auth;
                             rule-headers <=> root.rule-headers;
                             rule-proxy-url <=> root.rule-proxy-url;
                             rule-proxy <=> root.rule-proxy;
@@ -1687,6 +1795,10 @@ export component SettingsOverlay inherits Rectangle {
                                     }
                                 }
                                 PillSwitch {
+                                    checked <=> root.hide-tray-icon;
+                                    label: "Hide system tray icon";
+                                }
+                                PillSwitch {
                                     checked <=> root.launch-on-startup;
                                     label: "Launch SlipStream when Windows starts";
                                 }
@@ -1747,6 +1859,20 @@ export component SettingsOverlay inherits Rectangle {
                                 PillSwitch {
                                     checked <=> root.show-complete-dialog;
                                     label: "Show a separate download completion window";
+                                }
+                                Rectangle { height: 1px; background: Theme.border; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    PillSwitch {
+                                        horizontal-stretch: 1;
+                                        checked <=> root.show-row-numbers;
+                                        label: "Show No. column in table";
+                                    }
+                                    PillSwitch {
+                                        horizontal-stretch: 1;
+                                        checked <=> root.show-seeds-column;
+                                        label: "Show Seeds column in table";
+                                    }
                                 }
                             }
                         }
@@ -1907,6 +2033,10 @@ export component SettingsOverlay inherits Rectangle {
                                         options: ["Auto Check", "Manual Only"];
                                         current-index <=> root.update-mode-index;
                                         current-value: root.update-mode-index == 1 ? "Manual Only" : "Auto Check";
+                                    }
+                                    GhostButton {
+                                        label: "About…";
+                                        clicked => { root.open-about-clicked(); }
                                     }
                                     GhostButton {
                                         label: root.update-checking ? "Checking..." : "Check for Updates";
@@ -2295,13 +2425,49 @@ export component SettingsOverlay inherits Rectangle {
                                     }
 
                                     HorizontalLayout {
-                                        spacing: 10px;
+                                        spacing: 8px;
                                         GhostButton {
+                                            y: parent.height - self.height;
                                             label: "Add Watch Folder...";
-                                            btn-height: 28px;
-                                            clicked => { root.add-watch-folder-clicked(root.watch-delete-after-add); }
+                                            btn-height: 31px;
+                                            clicked => { root.add-watch-folder-clicked(root.watch-post-action-index == 2); }
                                         }
-                                        PillSwitch { checked <=> root.watch-delete-after-add; label: "Delete .torrent file after adding"; }
+                                        DialogField {
+                                            horizontal-stretch: 1;
+                                            label: "After adding .torrent";
+                                            StyledSelect {
+                                                options: ["Keep .torrent", "Rename (.added)", "Move to Recycle Bin"];
+                                                current-index <=> root.watch-post-action-index;
+                                                current-value: root.watch-post-action-index == 1 ? "Rename (.added)"
+                                                    : (root.watch-post-action-index == 2 ? "Move to Recycle Bin" : "Keep .torrent");
+                                            }
+                                        }
+                                        DialogField {
+                                            horizontal-stretch: 1;
+                                            label: "Target queue";
+                                            StyledSelect {
+                                                options: root.watch-queue-options;
+                                                current-index <=> root.watch-queue-index;
+                                                current-value: root.watch-queue-options[root.watch-queue-index];
+                                            }
+                                        }
+                                    }
+                                    DialogField {
+                                        label: "Watch folder save directory (optional)";
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            StyledLineEdit {
+                                                horizontal-stretch: 1;
+                                                mono: true;
+                                                text <=> root.watch-save-dir;
+                                                placeholder: "Use default download folder";
+                                            }
+                                            GhostButton {
+                                                label: "Browse...";
+                                                btn-height: 31px;
+                                                clicked => { root.browse-watch-save-dir-clicked(); }
+                                            }
+                                        }
                                     }
 
                                     Rectangle { height: 1px; background: Theme.border; }
@@ -2479,6 +2645,37 @@ export component SettingsOverlay inherits Rectangle {
                                         alignment: end;
                                         PillSwitch { label: "Stop at either limit"; checked <=> root.bt-stop-seeding-on-limit; }
                                     }
+                                }
+                            }
+
+                            SettingsCard {
+                                title: "Excluded File Patterns";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: "Automatically deselect matching files in new torrents (one glob pattern per line, e.g. *.nfo, *sample*).";
+                                        font-size: Theme.caption-size;
+                                        color: Theme.text-2;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+                                    GhostButton {
+                                        y: (parent.height - self.height) / 2;
+                                        label: "Load Recommended";
+                                        btn-height: 28px;
+                                        enabled: !root.saving;
+                                        clicked => { root.load-recommended-exclusions-clicked(); }
+                                    }
+                                }
+                                TextEdit {
+                                    height: 76px;
+                                    text <=> root.bt-excluded-patterns;
+                                    read-only: root.saving;
+                                    placeholder-text: "*.nfo\n*.txt\n*sample*";
+                                    font-family: Theme.font-mono;
+                                    font-size: 11.5px;
                                 }
                             }
 
@@ -3669,6 +3866,182 @@ export component StatisticsOverlay inherits Rectangle {
                         label: "Reset Stats";
                         clicked => { root.reset-clicked(); }
                     }
+                    PrimaryButton {
+                        label: "Close";
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AboutOverlay inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <string> version-text: "4.2.0";
+
+    callback close-requested();
+
+    if root.open : OverlayBackdrop {
+        backdrop-clicked => { root.close-requested(); }
+
+        Rectangle {
+            width: Math.min(540px, parent.width - 36px);
+            height: Math.min(about-body.preferred-height, parent.height - 36px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 36px;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-color: Theme.popover-shadow;
+            clip: true;
+
+            TouchArea { }
+
+            about-body := VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 12px;
+                        background: Theme.accent-soft;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        clip: true;
+                        Image {
+                            source: @image-url("../icons/icon.png");
+                            width: 34px;
+                            height: 34px;
+                            x: 7px;
+                            y: 7px;
+                            image-fit: contain;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            Text {
+                                text: "SlipStream " + root.version-text;
+                                font-family: Theme.font-display;
+                                font-size: 17px;
+                                font-weight: Theme.bold;
+                                color: Theme.text-1;
+                                vertical-alignment: center;
+                            }
+                            PillBadge {
+                                y: (parent.height - self.height) / 2;
+                                text: "v" + root.version-text;
+                                tone: 1;
+                            }
+                        }
+                        Text {
+                            min-width: 0px;
+                            text: "Fast, native Windows download manager for HTTP/S, BitTorrent, and online media.";
+                            font-size: 12px;
+                            color: Theme.text-2;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                    CircleIconButton {
+                        icon: @image-url("icons/x.svg");
+                        ghost-square: true;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-sidebar;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "AUTHOR"; font-size: 10px; font-weight: Theme.bold; color: Theme.text-3; vertical-alignment: center; }
+                                Text { min-width: 0px; overflow: elide; text: "Mohamed Sayed"; font-size: 12.5px; font-weight: Theme.semibold; color: Theme.text-1; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "PUBLISHER"; font-size: 10px; font-weight: Theme.bold; color: Theme.text-3; vertical-alignment: center; }
+                                Text { min-width: 0px; overflow: elide; text: "CipherVaults"; font-size: 12.5px; font-weight: Theme.semibold; color: Theme.text-1; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                width: 92px;
+                                spacing: 2px;
+                                Text { text: "VERSION"; font-size: 10px; font-weight: Theme.bold; color: Theme.text-3; vertical-alignment: center; }
+                                Text { min-width: 0px; overflow: elide; text: root.version-text; font-family: Theme.font-mono; font-size: 12.5px; font-weight: Theme.semibold; color: Theme.accent; vertical-alignment: center; }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border; }
+
+                        Text {
+                            min-width: 0px;
+                            text: "Built in Pure Rust with Slint, Tokio, SQLite, and Manifest V3 • Licensed under MIT";
+                            font-size: Theme.caption-size;
+                            color: Theme.text-2;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-sidebar;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: "Highlights";
+                            font-size: 12.5px;
+                            font-weight: Theme.semibold;
+                            color: Theme.text-1;
+                            vertical-alignment: center;
+                        }
+                        for highlight in [
+                            "• Segmented HTTP/S engine with adaptive mirrors, checksum verification, and host site rules",
+                            "• Multi-codec media pipeline (4K/8K, H.264/VP9/AV1/HDR) with 1-click subtitles and thumbnail downloads",
+                            "• BitTorrent engine with raw info-hash intake, event-driven watch folders, file exclusions, and VPN kill switch",
+                            "• Companion browser extension, DPAPI credential vault, portable backups, and floating progress windows",
+                        ] : Text {
+                            min-width: 0px;
+                            text: highlight;
+                            font-size: 12px;
+                            color: Theme.text-2;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
                     PrimaryButton {
                         label: "Close";
                         clicked => { root.close-requested(); }

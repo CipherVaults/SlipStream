@@ -15,9 +15,10 @@ use slipstream_desktop_lib::{
     },
     view_model::{demo_categories, demo_telemetry_batch, format_bytes},
     BrowserCardModel, CompletionBannerWindow, DownloadCompleteWindow, DownloadConfirmWindow,
-    DownloadProgressWindow, DropBasketWindow, FormatOptionModel, MainWindow, PlaylistItemModel,
-    PowerSettingRow, QueueItem, RemoteZipEntryRow, RssFeedRuleItem, SiteGrabItemRow, SiteLoginItem,
-    SubtitleItemModel, Theme, TorrentPreviewFileModel, WatchFolderItem,
+    DownloadProgressWindow, DropBasketWindow, FormatOptionModel, HostStatRowModel, MainWindow,
+    MiniModeWindow, MiniTransferRowModel, PlaylistItemModel, PowerSettingRow, QueueItem,
+    RemoteZipEntryRow, RssFeedRuleItem, SiteGrabItemRow, SiteLoginItem, SubtitleItemModel, Theme,
+    TorrentPreviewFileModel, WatchFolderItem,
 };
 use slipstream_protocol::{
     default_download_categories, default_download_queues, AppSettings, DuplicateMatch,
@@ -349,11 +350,269 @@ fn preview_light(default: bool) -> bool {
         _ => default,
     }
 }
+fn render_v42_youtube_add_preview(
+    main: &MainWindow,
+    adapter: &Rc<MinimalSoftwareWindow>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    main.set_add_open(true);
+    main.set_add_tab(0);
+    main.set_add_is_playlist(false);
+    main.set_add_is_direct_http(false);
+    main.set_add_is_torrent_input(false);
+    main.set_add_source_text("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
+    main.set_add_has_probe(true);
+    main.set_add_probe_title("Alpine HDR Cinematography — 4K60 Master Reference".into());
+    main.set_add_probe_meta("youtube · 14:22 · 7 formats · 6 subtitle tracks".into());
+    main.set_add_save_dir("C:\\Users\\Alex\\Downloads\\Video".into());
+    main.set_add_footer_hint("16 HTTP threads".into());
+    main.set_add_audio_languages(
+        Rc::new(VecModel::from(vec![
+            "Default audio".into(),
+            "English (en-US)".into(),
+            "Japanese (ja)".into(),
+            "Spanish (es)".into(),
+        ]))
+        .into(),
+    );
+    main.set_add_audio_language_index(0);
+    main.set_add_embed_chapters(true);
+    main.set_add_embed_cover(true);
+    main.set_add_format_options(ModelRc::from(Rc::new(VecModel::from(vec![
+        FormatOptionModel {
+            format_id: "315".into(),
+            title: "2160p60 4K HDR (AV1 + Opus)".into(),
+            detail: "MKV · 1.48 GB · 14,900 kbps".into(),
+            selected: true,
+        },
+        FormatOptionModel {
+            format_id: "313".into(),
+            title: "2160p60 4K (VP9 + Opus)".into(),
+            detail: "WebM · 1.41 GB · 14,200 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "308".into(),
+            title: "1440p60 QHD (VP9 + Opus)".into(),
+            detail: "WebM · 892 MB · 8,950 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "299".into(),
+            title: "Most compatible · 1080p60 (H.264 + AAC)".into(),
+            detail: "MP4 · 640 MB · 6,400 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "248".into(),
+            title: "1080p Full HD (VP9 + Opus)".into(),
+            detail: "WebM · 486 MB · 4,880 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "298".into(),
+            title: "720p60 HD (H.264 + AAC)".into(),
+            detail: "MP4 · 290 MB · 2,840 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "135".into(),
+            title: "480p SD (H.264 + AAC)".into(),
+            detail: "MP4 · 142 MB · 1,410 kbps".into(),
+            selected: false,
+        },
+    ]))));
+    render_to_png(
+        adapter,
+        1340,
+        820,
+        &out_dir.join("slipstream-add-youtube.png"),
+    )
+}
+
+fn render_v42_mini_mode_preview(
+    take_adapter: &mut dyn FnMut() -> Result<Rc<MinimalSoftwareWindow>, String>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let mini = MiniModeWindow::new().map_err(|e| e.to_string())?;
+    let adapter = take_adapter()?;
+    let theme = mini.global::<Theme<'_>>();
+    configure_ui_fonts(&theme);
+    theme.set_is_light(preview_light(false));
+    theme.set_is_mono(false);
+    mini.set_speed_text("38.6 MB/s".into());
+    mini.set_active_count(3);
+    mini.set_overall_percent(68.4);
+    mini.set_items(
+        Rc::new(VecModel::from(vec![
+            MiniTransferRowModel {
+                id: "demo-1".into(),
+                filename: "ubuntu-24.04.2-desktop-amd64.iso".into(),
+                percent: 78.0,
+                speed_text: "18.4 MB/s".into(),
+                is_paused: false,
+            },
+            MiniTransferRowModel {
+                id: "demo-2".into(),
+                filename: "Alpine_Aerial_Master_4K_HDR.mkv".into(),
+                percent: 54.0,
+                speed_text: "14.2 MB/s".into(),
+                is_paused: false,
+            },
+            MiniTransferRowModel {
+                id: "demo-3".into(),
+                filename: "rust-1.86.0-x86_64-pc-windows-msvc.msi".into(),
+                percent: 91.5,
+                speed_text: "6.0 MB/s".into(),
+                is_paused: false,
+            },
+        ]))
+        .into(),
+    );
+    mini.show().map_err(|e| e.to_string())?;
+    render_to_png(
+        &adapter,
+        340,
+        224,
+        &out_dir.join("slipstream-mini-mode.png"),
+    )
+}
+
+fn render_v42_statistics_preview(
+    main: &MainWindow,
+    adapter: &Rc<MinimalSoftwareWindow>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    main.set_stats_enabled(true);
+    main.set_stats_total_downloaded("482.6 GB".into());
+    main.set_stats_total_uploaded("64.2 GB".into());
+    main.set_stats_completed_count("148".into());
+    main.set_stats_failed_count("3".into());
+    main.set_stats_peak_speed("94.8 MB/s".into());
+    main.set_stats_top_hosts(
+        Rc::new(VecModel::from(vec![
+            HostStatRowModel {
+                host: "releases.ubuntu.com".into(),
+                downloaded_text: "142.4 GB".into(),
+                completed_text: "24".into(),
+                failed_text: "0".into(),
+                reliability_text: "100%".into(),
+            },
+            HostStatRowModel {
+                host: "github.com".into(),
+                downloaded_text: "118.9 GB".into(),
+                completed_text: "62".into(),
+                failed_text: "1".into(),
+                reliability_text: "98%".into(),
+            },
+            HostStatRowModel {
+                host: "www.youtube.com".into(),
+                downloaded_text: "96.2 GB".into(),
+                completed_text: "39".into(),
+                failed_text: "1".into(),
+                reliability_text: "97%".into(),
+            },
+            HostStatRowModel {
+                host: "cdn.kernel.org".into(),
+                downloaded_text: "68.5 GB".into(),
+                completed_text: "15".into(),
+                failed_text: "0".into(),
+                reliability_text: "100%".into(),
+            },
+            HostStatRowModel {
+                host: "archive.org".into(),
+                downloaded_text: "56.6 GB".into(),
+                completed_text: "8".into(),
+                failed_text: "1".into(),
+                reliability_text: "89%".into(),
+            },
+        ]))
+        .into(),
+    );
+    main.set_stats_open(true);
+    let res = render_to_png(
+        adapter,
+        1340,
+        820,
+        &out_dir.join("slipstream-statistics.png"),
+    );
+    main.set_stats_open(false);
+    res
+}
+
+fn render_v42_settings_advanced_preview(
+    main: &MainWindow,
+    adapter: &Rc<MinimalSoftwareWindow>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let rows = |entries: &[(&str, &str, &str)]| {
+        ModelRc::from(Rc::new(VecModel::from(
+            entries
+                .iter()
+                .map(|(id, title, detail)| PowerSettingRow {
+                    id: (*id).into(),
+                    title: (*title).into(),
+                    detail: (*detail).into(),
+                })
+                .collect::<Vec<_>>(),
+        )))
+    };
+    main.set_set_power_rules(rows(&[
+        (
+            "releases.example.org",
+            "releases.example.org",
+            "8 connections · Browser-like · Auth HTTP",
+        ),
+        (
+            "*.cdn.example.net",
+            "*.cdn.example.net",
+            "4 connections · Direct",
+        ),
+    ]));
+    main.set_set_power_learned(rows(&[(
+        "mirror.example.org",
+        "mirror.example.org",
+        "2 connections",
+    )]));
+    main.set_set_power_helpers(rows(&[
+        ("yt-dlp", "yt-dlp", "Managed · 2026.02.21"),
+        ("ffmpeg", "FFmpeg", "Managed · 7.1.1"),
+        ("deno", "Deno JS Runtime", "Managed"),
+    ]));
+    main.set_set_rule_allow_https_to_http_auth(true);
+    main.set_set_remote_enabled(true);
+    main.set_set_pair_code("381546".into());
+    main.set_settings_open(true);
+    main.set_set_settings_tab(4);
+    let res = render_to_png(
+        adapter,
+        1340,
+        820,
+        &out_dir.join("slipstream-settings-advanced.png"),
+    );
+    main.set_settings_open(false);
+    res
+}
+
+fn render_v42_about_preview(
+    main: &MainWindow,
+    adapter: &Rc<MinimalSoftwareWindow>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    main.set_about_open(true);
+    let res = render_to_png(adapter, 1340, 820, &out_dir.join("slipstream-about.png"));
+    main.set_about_open(false);
+    res
+}
+
 fn main() -> Result<(), String> {
-    let out_dir = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let render_all_legacy = args.iter().any(|arg| arg == "--all");
+    let out_dir = args
+        .iter()
+        .find(|arg| !arg.starts_with("--"))
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .unwrap_or_else(|| std::path::PathBuf::from("docs/screenshots"));
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
     let last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>> = Rc::new(RefCell::new(None));
@@ -362,12 +621,75 @@ fn main() -> Result<(), String> {
     };
     slint::platform::set_platform(Box::new(platform)).map_err(|e| e.to_string())?;
 
-    let take_adapter = || -> Result<Rc<MinimalSoftwareWindow>, String> {
+    let mut take_adapter = || -> Result<Rc<MinimalSoftwareWindow>, String> {
         last_window
             .borrow_mut()
             .take()
             .ok_or_else(|| "Missing software window adapter".to_owned())
     };
+
+    // 1 & 2. Main Window Dark + Inspector & Light (1340x820)
+    {
+        let main = MainWindow::new().map_err(|e| e.to_string())?;
+        let adapter = take_adapter()?;
+        setup_demo_main(&main, false);
+        main.show().map_err(|e| e.to_string())?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("slipstream-desktop.png"))?;
+
+        // 3. Add Download YouTube Multi-Codec & Quality Selector + Quick Extract (1340x820)
+        render_v42_youtube_add_preview(&main, &adapter, &out_dir)?;
+        main.set_add_open(false);
+
+        // 6. Statistics Overlay (1340x820)
+        render_v42_statistics_preview(&main, &adapter, &out_dir)?;
+
+        // 7. Settings Advanced Tab (1340x820)
+        render_v42_settings_advanced_preview(&main, &adapter, &out_dir)?;
+
+        // 8. About 4.2.0 Dialog (1340x820)
+        render_v42_about_preview(&main, &adapter, &out_dir)?;
+    }
+
+    {
+        let main = MainWindow::new().map_err(|e| e.to_string())?;
+        let adapter = take_adapter()?;
+        setup_demo_main(&main, true);
+        main.show().map_err(|e| e.to_string())?;
+        render_to_png(&adapter, 1340, 820, &out_dir.join("slipstream-light.png"))?;
+    }
+
+    // 4. Floating Progress Window with live connection stepper (540x512)
+    {
+        let win = DownloadProgressWindow::new().map_err(|e| e.to_string())?;
+        let adapter = take_adapter()?;
+        let theme = win.global::<Theme<'_>>();
+        configure_ui_fonts(&theme);
+        theme.set_is_light(preview_light(false));
+        let demo = demo_telemetry_batch();
+        let models = ProgressModels::default();
+        models.attach(&win);
+        let http_transfer = demo
+            .transfers
+            .iter()
+            .find(|t| t.kind == slipstream_protocol::TransferKind::Http)
+            .unwrap_or(&demo.transfers[1]);
+        populate_progress_window(&models, &win, http_transfer, true);
+        let _ = win.show();
+        render_to_png(
+            &adapter,
+            540,
+            512,
+            &out_dir.join("slipstream-float-progress.png"),
+        )?;
+    }
+
+    // 5. Mini Mode floating bar (340x224)
+    render_v42_mini_mode_preview(&mut take_adapter, &out_dir)?;
+
+    if !render_all_legacy {
+        println!("Rendered 8 v4.2.0 preview PNGs into {}", out_dir.display());
+        return Ok(());
+    }
 
     let themes: &[bool] = match std::env::var("SLIPSTREAM_PREVIEW_THEME").as_deref() {
         Ok("light") => &[true],

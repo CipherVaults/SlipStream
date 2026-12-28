@@ -63,6 +63,7 @@ export component PowerSettingsPanel inherits VerticalLayout {
     in-out property <string> rule-cap: "";
     in-out property <string> rule-agent: "";
     in-out property <bool> rule-browser: false;
+    in-out property <bool> rule-allow-https-to-http-auth: false;
     in-out property <string> rule-headers: "";
     in-out property <string> rule-proxy-url: "";
     in-out property <int> rule-proxy: 0;
@@ -100,6 +101,10 @@ export component PowerSettingsPanel inherits VerticalLayout {
                 current-value: self.options[root.rule-proxy];
             }
             GhostButton { label: "Save Rule"; enabled: !root.power-busy && root.rule-host != ""; clicked => { root.power-action("rule-save", ""); } }
+        }
+        CheckBoxRow {
+            checked <=> root.rule-allow-https-to-http-auth;
+            label: "Allow HTTPS → HTTP auth redirect (same host only)";
         }
         if root.rule-proxy == 2 : StyledLineEdit { mono: true; text <=> root.rule-proxy-url; placeholder: "http://proxy.example.org:8080"; }
     }

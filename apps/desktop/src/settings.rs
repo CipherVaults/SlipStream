@@ -256,6 +256,28 @@ pub(crate) fn normalize(settings: &mut AppSettings, data_dir: &Path) -> io::Resu
     normalize_phase4_network_and_media(settings)
 }
 
+pub(crate) fn engine_site_rules(
+    rules: &[slipstream_protocol::SiteRule],
+) -> Vec<slipstream_engine::EngineSiteRule> {
+    rules
+        .iter()
+        .cloned()
+        .map(|rule| {
+            let allow_downgrade = rule.allow_https_to_http_auth;
+            slipstream_engine::EngineSiteRule::new(rule)
+                .with_allow_https_to_http_auth(allow_downgrade)
+        })
+        .collect()
+}
+
+pub(crate) fn normalize_torrent_watch_post_action(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rename" | "rename_added" => "rename".to_owned(),
+        "recycle" | "delete" => "recycle".to_owned(),
+        _ => "keep".to_owned(),
+    }
+}
+
 pub(crate) fn normalize_phase4_network_and_media(settings: &mut AppSettings) -> io::Result<()> {
     let mut patterns = HashSet::new();
     for rule in &mut settings.site_rules {
@@ -277,7 +299,7 @@ pub(crate) fn normalize_phase4_network_and_media(settings: &mut AppSettings) -> 
             validate_http_proxy_url(url).map_err(|error| invalid(error.to_string()))?;
         }
     }
-    slipstream_engine::SiteRuleMatcher::new(settings.site_rules.clone())
+    slipstream_engine::SiteRuleMatcher::new_with_options(engine_site_rules(&settings.site_rules))
         .map_err(|error| invalid(error.to_string()))?;
     for account in &settings.debrid_accounts {
         for key in [
@@ -533,6 +555,25 @@ fn normalize_phase2_automation(settings: &mut AppSettings) -> io::Result<()> {
             .filter(|q| !q.is_empty() && settings.queues.iter().any(|spec| spec.id == *q))
             .map(str::to_owned);
     }
+    settings.torrent_watch_post_action =
+        normalize_torrent_watch_post_action(&settings.torrent_watch_post_action);
+    settings.torrent_watch_save_dir = settings
+        .torrent_watch_save_dir
+        .as_deref()
+        .filter(|p| !p.trim().is_empty() || p.chars().any(char::is_control))
+        .map(|p| {
+            watch_directory(p)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid("non-Unicode watch save directory"))
+        })
+        .transpose()?;
+    settings.torrent_watch_queue = settings
+        .torrent_watch_queue
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && settings.queues.iter().any(|spec| spec.id == *q))
+        .map(str::to_owned);
     Ok(())
 }
 
@@ -600,6 +641,10 @@ fn normalize_phase3_bittorrent(settings: &mut AppSettings) -> io::Result<()> {
         .max_seed_minutes
         .filter(|&minutes| minutes > 0)
         .map(|minutes| minutes.clamp(1, 525_600));
+    settings.torrent_excluded_patterns =
+        slipstream_torrent::ExcludedFilePatterns::new(&settings.torrent_excluded_patterns)
+            .patterns()
+            .to_vec();
 
     let mut seen_rss = HashSet::new();
     for rule in &mut settings.rss_feeds {

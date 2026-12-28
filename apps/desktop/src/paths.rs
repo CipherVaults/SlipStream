@@ -257,6 +257,19 @@ pub(crate) enum RevealAction {
     OpenDir(PathBuf),
 }
 
+impl RevealAction {
+    pub(crate) fn selected_file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::SelectFile(raw) => raw
+                .to_str()
+                .and_then(|s| s.strip_prefix("/select,\""))
+                .and_then(|s| s.strip_suffix('"'))
+                .map(PathBuf::from),
+            Self::OpenDir(_) => None,
+        }
+    }
+}
+
 pub(crate) fn reveal_action(root: &Path, relative: Option<&str>) -> io::Result<RevealAction> {
     if let Some(relative) = relative {
         if let Some(target) = confined_target(root, relative)? {

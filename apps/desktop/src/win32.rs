@@ -63,11 +63,11 @@ use windows_sys::{
             },
             Input::KeyboardAndMouse::{GetActiveWindow, GetKeyState, VK_CONTROL, VK_SHIFT},
             Shell::{
-                Common::COMDLG_FILTERSPEC, SHBrowseForFolderW, SHGetPathFromIDListEx,
-                ShellExecuteW, BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE,
-                BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-                FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, GPFIDL_DEFAULT,
-                SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, ILCreateFromPathW, ILFree, SHBrowseForFolderW,
+                SHGetPathFromIDListEx, SHOpenFolderAndSelectItems, ShellExecuteW, BFFM_INITIALIZED,
+                BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+                FOS_PATHMUSTEXIST, GPFIDL_DEFAULT, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
                 BringWindowToTop, CreateWindowExW, DestroyWindow, FlashWindowEx, GetClassNameW,
@@ -331,6 +331,84 @@ pub fn release_dialog_topmost(hwnd: isize) {
     }
 }
 
+pub const FLOATING_DIALOG_CASCADE_PX: i32 = 28;
+
+pub fn clamp_dialog_position_in_work_area(
+    saved: (i32, i32),
+    window_size: (i32, i32),
+    work_area: (i32, i32, i32, i32),
+    cascade_index: i32,
+) -> (i32, i32) {
+    let (work_left, work_top, work_right, work_bottom) = work_area;
+    let (width, height) = (
+        window_size.0.min((work_right - work_left).max(0)),
+        window_size.1.min((work_bottom - work_top).max(0)),
+    );
+    let offset = (cascade_index.max(0) % 6) * FLOATING_DIALOG_CASCADE_PX;
+    let max_x = (work_right - width).max(work_left);
+    let max_y = (work_bottom - height).max(work_top);
+    let x = saved.0.saturating_add(offset).clamp(work_left, max_x);
+    let y = saved.1.saturating_add(offset).clamp(work_top, max_y);
+    (x, y)
+}
+
+pub fn window_position(hwnd: isize) -> Option<(i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd as HWND, &mut rect) } == 0 {
+        return None;
+    }
+    Some((rect.left, rect.top))
+}
+
+pub fn position_window_at(hwnd: isize, saved: Option<(i32, i32)>, cascade_index: i32) {
+    if hwnd == 0 {
+        return;
+    }
+    let Some((saved_x, saved_y)) = saved else {
+        center_window_on_active_monitor(hwnd, cascade_index);
+        return;
+    };
+    let hwnd_raw = hwnd as HWND;
+    let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
+    monitor_info.cbSize = size_of::<MONITORINFO>() as u32;
+    let mut window: RECT = unsafe { std::mem::zeroed() };
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: saved_x,
+                y: saved_y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        if monitor.is_null()
+            || GetMonitorInfoW(monitor, &mut monitor_info) == 0
+            || GetWindowRect(hwnd_raw, &mut window) == 0
+        {
+            center_window_on_active_monitor(hwnd, cascade_index);
+            return;
+        }
+        let work = monitor_info.rcWork;
+        let current_width = window.right - window.left;
+        let current_height = window.bottom - window.top;
+        let width = current_width.min(work.right - work.left);
+        let height = current_height.min(work.bottom - work.top);
+        let (x, y) = clamp_dialog_position_in_work_area(
+            (saved_x, saved_y),
+            (width, height),
+            (work.left, work.top, work.right, work.bottom),
+            cascade_index,
+        );
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if width == current_width && height == current_height {
+            flags |= SWP_NOSIZE;
+        }
+        SetWindowPos(hwnd_raw, null_mut(), x, y, width, height, flags);
+    }
+}
+
 pub fn center_window_on_active_monitor(hwnd: isize, cascade_index: i32) {
     if hwnd == 0 {
         return;
@@ -367,7 +445,7 @@ pub fn center_window_on_active_monitor(hwnd: isize, cascade_index: i32) {
         let current_height = window.bottom - window.top;
         let width = current_width.min(work.right - work.left);
         let height = current_height.min(work.bottom - work.top);
-        let offset = (cascade_index % 5) * 24;
+        let offset = (cascade_index.max(0) % 6) * FLOATING_DIALOG_CASCADE_PX;
         let center = |start: i32, end: i32, size: i32| {
             let last = (end - size).max(start);
             (start + (last - start) / 2 + offset).clamp(start, last)
@@ -383,7 +461,26 @@ pub fn center_window_on_active_monitor(hwnd: isize, cascade_index: i32) {
 }
 
 pub fn position_drop_basket(hwnd: isize) {
+    position_drop_basket_at(hwnd, None);
+}
+
+pub fn position_drop_basket_at(hwnd: isize, saved: Option<(i32, i32)>) {
     if hwnd == 0 {
+        return;
+    }
+    if let Some((saved_x, saved_y)) = saved {
+        position_window_at(hwnd, Some((saved_x, saved_y)), 0);
+        unsafe {
+            SetWindowPos(
+                hwnd as HWND,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         return;
     }
     let hwnd = hwnd as HWND;
@@ -432,6 +529,74 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
+    }
+}
+
+/// Reveal `path` in Windows Explorer by reusing an already-open window for its parent folder
+/// when available and highlighting the item via `SHOpenFolderAndSelectItems`.
+pub fn reveal_file_in_explorer(path: &Path) -> io::Result<()> {
+    let clean = local_drive_path(path)?;
+    let raw: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Explorer reveal path",
+        ));
+    }
+    // Strip `\\?\` extended prefix because `ILCreateFromPathW` expects a standard Win32 path.
+    let mut wide: Vec<u16> = if raw.starts_with(&[92, 92, 63, 92]) {
+        raw[4..].to_vec()
+    } else {
+        raw
+    };
+    wide.push(0);
+
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    fn invoke_on_sta(wide: &[u16]) -> Result<(), i32> {
+        struct StaGuard;
+        impl Drop for StaGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+        struct PidlGuard(*mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST);
+        impl Drop for PidlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ILFree(self.0) };
+                }
+            }
+        }
+
+        let init = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        if init < 0 {
+            return Err(init);
+        }
+        let _sta = StaGuard;
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if pidl.is_null() {
+            return Err(-1);
+        }
+        let _pidl = PidlGuard(pidl);
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, null(), 0) };
+        if hr < 0 {
+            return Err(hr);
+        }
+        Ok(())
+    }
+
+    match invoke_on_sta(&wide) {
+        Ok(()) => Ok(()),
+        Err(RPC_E_CHANGED_MODE) => std::thread::spawn(move || invoke_on_sta(&wide))
+            .join()
+            .map_err(|_| io::Error::other("Explorer reveal STA thread panicked"))?
+            .map_err(|hr| {
+                io::Error::other(format!("SHOpenFolderAndSelectItems failed (0x{hr:08x})"))
+            }),
+        Err(hr) => Err(io::Error::other(format!(
+            "SHOpenFolderAndSelectItems failed (0x{hr:08x})"
+        ))),
     }
 }
 
@@ -1470,5 +1635,35 @@ mod tests {
         // Under #[cfg(test)], power actions are strictly safe no-ops.
         assert!(execute_power_action(slipstream_protocol::PostQueueAction::Shutdown).is_ok());
         assert!(execute_power_action(slipstream_protocol::PostQueueAction::Sleep).is_ok());
+    }
+
+    #[test]
+    fn dialog_position_clamps_to_work_area_with_28px_cascade() {
+        assert_eq!(FLOATING_DIALOG_CASCADE_PX, 28);
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(
+            clamp_dialog_position_in_work_area((200, 150), (500, 300), work, 0),
+            (200, 150)
+        );
+        assert_eq!(
+            clamp_dialog_position_in_work_area((200, 150), (500, 300), work, 1),
+            (228, 178)
+        );
+        assert_eq!(
+            clamp_dialog_position_in_work_area((200, 150), (500, 300), work, 6),
+            (200, 150)
+        );
+        // Off-screen coordinates clamp inside the work area.
+        assert_eq!(
+            clamp_dialog_position_in_work_area((9999, -400), (500, 300), work, 0),
+            (1420, 0)
+        );
+    }
+
+    #[test]
+    fn reveal_file_in_explorer_rejects_relative_and_unc_paths() {
+        assert!(reveal_file_in_explorer(Path::new("")).is_err());
+        assert!(reveal_file_in_explorer(Path::new(r"relative\file.bin")).is_err());
+        assert!(reveal_file_in_explorer(Path::new(r"\\server\share\file.bin")).is_err());
     }
 }

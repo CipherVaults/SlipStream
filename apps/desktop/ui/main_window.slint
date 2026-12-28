@@ -47,6 +47,7 @@ import {
     RefreshLinkOverlay,
     VerifyShaOverlay,
     StatisticsOverlay,
+    AboutOverlay,
 } from "./dialogs.slint";
 
 component TransferKindIcon inherits Image {
@@ -703,6 +704,8 @@ export component MainWindow inherits Window {
 
     // Transfer lists & selection
     in property <bool> compact-table-view: false;
+    in property <bool> show-row-numbers: false;
+    in property <bool> show-seeds-column: false;
     in property <string> sort-column: "date";
     in property <bool> sort-ascending: false;
     in property <int> selected-count: 0;
@@ -729,7 +732,7 @@ export component MainWindow inherits Window {
     in property <[LogEntryModel]> log-entries: [];
     in property <bool> show-drop-basket: false;
     property <bool> has-transfers: root.transfer-rows.length > 0;
-    property <bool> modal-open: root.remove-confirm-open || root.add-open || root.settings-open || root.stats-open
+    property <bool> modal-open: root.remove-confirm-open || root.add-open || root.settings-open || root.stats-open || root.about-open
         || root.zip-preview-open || root.palette-open || root.refresh-open || root.verify-open || root.create-torrent-open || root.grabber-open;
     in-out property <string> selected-id: "";
     in property <[PlaylistGroupModel]> playlist-groups: [];
@@ -756,6 +759,7 @@ export component MainWindow inherits Window {
     in property <bool> exit-countdown-active: false;
     in property <int> exit-countdown-seconds: 10;
     in property <int> missing-completed-count: 0;
+    in-out property <bool> about-open: false;
     in-out property <bool> stats-open: false;
     in-out property <bool> stats-enabled: true;
     in property <string> stats-total-downloaded: "0 B";
@@ -824,6 +828,7 @@ export component MainWindow inherits Window {
     in property <string> add-probe-meta: "";
     in property <bool> add-is-playlist: false;
     in property <bool> add-can-load-playlist: false;
+    in property <bool> add-video-in-playlist-prompt: false;
     in-out property <int> add-playlist-quality-index: 0;
     in property <int> add-playlist-count: 0;
     in property <bool> add-whole-playlist: false;
@@ -886,6 +891,9 @@ export component MainWindow inherits Window {
     in-out property <string> set-max-concurrent: "4";
     in-out property <string> set-speed-limit-mbps: "";
     in-out property <bool> set-close-to-tray: true;
+    in-out property <bool> set-hide-tray-icon: false;
+    in-out property <bool> set-show-row-numbers: false;
+    in-out property <bool> set-show-seeds-column: false;
     in-out property <bool> set-auto-defender-scan: true;
     in-out property <bool> set-monitor-clipboard: false;
     in-out property <bool> set-helper-auto: true;
@@ -916,6 +924,7 @@ export component MainWindow inherits Window {
     in-out property <string> set-rule-cap: "";
     in-out property <string> set-rule-agent: "";
     in-out property <bool> set-rule-browser: false;
+    in-out property <bool> set-rule-allow-https-to-http-auth: false;
     in-out property <string> set-rule-headers: "";
     in-out property <string> set-rule-proxy-url: "";
     in-out property <int> set-rule-proxy: 0;
@@ -1006,6 +1015,10 @@ export component MainWindow inherits Window {
     in-out property <int> set-new-queue-post-action: 0;
     in property <[WatchFolderItem]> set-watch-folders: [];
     in-out property <bool> set-watch-delete-after-add: false;
+    in-out property <int> set-watch-post-action-index: 0;
+    in-out property <string> set-watch-save-dir: "";
+    in property <[string]> set-watch-queue-options: ["Default queue"];
+    in-out property <int> set-watch-queue-index: 0;
     in-out property <bool> set-auto-extract-enabled: false;
     in-out property <bool> set-auto-extract-subfolder: true;
     in-out property <bool> set-auto-extract-overwrite: false;
@@ -1026,6 +1039,7 @@ export component MainWindow inherits Window {
     in-out property <string> set-bt-max-seed-ratio: "";
     in-out property <string> set-bt-max-seed-minutes: "";
     in-out property <bool> set-bt-stop-seeding-on-limit: true;
+    in-out property <string> set-bt-excluded-patterns: "";
     in property <[RssFeedRuleItem]> set-rss-feeds: [];
     in-out property <string> set-new-rss-name: "";
     in-out property <string> set-new-rss-url: "";
@@ -1105,6 +1119,7 @@ export component MainWindow inherits Window {
     callback open-settings-clicked();
     callback open-palette-clicked();
     callback open-stats-clicked();
+    callback open-about-clicked();
     callback toggle-mini-mode-clicked();
     callback remove-missing-completed-clicked();
     callback cancel-exit-countdown-clicked();
@@ -1178,6 +1193,10 @@ export component MainWindow inherits Window {
     callback add-cancel-torrent-preview-clicked();
     callback add-probe-clicked();
     callback add-load-playlist-clicked();
+    callback add-choose-single-video-clicked();
+    callback add-choose-whole-playlist-clicked();
+    callback add-download-subtitles-only-clicked();
+    callback add-download-thumbnail-only-clicked();
     callback add-browse-torrent-clicked();
     callback torrent-preview-file-toggled(int);
     callback torrent-preview-select-all();
@@ -1222,6 +1241,8 @@ export component MainWindow inherits Window {
     callback settings-toggle-rss-feed-clicked(string);
     callback settings-poll-rss-now-clicked();
     callback settings-open-create-torrent-clicked();
+    callback settings-browse-watch-save-dir-clicked();
+    callback settings-load-recommended-exclusions-clicked();
     callback create-torrent-browse-source-file-clicked();
     callback create-torrent-browse-source-folder-clicked();
     callback create-torrent-browse-output-clicked();
@@ -1285,6 +1306,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.about-open) { root.about-open = false; return accept; }
                 if (root.stats-open) { root.stats-open = false; return accept; }
                 if (root.zip-preview-open) { root.zip-preview-close-clicked(); return accept; }
                 if (root.create-torrent-open) { root.create-torrent-close-requested(); return accept; }
@@ -1372,6 +1394,32 @@ export component MainWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     text: "DEMO";
                                     tone: 3;
+                                }
+                                if !root.demo-mode : Rectangle {
+                                    width: ver-txt.preferred-width + 12px;
+                                    height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 10px;
+                                    background: ver-ta.has-hover ? Theme.bg-hover : Theme.bg-input;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+
+                                    ver-txt := Text {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: root.version-label;
+                                        font-family: Theme.font-mono;
+                                        font-size: 10.5px;
+                                        font-weight: Theme.semibold;
+                                        color: Theme.text-2;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    ver-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-about-clicked(); }
+                                    }
                                 }
                             }
                         }
@@ -2078,6 +2126,8 @@ export component MainWindow inherits Window {
                                         x: table-scroll.content-x;
                                         width: table-scroll.content-width;
                                         heading: true;
+                                        show-row-numbers: root.show-row-numbers;
+                                        show-seeds-column: root.show-seeds-column;
                                         sort-column: root.sort-column;
                                         sort-ascending: root.sort-ascending;
                                         sort(column) => { root.sort-changed(column); }
@@ -2088,13 +2138,15 @@ export component MainWindow inherits Window {
                                     y: 34px;
                                     width: parent.width;
                                     height: parent.height - self.y;
-                                    content-width: Math.max(self.visible-width, 638px);
+                                    content-width: Math.max(self.visible-width, 638px + (root.show-row-numbers ? 44px : 0px) + (root.show-seeds-column ? 66px : 0px));
                                     content-height: Math.max(self.visible-height, table-content.min-height);
                                     table-content := VerticalLayout {
                                         width: table-scroll.content-width;
                                         alignment: start;
                                         for item in root.transfer-rows : TransferTableRow {
                                             item: item;
+                                            show-row-numbers: root.show-row-numbers;
+                                            show-seeds-column: root.show-seeds-column;
                                             clicked => { shortcuts.focus(); root.select-transfer(item.id); }
                                             double-clicked => {
                                                 if item.is-completed { root.open-completed-file(item.id); }
@@ -3139,6 +3191,9 @@ export component MainWindow inherits Window {
                 max-concurrent <=> root.set-max-concurrent;
                 speed-limit-mbps <=> root.set-speed-limit-mbps;
                 close-to-tray <=> root.set-close-to-tray;
+                hide-tray-icon <=> root.set-hide-tray-icon;
+                show-row-numbers <=> root.set-show-row-numbers;
+                show-seeds-column <=> root.set-show-seeds-column;
                 auto-defender-scan <=> root.set-auto-defender-scan;
                 monitor-clipboard <=> root.set-monitor-clipboard;
                 helper-auto <=> root.set-helper-auto;
@@ -3169,6 +3224,7 @@ export component MainWindow inherits Window {
                 rule-cap <=> root.set-rule-cap;
                 rule-agent <=> root.set-rule-agent;
                 rule-browser <=> root.set-rule-browser;
+                rule-allow-https-to-http-auth <=> root.set-rule-allow-https-to-http-auth;
                 rule-headers <=> root.set-rule-headers;
                 rule-proxy-url <=> root.set-rule-proxy-url;
                 rule-proxy <=> root.set-rule-proxy;
@@ -3237,6 +3293,10 @@ export component MainWindow inherits Window {
                 new-queue-post-action <=> root.set-new-queue-post-action;
                 watch-folders: root.set-watch-folders;
                 watch-delete-after-add <=> root.set-watch-delete-after-add;
+                watch-post-action-index <=> root.set-watch-post-action-index;
+                watch-save-dir <=> root.set-watch-save-dir;
+                watch-queue-options: root.set-watch-queue-options;
+                watch-queue-index <=> root.set-watch-queue-index;
                 auto-extract-enabled <=> root.set-auto-extract-enabled;
                 auto-extract-subfolder <=> root.set-auto-extract-subfolder;
                 auto-extract-overwrite <=> root.set-auto-extract-overwrite;
@@ -3258,6 +3318,7 @@ export component MainWindow inherits Window {
                 bt-max-seed-minutes <=> root.set-bt-max-seed-minutes;
                 bt-max-other-seeds <=> root.set-bt-max-other-seeds;
                 bt-stop-seeding-on-limit <=> root.set-bt-stop-seeding-on-limit;
+                bt-excluded-patterns <=> root.set-bt-excluded-patterns;
                 delete-to-recycle-bin <=> root.set-delete-to-recycle-bin;
                 speed-unit-bits <=> root.set-speed-unit-bits;
                 stats-enabled <=> root.set-stats-enabled;
@@ -3315,6 +3376,9 @@ export component MainWindow inherits Window {
                 toggle-rss-feed-clicked(id) => { root.settings-toggle-rss-feed-clicked(id); }
                 poll-rss-now-clicked => { root.settings-poll-rss-now-clicked(); }
                 open-create-torrent-clicked => { root.settings-open-create-torrent-clicked(); }
+                open-about-clicked => { root.open-about-clicked(); }
+                browse-watch-save-dir-clicked => { root.settings-browse-watch-save-dir-clicked(); }
+                load-recommended-exclusions-clicked => { root.settings-load-recommended-exclusions-clicked(); }
             }
 
             SiteGrabberOverlay {
@@ -3382,6 +3446,7 @@ export component MainWindow inherits Window {
                 probe-meta: root.add-probe-meta;
                 is-playlist: root.add-is-playlist;
                 can-load-playlist: root.add-can-load-playlist;
+                video-in-playlist-prompt: root.add-video-in-playlist-prompt;
                 playlist-quality-index <=> root.add-playlist-quality-index;
                 playlist-count: root.add-playlist-count;
                 whole-playlist: root.add-whole-playlist;
@@ -3443,6 +3508,10 @@ export component MainWindow inherits Window {
                 source-edited(val) => { root.add-source-edited(val); }
                 probe-clicked => { root.add-probe-clicked(); }
                 load-playlist-clicked => { root.add-load-playlist-clicked(); }
+                choose-single-video-clicked => { root.add-choose-single-video-clicked(); }
+                choose-whole-playlist-clicked => { root.add-choose-whole-playlist-clicked(); }
+                download-subtitles-only-clicked => { root.add-download-subtitles-only-clicked(); }
+                download-thumbnail-only-clicked => { root.add-download-thumbnail-only-clicked(); }
                 cancel-torrent-preview-clicked => { root.add-cancel-torrent-preview-clicked(); }
                 browse-torrent-clicked => { root.add-browse-torrent-clicked(); }
                 browse-save-dir-clicked => { root.add-browse-save-dir-clicked(); }
@@ -3487,6 +3556,12 @@ export component MainWindow inherits Window {
                 close-requested => { root.stats-open = false; }
                 toggle-enabled(v) => { root.stats-toggle-enabled(v); }
                 reset-clicked => { root.stats-reset-clicked(); }
+            }
+
+            AboutOverlay {
+                open <=> root.about-open;
+                version-text: root.version-label;
+                close-requested => { root.about-open = false; }
             }
 
             VerifyShaOverlay {

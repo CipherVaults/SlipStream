@@ -450,6 +450,7 @@ struct AddDialogRuntime {
     generation: u64,
     source: String,
     probe: Option<MediaProbeResult>,
+    video_in_playlist_urls: Option<(String, String)>,
     media_probe_cancel: Option<CancellationToken>,
     seeded_headers: HashMap<String, String>,
     seeded_origin: Option<String>,
@@ -720,16 +721,21 @@ fn apply_native_window_chrome(window: &slint::Window) {
     });
 }
 
-fn foreground_dialog(window: &slint::Window, cascade: i32) {
+fn foreground_dialog_at(window: &slint::Window, saved: Option<(i32, i32)>, cascade: i32) {
     apply_native_window_chrome(window);
     let hwnd = hwnd_of(window);
-    win32::center_window_on_active_monitor(hwnd, cascade);
+    win32::position_window_at(hwnd, saved, cascade);
     if win32::bring_dialog_to_front(hwnd) {
         slint::Timer::single_shot(Duration::from_millis(750), move || {
             win32::release_dialog_topmost(hwnd);
         });
     }
     window.with_winit_window(|window| window.focus_window());
+}
+
+#[allow(dead_code)]
+fn foreground_dialog(window: &slint::Window, cascade: i32) {
+    foreground_dialog_at(window, None, cascade);
 }
 
 fn drag_slint_window(window: &slint::Window) {
@@ -968,6 +974,9 @@ fn same_transfer_row(a: &TransferRowModel, b: &TransferRowModel) -> bool {
         && a.can_pause_resume == b.can_pause_resume
         && a.playlist_index_text == b.playlist_index_text
         && a.format_summary == b.format_summary
+        && a.file_missing == b.file_missing
+        && a.row_number_text == b.row_number_text
+        && a.seeds_text == b.seeds_text
 }
 
 fn peer_rows(summary: &TorrentPeerSummary) -> Vec<TorrentPeerRowModel> {
@@ -1095,6 +1104,8 @@ fn transfer_category(transfer: &TransferSnapshot) -> &str {
 fn transfer_to_row(
     t: &TransferSnapshot,
     compact: bool,
+    row_number: usize,
+    file_missing: bool,
     segments: &mut HashMap<String, Rc<VecModel<f32>>>,
 ) -> TransferRowModel {
     let (percent, progress_label) = format_transfer_percent(t);
@@ -1220,7 +1231,13 @@ fn transfer_to_row(
             .unwrap_or_default()
             .into(),
         format_summary: t.format_tags.first().cloned().unwrap_or_default().into(),
-        file_missing: AppState::is_completed_file_missing(t),
+        file_missing,
+        row_number_text: row_number.to_string().into(),
+        seeds_text: if is_torrent {
+            t.active_peers.to_string().into()
+        } else {
+            "—".into()
+        },
     }
 }
 
@@ -1449,6 +1466,28 @@ impl DesktopModels {
         selection: &mut TransferSelection,
         categories: &[DownloadCategory],
     ) {
+        self.apply_telemetry_snapshot_with_app(
+            main,
+            batch,
+            speed_history,
+            expanded_playlists,
+            selection,
+            categories,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_telemetry_snapshot_with_app(
+        &mut self,
+        main: &MainWindow,
+        batch: &TelemetryBatch,
+        speed_history: &[u64],
+        expanded_playlists: &HashSet<String>,
+        selection: &mut TransferSelection,
+        categories: &[DownloadCategory],
+        app: Option<&AppState>,
+    ) {
         let counts = compute_nav_counts(&batch.transfers);
         main.set_count_all(counts.all);
         main.set_count_active(counts.active);
@@ -1462,11 +1501,13 @@ impl DesktopModels {
             format_speed_with_unit(batch.aggregate_down_bps, speed_bits).into(),
         );
         main.set_speed_up_text(format_speed_with_unit(batch.aggregate_up_bps, speed_bits).into());
-        let missing_count = batch
-            .transfers
-            .iter()
-            .filter(|t| AppState::is_completed_file_missing(t))
-            .count() as i32;
+        let is_missing = |t: &TransferSnapshot| {
+            app.map_or_else(
+                || AppState::is_completed_file_missing(t),
+                |a| a.is_completed_file_missing_for(t),
+            )
+        };
+        let missing_count = batch.transfers.iter().filter(|t| is_missing(t)).count() as i32;
         main.set_missing_completed_count(missing_count);
         let summary = if batch.active_count > 0 {
             format!(
@@ -1586,8 +1627,14 @@ impl DesktopModels {
             .iter()
             .map(|c| (c.id.as_str(), c.name.as_str()))
             .collect();
-        let mut make_row = |transfer: &TransferSnapshot, compact| {
-            let mut row = transfer_to_row(transfer, compact, &mut self.row_segment_models);
+        let mut make_row = |transfer: &TransferSnapshot, compact, row_number: usize| {
+            let mut row = transfer_to_row(
+                transfer,
+                compact,
+                row_number,
+                is_missing(transfer),
+                &mut self.row_segment_models,
+            );
             row.category_name = category_names
                 .get(transfer_category(transfer))
                 .copied()
@@ -1596,7 +1643,11 @@ impl DesktopModels {
             row.selected = selection.selected_ids.contains(&transfer.id);
             row
         };
-        let rows = visible.iter().map(|t| make_row(t, false)).collect();
+        let rows = visible
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| make_row(t, false, idx + 1))
+            .collect();
         let playlist_groups = playlists
             .into_iter()
             .map(|(title, pid, items)| {
@@ -1649,7 +1700,11 @@ impl DesktopModels {
                 if speed_sum > 0 {
                     summary_parts.push(format_speed(speed_sum));
                 }
-                let row_models = items.iter().map(|t| make_row(t, true)).collect();
+                let row_models = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| make_row(t, true, idx + 1))
+                    .collect();
                 let item_model = self.playlist_item_models.entry(pid.to_owned()).or_default();
                 reconcile_vec_model_by_key(
                     item_model,
@@ -2042,6 +2097,19 @@ impl ControllerState {
             .collect();
         self.main
             .set_set_watch_folders(ModelRc::from(Rc::new(VecModel::from(watch_rows))));
+        let watch_queue_options: Vec<SharedString> =
+            std::iter::once(SharedString::from("Default queue"))
+                .chain(self.draft_queues.iter().map(|q| q.name.as_str().into()))
+                .collect();
+        let current_watch_q = self.main.get_set_watch_queue_index();
+        let max_watch_q = watch_queue_options.len().saturating_sub(1) as i32;
+        self.main
+            .set_set_watch_queue_options(ModelRc::from(Rc::new(VecModel::from(
+                watch_queue_options,
+            ))));
+        if current_watch_q > max_watch_q {
+            self.main.set_set_watch_queue_index(0);
+        }
     }
 
     fn sync_rss_feeds(&self, rules: &[RssFeedRule]) {
@@ -2117,15 +2185,72 @@ impl ControllerState {
         }
     }
 
+    fn sync_tray_icon(&mut self, hide: bool) {
+        if self.demo_mode || hide {
+            self._tray_icon = None;
+            self.tray_menu_ids = TrayMenuIds::default();
+            return;
+        }
+        if self._tray_icon.is_none() {
+            if let Some((icon, ids)) = build_tray_icon() {
+                if let Some(item) = &ids.drop_basket {
+                    item.set_checked(self.main.get_show_drop_basket());
+                }
+                self._tray_icon = Some(icon);
+                self.tray_menu_ids = ids;
+            }
+        }
+    }
+
+    fn saved_dialog_position(&self, kind: &str) -> Option<(i32, i32)> {
+        self.app
+            .as_ref()?
+            .settings()
+            .dialog_positions
+            .get(kind)
+            .map(|pos| (pos.x, pos.y))
+    }
+
+    fn remember_dialog_position(
+        &mut self,
+        kind: &'static str,
+        window: &slint::Window,
+        cascade: i32,
+    ) {
+        let Some(app) = &self.app else { return };
+        let Some((raw_x, raw_y)) = win32::window_position(hwnd_of(window)) else {
+            return;
+        };
+        let offset = cascade.rem_euclid(6) * win32::FLOATING_DIALOG_CASCADE_PX;
+        let pos = slipstream_protocol::DialogPosition {
+            x: raw_x.saturating_sub(offset),
+            y: raw_y.saturating_sub(offset),
+        };
+        if app.settings().dialog_positions.get(kind) == Some(&pos) {
+            return;
+        }
+        self.queue_settings_save(
+            move |settings| {
+                settings.dialog_positions.insert(kind.to_owned(), pos);
+            },
+            |_, _| {},
+        );
+    }
+
     fn load_preferences(&mut self, settings: &AppSettings) {
         let table_changed = self.main.get_compact_table_view() != settings.compact_table_view
             || self.main.get_sort_column().as_str() != settings.sort_column
-            || self.main.get_sort_ascending() != settings.sort_ascending;
+            || self.main.get_sort_ascending() != settings.sort_ascending
+            || self.main.get_show_row_numbers() != settings.show_row_numbers
+            || self.main.get_show_seeds_column() != settings.show_seeds_column;
         self.main
             .set_compact_table_view(settings.compact_table_view);
+        self.main.set_show_row_numbers(settings.show_row_numbers);
+        self.main.set_show_seeds_column(settings.show_seeds_column);
         self.main
             .set_sort_column(settings.sort_column.as_str().into());
         self.main.set_sort_ascending(settings.sort_ascending);
+        self.sync_tray_icon(settings.hide_tray_icon);
         self.set_basket_visible(settings.show_drop_basket);
         if table_changed {
             self.refresh_views();
@@ -2204,7 +2329,10 @@ impl ControllerState {
             item.set_checked(visible);
         }
         if !visible {
-            if let Some(basket) = &self.drop_basket {
+            if let Some(basket) = self.drop_basket.as_ref().map(|b| b.clone_strong()) {
+                if basket.window().is_visible() {
+                    self.remember_dialog_position("drop_basket", basket.window(), 0);
+                }
                 let _ = basket.hide();
             }
             return;
@@ -2216,6 +2344,14 @@ impl ControllerState {
                     basket.on_start_drag(move || {
                         if let Some(basket) = weak.upgrade() {
                             drag_slint_window(basket.window());
+                            let w2 = basket.as_weak();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_controller(|ctrl| {
+                                    if let Some(b) = w2.upgrade() {
+                                        ctrl.remember_dialog_position("drop_basket", b.window(), 0);
+                                    }
+                                });
+                            });
                         }
                     });
                     basket.on_show_main(|| with_controller(ControllerState::show_main_window));
@@ -2253,11 +2389,12 @@ impl ControllerState {
         }
         if let Some(basket) = &self.drop_basket {
             if !basket.window().is_visible() {
+                let saved = self.saved_dialog_position("drop_basket");
                 if let Err(error) = basket.show() {
                     self.show_toast(format!("Could not show Drop Basket: {error}"), true);
                 } else {
                     apply_native_window_chrome(basket.window());
-                    win32::position_drop_basket(hwnd_of(basket.window()));
+                    win32::position_drop_basket_at(hwnd_of(basket.window()), saved);
                 }
             }
         }
@@ -2439,13 +2576,14 @@ impl ControllerState {
         if !active_queue.is_empty() && !self.queues.iter().any(|q| q.id == active_queue.as_str()) {
             self.main.set_active_queue_filter("".into());
         }
-        self.models.apply_telemetry_snapshot(
+        self.models.apply_telemetry_snapshot_with_app(
             &self.main,
             batch,
             &sparkline_samples(&self.speed_history),
             &self.expanded_playlists,
             &mut self.selection,
             &self.categories,
+            self.app.as_deref(),
         );
         self.models.sync_queues(&batch.transfers, &self.queues);
         self.sync_automation_status();
@@ -3278,7 +3416,7 @@ impl ControllerState {
         let source = self.main.get_add_source_text();
         if is_torrent_input(&source) {
             self.trigger_torrent_preview();
-        } else if should_auto_probe(&source) {
+        } else if self.add_state.video_in_playlist_urls.is_none() && should_auto_probe(&source) {
             self.trigger_probe(None);
         }
     }
@@ -3342,6 +3480,10 @@ impl ControllerState {
     }
 
     fn update_add_source_classification(&mut self, source: &str) {
+        self.add_state.video_in_playlist_urls =
+            slipstream_media::classify_video_in_playlist_url(source);
+        self.main
+            .set_add_video_in_playlist_prompt(self.add_state.video_in_playlist_urls.is_some());
         self.main
             .set_add_can_load_playlist(can_load_full_playlist(source));
         self.main
@@ -3367,6 +3509,26 @@ impl ControllerState {
         self.main.set_add_footer_hint(hint.into());
     }
 
+    fn choose_video_in_playlist(&mut self, whole_playlist: bool) {
+        let Some((single_url, playlist_url)) = self.add_state.video_in_playlist_urls.take() else {
+            return;
+        };
+        let chosen = if whole_playlist {
+            playlist_url
+        } else {
+            single_url
+        };
+        self.main.set_add_video_in_playlist_prompt(false);
+        self.add_state.source = chosen.clone();
+        self.add_state.generation = self.add_state.generation.wrapping_add(1);
+        self.main.set_add_source_text(chosen.clone().into());
+        self.clear_add_probe_ui();
+        self.update_add_source_classification(&chosen);
+        self.add_state.video_in_playlist_urls = None;
+        self.main.set_add_video_in_playlist_prompt(false);
+        self.trigger_probe(Some(whole_playlist));
+    }
+
     fn open_confirm_dialog(&mut self, pending_id: &str) {
         let Some(app) = &self.app else { return };
         let Ok(preview) = app.get_pending_download(pending_id) else {
@@ -3374,14 +3536,18 @@ impl ControllerState {
         };
         let settings = app.settings();
         if let Some(existing) = self.confirm_windows.get(pending_id) {
-            let _ = existing.window.show();
-            foreground_dialog(existing.window.window(), existing.cascade);
+            let win = existing.window.clone_strong();
+            let cascade = existing.cascade;
+            let saved = self.saved_dialog_position("confirm");
+            let _ = win.show();
+            foreground_dialog_at(win.window(), saved, cascade);
             return;
         }
         let Ok(win) = DownloadConfirmWindow::new() else {
             return;
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
+        let cascade = self.confirm_windows.len() as i32;
 
         let cat_idx = settings
             .categories
@@ -3407,6 +3573,14 @@ impl ControllerState {
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
                 drag_slint_window(w.window());
+                let w2 = w.as_weak();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        if let Some(w) = w2.upgrade() {
+                            ctrl.remember_dialog_position("confirm", w.window(), cascade);
+                        }
+                    });
+                });
             }
         });
 
@@ -3443,7 +3617,9 @@ impl ControllerState {
                 if let Some(app) = &ctrl.app {
                     app.cancel_pending_download(&pid_close);
                 }
-                ctrl.confirm_windows.remove(&pid_close);
+                if let Some(entry) = ctrl.confirm_windows.remove(&pid_close) {
+                    ctrl.remember_dialog_position("confirm", entry.window.window(), entry.cascade);
+                }
             });
             if keep_open {
                 slint::CloseRequestResponse::KeepWindowShown
@@ -3517,9 +3693,9 @@ impl ControllerState {
             with_controller(|ctrl| ctrl.submit_confirm(&pid_start, true));
         });
 
+        let saved = self.saved_dialog_position("confirm");
         let _ = win.show();
-        let cascade = self.confirm_windows.len() as i32;
-        foreground_dialog(win.window(), cascade);
+        foreground_dialog_at(win.window(), saved, cascade);
 
         self.confirm_windows.insert(
             pending_id.to_owned(),
@@ -3535,6 +3711,7 @@ impl ControllerState {
 
     fn close_confirm_dialog(&mut self, pending_id: &str) {
         if let Some(entry) = self.confirm_windows.remove(pending_id) {
+            self.remember_dialog_position("confirm", entry.window.window(), entry.cascade);
             let _ = entry.window.hide();
         }
     }
@@ -3802,14 +3979,18 @@ impl ControllerState {
         if let Some(entry) = self.progress_windows.get_mut(transfer_id) {
             populate_progress_window(&entry.models, &entry.window, &transfer, !entry.speed_dirty);
             entry.snapshot = transfer;
-            let _ = entry.window.show();
-            foreground_dialog(entry.window.window(), entry.cascade);
+            let win = entry.window.clone_strong();
+            let cascade = entry.cascade;
+            let saved = self.saved_dialog_position("progress");
+            let _ = win.show();
+            foreground_dialog_at(win.window(), saved, cascade);
             return;
         }
         let Ok(win) = DownloadProgressWindow::new() else {
             return;
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
+        let cascade = self.progress_windows.len() as i32;
 
         let models = ProgressModels::default();
         models.attach(&win);
@@ -3824,6 +4005,14 @@ impl ControllerState {
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
                 drag_slint_window(w.window());
+                let w2 = w.as_weak();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        if let Some(w) = w2.upgrade() {
+                            ctrl.remember_dialog_position("progress", w.window(), cascade);
+                        }
+                    });
+                });
             }
         });
         let w_weak = win.as_weak();
@@ -3839,7 +4028,9 @@ impl ControllerState {
         let tid_close2 = tid.clone();
         win.window().on_close_requested(move || {
             with_controller(|ctrl| {
-                ctrl.progress_windows.remove(&tid_close2);
+                if let Some(entry) = ctrl.progress_windows.remove(&tid_close2) {
+                    ctrl.remember_dialog_position("progress", entry.window.window(), entry.cascade);
+                }
             });
             slint::CloseRequestResponse::HideWindow
         });
@@ -3983,9 +4174,9 @@ impl ControllerState {
             win.set_options_loading(false);
         }
 
+        let saved = self.saved_dialog_position("progress");
         let _ = win.show();
-        let cascade = self.progress_windows.len() as i32;
-        foreground_dialog(win.window(), cascade);
+        foreground_dialog_at(win.window(), saved, cascade);
 
         self.progress_windows.insert(
             transfer_id.to_owned(),
@@ -4006,6 +4197,7 @@ impl ControllerState {
         self.pending_transfer_dialogs
             .remove(&(transfer_id.to_owned(), TransferDialog::AutomaticProgress));
         if let Some(entry) = self.progress_windows.remove(transfer_id) {
+            self.remember_dialog_position("progress", entry.window.window(), entry.cascade);
             let _ = entry.window.hide();
         }
     }
@@ -4019,8 +4211,11 @@ impl ControllerState {
         if let Some(entry) = self.complete_windows.get_mut(transfer_id) {
             populate_complete_window(&entry.window, &transfer);
             entry.snapshot = transfer;
-            let _ = entry.window.show();
-            foreground_dialog(entry.window.window(), entry.cascade);
+            let win = entry.window.clone_strong();
+            let cascade = entry.cascade;
+            let saved = self.saved_dialog_position("complete");
+            let _ = win.show();
+            foreground_dialog_at(win.window(), saved, cascade);
             return;
         }
         let Ok(win) = DownloadCompleteWindow::new() else {
@@ -4028,12 +4223,21 @@ impl ControllerState {
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
         populate_complete_window(&win, &transfer);
+        let cascade = self.complete_windows.len() as i32;
 
         let tid = transfer_id.to_owned();
         let w_weak = win.as_weak();
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
                 drag_slint_window(w.window());
+                let w2 = w.as_weak();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        if let Some(w) = w2.upgrade() {
+                            ctrl.remember_dialog_position("complete", w.window(), cascade);
+                        }
+                    });
+                });
             }
         });
         let tid_open = tid.clone();
@@ -4052,6 +4256,7 @@ impl ControllerState {
         win.on_close_clicked(move || {
             with_controller(|ctrl| {
                 if let Some(entry) = ctrl.complete_windows.remove(&tid_close) {
+                    ctrl.remember_dialog_position("complete", entry.window.window(), entry.cascade);
                     let _ = entry.window.hide();
                 }
             });
@@ -4059,14 +4264,16 @@ impl ControllerState {
         let tid_x = tid.clone();
         win.window().on_close_requested(move || {
             with_controller(|ctrl| {
-                ctrl.complete_windows.remove(&tid_x);
+                if let Some(entry) = ctrl.complete_windows.remove(&tid_x) {
+                    ctrl.remember_dialog_position("complete", entry.window.window(), entry.cascade);
+                }
             });
             slint::CloseRequestResponse::HideWindow
         });
 
+        let saved = self.saved_dialog_position("complete");
         let _ = win.show();
-        let cascade = self.complete_windows.len() as i32;
-        foreground_dialog(win.window(), cascade);
+        foreground_dialog_at(win.window(), saved, cascade);
         self.complete_windows.insert(
             transfer_id.to_owned(),
             CompleteWindowState {
@@ -4531,7 +4738,8 @@ impl ControllerState {
                 .as_ref()
                 .ok()
                 .filter(|preview| preview.is_magnet)
-                .and_then(|_| parse_magnet_uri(&source).ok())
+                .and_then(|_| slipstream_torrent::normalize_torrent_source(&source).ok())
+                .and_then(|normalized| parse_magnet_uri(&normalized).ok())
                 .and_then(|magnet| magnet.select_only)
                 .map(|indices| indices.into_iter().collect::<HashSet<_>>());
             let disk_free = if result.is_ok() {
@@ -4551,8 +4759,11 @@ impl ControllerState {
                     ctrl.main.set_add_torrent_probing(false);
                     match result {
                         Ok(mut preview) => {
-                            // Preview metadata marks selectable files before any user selection.
-                            preview.files.retain(|file| file.selected);
+                            // Hide BEP 47 padding files while keeping globally excluded files visible (unchecked).
+                            preview.files.retain(|file| {
+                                let normalized = file.relative_path.replace('\\', "/");
+                                !normalized.starts_with(".pad/") && !normalized.contains("/.pad/")
+                            });
                             let same_torrent = ctrl
                                 .add_state
                                 .torrent_preview
@@ -4568,9 +4779,10 @@ impl ControllerState {
                                             .checked_preview_files
                                             .contains(&file.index);
                                     }
-                                    magnet_selection
-                                        .as_ref()
-                                        .is_none_or(|indices| indices.contains(&file.index))
+                                    file.selected
+                                        && magnet_selection
+                                            .as_ref()
+                                            .is_none_or(|indices| indices.contains(&file.index))
                                 })
                                 .map(|file| file.index)
                                 .collect();
@@ -4671,6 +4883,8 @@ impl ControllerState {
             self.add_state.seeded_origin = None;
         }
         let expected_gen = self.add_state.generation;
+        self.add_state.video_in_playlist_urls = None;
+        self.main.set_add_video_in_playlist_prompt(false);
         self.main.set_add_probing(true);
         self.main.set_add_error_text("".into());
         let headers = self.add_state.seeded_headers.clone();
@@ -5202,6 +5416,77 @@ impl ControllerState {
         });
     }
 
+    fn submit_quick_media_mode(&mut self, mode: &'static str) {
+        let Some(app) = &self.app else { return };
+        if self.main.get_add_submitting() || self.main.get_add_probing() {
+            return;
+        }
+        let source = self
+            .main
+            .get_add_source_text()
+            .to_string()
+            .trim()
+            .to_owned();
+        if source.is_empty() || !looks_like_http_url(&source) {
+            self.main
+                .set_add_error_text("Enter a valid http:// or https:// URL.".into());
+            return;
+        }
+        let save_dir = optional_text(&self.main.get_add_save_dir());
+        let filename = optional_text(&self.main.get_add_filename_override());
+        if should_clear_seeded_headers(self.add_state.seeded_origin.as_deref(), &source) {
+            self.add_state.seeded_headers.clear();
+            self.add_state.seeded_origin = None;
+        }
+        let headers = self.add_state.seeded_headers.clone();
+        let expected_gen = self.add_state.generation;
+        let embed_subtitles_langs = if mode == "subtitles_only" {
+            self.add_state.checked_subtitles.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let playlist = self
+            .add_state
+            .probe
+            .as_ref()
+            .filter(|probe| probe.is_playlist && mode == "subtitles_only");
+        let download_playlist = playlist.is_some();
+        let playlist_items = playlist.and_then(|_| {
+            let numbers = self.main.get_add_playlist_video_numbers();
+            (!numbers.trim().is_empty()).then(|| numbers.trim().to_owned())
+        });
+        let selected_entries = playlist
+            .filter(|_| !self.add_state.whole_playlist && playlist_items.is_none())
+            .map(|_| self.add_state.checked_playlist.values().cloned().collect());
+        let playlist_folder_name = playlist.and_then(|_| {
+            let folder = self.main.get_add_playlist_folder_name().to_string();
+            (!folder.trim().is_empty()).then_some(folder)
+        });
+        let req = AddMediaDownloadRequest {
+            url: source,
+            mode: Some(mode.to_owned()),
+            embed_subtitles_langs,
+            save_dir,
+            filename,
+            playlist_items,
+            download_playlist,
+            selected_entries,
+            playlist_folder_name,
+            headers,
+            cookies_file: optional_text(&self.main.get_add_cookies_file_path()),
+            ..Default::default()
+        };
+        self.main.set_add_submitting(true);
+        self.main.set_add_error_text("".into());
+        let app_c = app.clone();
+        self.runtime.spawn(async move {
+            let res = app_c.add_media_download(req).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| ctrl.finish_add_submission(expected_gen, res.map(|_| ())));
+            });
+        });
+    }
+
     fn finish_add_submission(&mut self, expected_gen: u64, res: Result<(), String>) {
         if expected_gen != self.add_state.generation {
             return;
@@ -5443,6 +5728,8 @@ impl ControllerState {
         self.main
             .set_set_bt_stop_seeding_on_limit(seeding.stop_seeding_on_limit);
         self.main
+            .set_set_bt_excluded_patterns(settings.torrent_excluded_patterns.join("\n").into());
+        self.main
             .set_set_rss_feeds(self.rss_feeds_model.clone().into());
         self.sync_rss_feeds(&settings.rss_feeds);
         self.reset_new_rss_feed();
@@ -5567,6 +5854,12 @@ impl ControllerState {
             })
             .transpose()?;
         seeding.stop_seeding_on_limit = self.main.get_set_bt_stop_seeding_on_limit();
+        settings.torrent_excluded_patterns =
+            slipstream_torrent::ExcludedFilePatterns::from_multiline(
+                &self.main.get_set_bt_excluded_patterns(),
+            )
+            .patterns()
+            .to_vec();
         Ok(())
     }
 
@@ -5843,6 +6136,9 @@ impl ControllerState {
                     .into(),
             );
             self.main.set_set_close_to_tray(s.close_to_tray_hibernate);
+            self.main.set_set_hide_tray_icon(s.hide_tray_icon);
+            self.main.set_set_show_row_numbers(s.show_row_numbers);
+            self.main.set_set_show_seeds_column(s.show_seeds_column);
             self.main.set_set_auto_defender_scan(s.auto_defender_scan);
             self.main.set_set_monitor_clipboard(s.monitor_clipboard);
             self.main
@@ -5924,6 +6220,25 @@ impl ControllerState {
             self.main.set_set_new_queue_concurrent("2".into());
             self.main.set_set_new_queue_post_action(0);
             self.main.set_set_watch_delete_after_add(false);
+            self.main
+                .set_set_watch_post_action_index(match s.torrent_watch_post_action.as_str() {
+                    "rename" => 1,
+                    "recycle" => 2,
+                    _ => 0,
+                });
+            self.main.set_set_watch_save_dir(
+                s.torrent_watch_save_dir
+                    .as_deref()
+                    .map(display_path)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            let watch_queue_idx = s
+                .torrent_watch_queue
+                .as_deref()
+                .and_then(|qid| self.draft_queues.iter().position(|q| q.id == qid))
+                .map_or(0, |idx| idx as i32 + 1);
+            self.main.set_set_watch_queue_index(watch_queue_idx);
             self.main
                 .set_set_auto_extract_enabled(s.auto_extract.enabled);
             self.main
@@ -6072,6 +6387,9 @@ impl ControllerState {
                 }
             };
         s.close_to_tray_hibernate = self.main.get_set_close_to_tray();
+        s.hide_tray_icon = self.main.get_set_hide_tray_icon();
+        s.show_row_numbers = self.main.get_set_show_row_numbers();
+        s.show_seeds_column = self.main.get_set_show_seeds_column();
         s.auto_defender_scan = self.main.get_set_auto_defender_scan();
         s.monitor_clipboard = self.main.get_set_monitor_clipboard();
         s.click_n_load_enabled = self.main.get_set_click_n_load_enabled();
@@ -6178,6 +6496,18 @@ impl ControllerState {
             .collect();
         s.queues = self.draft_queues.clone();
         s.watch_folders = self.draft_watch_folders.clone();
+        s.torrent_watch_post_action = match self.main.get_set_watch_post_action_index() {
+            1 => "rename",
+            2 => "recycle",
+            _ => "keep",
+        }
+        .into();
+        s.torrent_watch_save_dir = optional_text(&self.main.get_set_watch_save_dir());
+        s.torrent_watch_queue = usize::try_from(self.main.get_set_watch_queue_index())
+            .ok()
+            .and_then(|idx| idx.checked_sub(1))
+            .and_then(|idx| self.draft_queues.get(idx))
+            .map(|q| q.id.clone());
         s.auto_extract = slipstream_protocol::AutoExtractSettings {
             enabled: self.main.get_set_auto_extract_enabled(),
             create_subfolder: self.main.get_set_auto_extract_subfolder(),
@@ -6207,6 +6537,7 @@ impl ControllerState {
                     s.site_rules = std::mem::take(&mut settings.site_rules);
                     s.aria2.secret_key.clone_from(&settings.aria2.secret_key);
                     s.site_logins = std::mem::take(&mut settings.site_logins);
+                    s.dialog_positions = std::mem::take(&mut settings.dialog_positions);
                     if !alt_speed_changed {
                         s.alt_speed_enabled = settings.alt_speed_enabled;
                     }
@@ -6375,6 +6706,7 @@ impl ControllerState {
             ("settings", "Open Settings", ""),
             ("export_urls", "Export URLs", ""),
             ("check_updates", "Check for Updates", ""),
+            ("about", "About SlipStream", ""),
             ("hibernate", "Hibernate to System Tray", ""),
         ];
         let models: Vec<PaletteActionModel> = all
@@ -6426,8 +6758,9 @@ impl ControllerState {
     }
 
     fn toggle_mini_mode(&mut self) {
-        if let Some(mini) = &self.mini_mode {
+        if let Some(mini) = self.mini_mode.as_ref().map(|m| m.clone_strong()) {
             if mini.window().is_visible() {
+                self.remember_dialog_position("mini", mini.window(), 0);
                 let _ = mini.hide();
                 self.show_main_window();
                 return;
@@ -6439,14 +6772,21 @@ impl ControllerState {
             let weak = mini.as_weak();
             mini.on_start_drag(move || {
                 if let Some(win) = weak.upgrade() {
-                    win.window().with_winit_window(|w| {
-                        let _ = w.drag_window();
+                    drag_slint_window(win.window());
+                    let w2 = win.as_weak();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_controller(|ctrl| {
+                            if let Some(w) = w2.upgrade() {
+                                ctrl.remember_dialog_position("mini", w.window(), 0);
+                            }
+                        });
                     });
                 }
             });
             mini.on_restore_clicked(|| {
                 with_controller(|ctrl| {
-                    if let Some(m) = &ctrl.mini_mode {
+                    if let Some(m) = ctrl.mini_mode.as_ref().map(|m| m.clone_strong()) {
+                        ctrl.remember_dialog_position("mini", m.window(), 0);
                         let _ = m.hide();
                     }
                     ctrl.show_main_window();
@@ -6454,7 +6794,8 @@ impl ControllerState {
             });
             mini.on_close_clicked(|| {
                 with_controller(|ctrl| {
-                    if let Some(m) = &ctrl.mini_mode {
+                    if let Some(m) = ctrl.mini_mode.as_ref().map(|m| m.clone_strong()) {
+                        ctrl.remember_dialog_position("mini", m.window(), 0);
                         let _ = m.hide();
                     }
                     ctrl.show_main_window();
@@ -6470,10 +6811,12 @@ impl ControllerState {
             self.mini_mode = Some(mini);
         }
         self.sync_mini_mode();
+        let saved = self.saved_dialog_position("mini");
         if let Some(mini) = &self.mini_mode {
             set_win_theme!(mini, self.is_light, self.is_mono);
             let _ = mini.show();
             apply_native_window_chrome(mini.window());
+            win32::position_window_at(hwnd_of(mini.window()), saved, 0);
             let _ = self.main.hide();
         }
     }
@@ -7123,7 +7466,7 @@ fn wire_main_callbacks(main: &MainWindow) {
                 .app
                 .as_ref()
                 .is_some_and(|a| a.settings().close_to_tray_hibernate);
-            if hibernate && !ctrl.demo_mode {
+            if hibernate && !ctrl.demo_mode && ctrl._tray_icon.is_some() {
                 let _ = ctrl.main.hide();
             } else if let Some(app) = &ctrl.app {
                 let app_c = app.clone();
@@ -7141,7 +7484,10 @@ fn wire_main_callbacks(main: &MainWindow) {
         let mut demo_quit = false;
         with_controller(|ctrl| {
             if let Some(app) = &ctrl.app {
-                if app.settings().close_to_tray_hibernate && !app.is_quitting() {
+                if app.settings().close_to_tray_hibernate
+                    && ctrl._tray_icon.is_some()
+                    && !app.is_quitting()
+                {
                     hide = true;
                 } else {
                     let app_c = app.clone();
@@ -7766,6 +8112,22 @@ fn wire_main_callbacks(main: &MainWindow) {
         with_controller(|ctrl| ctrl.trigger_probe(Some(true)));
     });
 
+    main.on_add_choose_single_video_clicked(|| {
+        with_controller(|ctrl| ctrl.choose_video_in_playlist(false));
+    });
+
+    main.on_add_choose_whole_playlist_clicked(|| {
+        with_controller(|ctrl| ctrl.choose_video_in_playlist(true));
+    });
+
+    main.on_add_download_subtitles_only_clicked(|| {
+        with_controller(|ctrl| ctrl.submit_quick_media_mode("subtitles_only"));
+    });
+
+    main.on_add_download_thumbnail_only_clicked(|| {
+        with_controller(|ctrl| ctrl.submit_quick_media_mode("thumbnail_only"));
+    });
+
     main.on_add_cancel_torrent_preview_clicked(|| {
         with_controller(|ctrl| {
             ctrl.cancel_torrent_preview();
@@ -8102,10 +8464,62 @@ fn wire_main_callbacks(main: &MainWindow) {
         });
     });
 
+    main.on_open_about_clicked(|| {
+        with_controller(|ctrl| {
+            ctrl.main.set_about_open(true);
+        });
+    });
+
+    main.on_settings_browse_watch_save_dir_clicked(|| {
+        let mut owner = 0_isize;
+        let mut cur = String::new();
+        with_controller(|ctrl| {
+            owner = hwnd_of(ctrl.main.window());
+            cur = ctrl.main.get_set_watch_save_dir().to_string();
+        });
+        std::thread::spawn(move || {
+            if let Ok(Some(chosen)) = win32::pick_download_folder(owner, Some(cur)) {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        ctrl.main
+                            .set_set_watch_save_dir(display_path(&chosen).into());
+                    });
+                });
+            }
+        });
+    });
+
+    main.on_settings_load_recommended_exclusions_clicked(|| {
+        with_controller(|ctrl| {
+            let mut merged = slipstream_torrent::ExcludedFilePatterns::from_multiline(
+                &ctrl.main.get_set_bt_excluded_patterns(),
+            )
+            .patterns()
+            .to_vec();
+            for pattern in slipstream_torrent::RECOMMENDED_EXCLUDED_PATTERNS {
+                if !merged
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(pattern))
+                {
+                    merged.push((*pattern).to_owned());
+                }
+            }
+            ctrl.main
+                .set_set_bt_excluded_patterns(merged.join("\n").into());
+        });
+    });
+
     main.on_settings_hibernate_now(|| {
         with_controller(|ctrl| {
-            ctrl.close_settings_dialog();
-            let _ = ctrl.main.hide();
+            if ctrl._tray_icon.is_some() {
+                ctrl.close_settings_dialog();
+                let _ = ctrl.main.hide();
+            } else {
+                ctrl.show_toast(
+                    "System tray icon is hidden — enable tray icon to hibernate.",
+                    true,
+                );
+            }
         });
     });
 
@@ -8474,8 +8888,18 @@ fn wire_main_callbacks(main: &MainWindow) {
                     ctrl.open_settings_dialog();
                     ctrl.check_updates(false);
                 }
+                "about" => {
+                    ctrl.main.set_about_open(true);
+                }
                 "hibernate" => {
-                    let _ = ctrl.main.hide();
+                    if ctrl._tray_icon.is_some() {
+                        let _ = ctrl.main.hide();
+                    } else {
+                        ctrl.show_toast(
+                            "System tray icon is hidden — enable tray icon to hibernate.",
+                            true,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -8579,7 +9003,10 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
         (Some(app_state), light, mono)
     };
 
-    let (tray_icon, tray_menu_ids) = if demo_mode {
+    let hide_tray = app
+        .as_ref()
+        .is_some_and(|app_state| app_state.settings().hide_tray_icon);
+    let (tray_icon, tray_menu_ids) = if demo_mode || hide_tray {
         (None, TrayMenuIds::default())
     } else {
         build_tray_icon()
@@ -8843,11 +9270,10 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
                     let text = win32::read_clipboard_text();
                     flag.store(false, Ordering::Release);
                     if let Some(raw) = text {
-                        let trimmed = raw.trim().to_owned();
-                        if looks_like_http_url(&trimmed) || is_torrent_input(&trimmed) {
+                        if let Some(source) = view_model::extract_clipboard_download_source(&raw) {
                             if let Some(h) = handle {
                                 h.spawn(async move {
-                                    let _ = app_c.open_picker(Some(trimmed)).await;
+                                    let _ = app_c.open_picker(Some(source)).await;
                                 });
                             }
                         }
@@ -9296,12 +9722,13 @@ mod tests {
     fn transfer_rows_keep_the_same_segment_model_when_only_a_segment_changes() {
         let mut transfer = demo_telemetry_batch().transfers.remove(0);
         let mut segment_models = HashMap::new();
-        let before = transfer_to_row(&transfer, false, &mut segment_models);
+        let before = transfer_to_row(&transfer, false, 1, false, &mut segment_models);
         let rows = VecModel::from(vec![before.clone()]);
         transfer.ui_segments[15] = 0.5;
-        let after = transfer_to_row(&transfer, false, &mut segment_models);
+        let after = transfer_to_row(&transfer, false, 1, false, &mut segment_models);
 
         assert!(same_transfer_row(&before, &after));
+        assert_eq!(before.row_number_text.as_str(), "1");
         assert_eq!(before.segments, after.segments);
         reconcile_vec_model_by_key(&rows, vec![after], |row| row.id.as_str(), same_transfer_row);
         assert_eq!(rows.row_data(0).unwrap().segments.row_count(), 16);

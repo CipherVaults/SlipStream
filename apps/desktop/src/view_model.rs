@@ -348,8 +348,34 @@ pub fn sort_transfers(rows: &mut [TransferSnapshot], column: &str, ascending: bo
 
 pub fn is_torrent_input(raw: &str) -> bool {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("magnet:") || lower.ends_with(".torrent")
+    lower.starts_with("magnet:")
+        || lower.ends_with(".torrent")
+        || slipstream_torrent::parse_raw_info_hash(trimmed).is_some()
+}
+
+/// Extract a download URL or torrent source from clipboard text without hijacking bare Git SHAs.
+/// Accepts HTTP(S) URLs, `magnet:` URIs, local `.torrent` paths, and explicitly labeled info-hashes
+/// (e.g. `Info hash: ...`, `btih:...`, `urn:btih:...`).
+pub fn extract_clipboard_download_source(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_http_url(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        return slipstream_torrent::normalize_torrent_source(trimmed).ok();
+    }
+    if lower.ends_with(".torrent") && !trimmed.contains('\n') && !trimmed.contains('\r') {
+        return Some(trimmed.to_owned());
+    }
+    slipstream_torrent::extract_labeled_magnet_uri(raw)
 }
 
 pub fn parse_seed_ratio_hundredths(raw: &str) -> Result<Option<u32>, &'static str> {
@@ -1416,5 +1442,36 @@ mod tests {
         assert_eq!(display_path(r"D:\Media\Videos"), r"D:\Media\Videos");
         assert_eq!(display_path("/home/user/downloads"), "/home/user/downloads");
         assert_eq!(display_path(""), "");
+    }
+
+    #[test]
+    fn is_torrent_input_accepts_raw_hashes_and_clipboard_ignores_git_shas() {
+        let hex40 = "0123456789abcdef0123456789abcdef01234567";
+        let b32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        assert!(is_torrent_input(hex40));
+        assert!(is_torrent_input(b32));
+        assert!(is_torrent_input(&format!("magnet:?xt=urn:btih:{hex40}")));
+
+        // Clipboard watcher must NEVER hijack raw Git commit SHAs or unlabeled hashes.
+        assert_eq!(extract_clipboard_download_source(hex40), None);
+        assert_eq!(extract_clipboard_download_source(b32), None);
+        assert_eq!(
+            extract_clipboard_download_source(&format!("commit {hex40}")),
+            None
+        );
+
+        // Clipboard watcher accepts labeled info-hashes, magnets, and HTTP(S) URLs.
+        assert_eq!(
+            extract_clipboard_download_source(&format!("Info hash: {hex40}")),
+            Some(format!("magnet:?xt=urn:btih:{hex40}"))
+        );
+        assert_eq!(
+            extract_clipboard_download_source(&format!("magnet:?xt=urn:btih:{hex40}")),
+            Some(format!("magnet:?xt=urn:btih:{hex40}"))
+        );
+        assert_eq!(
+            extract_clipboard_download_source("https://example.org/release.zip"),
+            Some("https://example.org/release.zip".into())
+        );
     }
 }

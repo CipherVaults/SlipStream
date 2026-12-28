@@ -580,6 +580,9 @@ pub fn import_settings_sections(
                 merged.sort_column = incoming.sort_column.clone();
                 merged.sort_ascending = incoming.sort_ascending;
                 merged.speed_unit = incoming.speed_unit.clone();
+                merged.show_row_numbers = incoming.show_row_numbers;
+                merged.show_seeds_column = incoming.show_seeds_column;
+                merged.hide_tray_icon = incoming.hide_tray_icon;
             }
             SettingsSection::Network => {
                 merged.proxy = incoming.proxy.clone();
@@ -595,6 +598,7 @@ pub fn import_settings_sections(
             SettingsSection::Torrent => {
                 merged.torrent_network = incoming.torrent_network.clone();
                 merged.torrent_seeding = incoming.torrent_seeding.clone();
+                merged.torrent_excluded_patterns = incoming.torrent_excluded_patterns.clone();
             }
             SettingsSection::Media => {
                 merged.ytdlp_path = incoming.ytdlp_path.clone();
@@ -609,6 +613,9 @@ pub fn import_settings_sections(
                 merged.schedule = incoming.schedule.clone();
                 merged.bandwidth_guard = incoming.bandwidth_guard.clone();
                 merged.watch_folders = incoming.watch_folders.clone();
+                merged.torrent_watch_post_action = incoming.torrent_watch_post_action.clone();
+                merged.torrent_watch_save_dir = incoming.torrent_watch_save_dir.clone();
+                merged.torrent_watch_queue = incoming.torrent_watch_queue.clone();
                 merged.auto_extract = incoming.auto_extract.clone();
                 merged.rss_feeds = incoming.rss_feeds.clone();
             }

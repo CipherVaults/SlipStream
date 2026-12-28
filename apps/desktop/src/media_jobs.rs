@@ -10,7 +10,7 @@ use chrono::Utc;
 use slipstream_media::{
     autoupdate::HelperStore, gallery::download_gallery, stream_downloader::MediaTransferControl,
     DownloadOptions, DownloadOutcome, DownloadProgress, MediaPipeline, MediaProgressEvent,
-    MediaToolchain,
+    MediaToolchain, SubtitlesOnlyOptions, ThumbnailDownloadOptions,
 };
 use slipstream_protocol::{
     safe_join_under, sanitize_filename, sanitize_title_to_filename, validate_http_url,
@@ -52,6 +52,7 @@ pub(crate) struct MediaJobRunOptions {
     pub resource_dir: Option<PathBuf>,
     pub toolchain_cache: Arc<ToolchainCache>,
     pub download: DownloadOptions,
+    pub site_rule_headers: HashMap<String, String>,
     pub speed_limit_bps: Option<u64>,
     pub scans: mpsc::Sender<ScanRequest>,
     pub media_finished: mpsc::UnboundedSender<MediaJobEvent>,
@@ -160,6 +161,17 @@ impl MediaJob {
             slipstream_media::args::validate_format_id(format_id)
                 .map_err(|error| error.to_string())?;
         }
+        let mode = request
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = mode {
+            if !matches!(m, "subtitles_only" | "thumbnail_only") {
+                return Err(format!("Unsupported media download mode '{m}'"));
+            }
+        }
+        request.mode = mode.map(str::to_owned);
         request.save_dir = Some(directory.to_string_lossy().into_owned());
         let filename = request
             .filename
@@ -169,6 +181,11 @@ impl MediaJob {
             .map_err(|error| error.to_string())?;
         request.filename.clone_from(&filename);
         let mut format_tags = Vec::new();
+        match request.mode.as_deref() {
+            Some("subtitles_only") => format_tags.push("Subtitles".into()),
+            Some("thumbnail_only") => format_tags.push("Thumbnail".into()),
+            _ => {}
+        }
         if let Some(format_id) = request
             .format_id
             .as_deref()
@@ -188,6 +205,16 @@ impl MediaJob {
         if request.normalize_audio {
             format_tags.push("Normalized".into());
         }
+        let default_label = match request.mode.as_deref() {
+            Some("subtitles_only") => "Subtitles download",
+            Some("thumbnail_only") => "Thumbnail download",
+            _ => "Media download",
+        };
+        let protocol_label = match request.mode.as_deref() {
+            Some("subtitles_only") => "Subtitles",
+            Some("thumbnail_only") => "Thumbnail",
+            _ => "yt-dlp",
+        };
         let now = Utc::now();
         let coordinated_entry = playlist.as_ref().is_some_and(|meta| meta.index.is_some());
         let snapshot = TransferSnapshot {
@@ -198,7 +225,7 @@ impl MediaJob {
             } else {
                 TransferStatus::Queued
             },
-            filename: filename.unwrap_or_else(|| "Media download".into()),
+            filename: filename.unwrap_or_else(|| default_label.into()),
             source_url: public_media_url(&request.url),
             source_domain: url.host_str().unwrap_or_default().to_owned(),
             save_dir: directory.to_string_lossy().into_owned(),
@@ -211,7 +238,7 @@ impl MediaJob {
             active_connections: 0,
             max_connections: 0,
             active_peers: 0,
-            protocol_label: "yt-dlp".into(),
+            protocol_label: protocol_label.into(),
             format_tags,
             media_phase: None,
             ui_segments: [0.0; UI_SEGMENT_COUNT],
@@ -554,14 +581,21 @@ impl MediaJobState {
             resource_dir,
             toolchain_cache,
             download,
+            site_rule_headers,
             speed_limit_bps: _,
             scans,
             media_finished,
         } = options;
         let (tx, mut rx) = mpsc::channel(16);
         let result = {
-            let operation =
-                self.stage_download(&toolchain_cache, settings, resource_dir, download, tx);
+            let operation = self.stage_download(
+                &toolchain_cache,
+                settings,
+                resource_dir,
+                download,
+                site_rule_headers,
+                tx,
+            );
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -657,9 +691,19 @@ impl MediaJobState {
         settings: AppSettings,
         resource_dir: Option<PathBuf>,
         mut options: DownloadOptions,
+        site_rule_headers: HashMap<String, String>,
         progress: mpsc::Sender<MediaProgressEvent>,
     ) -> Result<(StagingDir, DownloadOutcome), String> {
         let mut request = self.request();
+        for (name, value) in site_rule_headers {
+            if !request
+                .headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                request.headers.insert(name, value);
+            }
+        }
         let store = media_helper_store()?;
         if settings.media_power.auto_update_helpers {
             if let Some(store) = &store {
@@ -728,11 +772,83 @@ impl MediaJobState {
         });
         request.save_dir = Some(stage.0.to_string_lossy().into_owned());
         let pipeline = MediaPipeline::new(tools, &stage.0).create_save_dir(false);
-        let outcome = pipeline
-            .download_with_summary(&request, &options, Some(&progress))
-            .await
-            .map_err(media_error_message)?;
-        Ok((stage, outcome))
+        match request.mode.as_deref() {
+            Some("subtitles_only") => {
+                let sub_opts = SubtitlesOnlyOptions {
+                    preferred_lang: request.embed_subtitles_langs.first().cloned(),
+                    original_lang: request.audio_language.clone(),
+                    playlist: options.playlist
+                        || request.download_playlist
+                        || request.playlist_items.is_some(),
+                    playlist_items: request.playlist_items.clone(),
+                    deduplicate: true,
+                    headers: request.headers.clone(),
+                    cache_dir: options.cache_dir.clone(),
+                    proxy: options.proxy.clone(),
+                    cookies_from_browser: options.cookies_from_browser.clone(),
+                    cookies_file: options.cookies_file.clone(),
+                    skip_download_mark: options.skip_download_mark,
+                };
+                let sub_outcome = pipeline
+                    .download_subtitles_only(
+                        &request.url,
+                        Some(&stage.0),
+                        &sub_opts,
+                        Some(&progress),
+                    )
+                    .await
+                    .map_err(media_error_message)?;
+                let notice = if sub_outcome.paths.len() > 1 {
+                    Some(format!(
+                        "Downloaded {} subtitle files ({})",
+                        sub_outcome.paths.len(),
+                        sub_outcome.language
+                    ))
+                } else {
+                    Some(format!("Subtitles downloaded ({})", sub_outcome.language))
+                };
+                Ok((
+                    stage,
+                    DownloadOutcome {
+                        paths: sub_outcome.paths,
+                        completion_notice: notice,
+                    },
+                ))
+            }
+            Some("thumbnail_only") => {
+                let thumb_opts = ThumbnailDownloadOptions {
+                    pre_probe: options.pre_probe.clone(),
+                    filename_stem: request.filename.clone(),
+                    headers: request.headers.clone(),
+                    cache_dir: options.cache_dir.clone(),
+                    proxy: options.proxy.clone(),
+                    cookies_from_browser: options.cookies_from_browser.clone(),
+                    cookies_file: options.cookies_file.clone(),
+                    skip_download_mark: options.skip_download_mark,
+                };
+                let thumb_outcome = pipeline
+                    .download_thumbnail_only(&request.url, Some(&stage.0), &thumb_opts)
+                    .await
+                    .map_err(media_error_message)?;
+                Ok((
+                    stage,
+                    DownloadOutcome {
+                        paths: vec![thumb_outcome.path],
+                        completion_notice: Some(format!(
+                            "Thumbnail downloaded ({})",
+                            thumb_outcome.extension.to_ascii_uppercase()
+                        )),
+                    },
+                ))
+            }
+            _ => {
+                let outcome = pipeline
+                    .download_with_summary(&request, &options, Some(&progress))
+                    .await
+                    .map_err(media_error_message)?;
+                Ok((stage, outcome))
+            }
+        }
     }
 
     fn stream_resume_dir(&self) -> Result<PathBuf, String> {

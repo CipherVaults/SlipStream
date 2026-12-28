@@ -1,5 +1,5 @@
 use crate::{
-    automation::{compute_effective_decision, scan_watch_folders, WatchFolderTracker},
+    automation::compute_effective_decision,
     extractor::{extract_archive_after_open, is_supported_archive},
     media_jobs::{MediaJob, MediaJobEvent, MediaJobRunOptions, ScanRequest},
     paths::{
@@ -14,10 +14,10 @@ use crate::{
     },
     rss::{self, RssSeenStore},
     settings::{
-        category_id, host_pattern_matches, load_recoverable_json, load_settings_with_recovery,
-        match_category_for_filename, normalize, normalize_categories, normalize_rate,
-        resolve_category_dir, torrent_rate, write_atomically, write_json_atomically,
-        write_recoverable_json, SETTINGS_FILE,
+        category_id, engine_site_rules, host_pattern_matches, load_recoverable_json,
+        load_settings_with_recovery, match_category_for_filename, normalize, normalize_categories,
+        normalize_rate, normalize_torrent_watch_post_action, resolve_category_dir, torrent_rate,
+        write_atomically, write_json_atomically, write_recoverable_json, SETTINGS_FILE,
     },
     tools::{
         defender_executable, discover_ytdlp_for_probe, explorer_executable, toolchain_status,
@@ -63,7 +63,9 @@ use slipstream_protocol::{
     TransferSnapshot, TransferStatus, UpdateMode, MAX_NATIVE_MESSAGE_BYTES,
 };
 use slipstream_torrent::{
-    Bytes, CancellationToken, TorrentAddOptions, TorrentManager, TorrentManagerConfig,
+    normalize_torrent_source, parse_raw_info_hash, Bytes, CancellationToken, ExcludedFilePatterns,
+    TorrentAddOptions, TorrentManager, TorrentManagerConfig, WatchFolderConfig, WatchFolderEvent,
+    WatchFolderService, WatchFolderServiceOptions, WatchPostAddAction,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -76,7 +78,7 @@ use std::{
     process::{Command as StdCommand, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
     time::Duration,
 };
@@ -222,6 +224,14 @@ pub struct CompletionAlert {
 struct TransferMetadata {
     category_id: Option<String>,
     tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extracted_dir: Option<String>,
+}
+
+struct ActiveWatchService {
+    manager: Arc<TorrentManager>,
+    service: WatchFolderService,
+    events_task: JoinHandle<()>,
 }
 
 struct CachedTorrentPreview {
@@ -421,6 +431,8 @@ pub struct AppState {
     rss_seen: AsyncMutex<RssSeenStore>,
     rss_client: rss::FeedHttpClient,
     stats: Arc<crate::stats::StatsStore>,
+    watch_service: AsyncMutex<Option<ActiveWatchService>>,
+    self_ref: OnceLock<Weak<Self>>,
 }
 
 #[derive(Default)]
@@ -532,6 +544,13 @@ fn apply_transfer_metadata(
             }),
     );
     snapshot.tags = entry.map_or_else(Vec::new, |meta| meta.tags.clone());
+    if snapshot.completion_notice.is_none() {
+        if let Some(dir) = entry.and_then(|meta| meta.extracted_dir.as_deref()) {
+            if Path::new(dir).is_dir() {
+                snapshot.completion_notice = Some(format!("Extracted to {dir}"));
+            }
+        }
+    }
 }
 
 fn unique_ids(ids: &[String]) -> impl Iterator<Item = &String> {
@@ -706,6 +725,13 @@ impl AppState {
                 return Err(message(error));
             }
         };
+        if let Err(error) =
+            engine.set_site_rules_with_options(engine_site_rules(&settings.site_rules))
+        {
+            torrent.manager.shutdown().await;
+            let _ = engine.shutdown().await;
+            return Err(message(error));
+        }
         let db_path = data_dir.join("slipstream.sqlite");
         let recovered = tokio::task::spawn_blocking(move || {
             let store = Arc::new(crate::media_store::MediaStore::open(&db_path)?);
@@ -838,7 +864,10 @@ impl AppState {
             rss_seen: AsyncMutex::new(rss_seen),
             rss_client,
             stats,
+            watch_service: AsyncMutex::new(None),
+            self_ref: OnceLock::new(),
         });
+        let _ = state.self_ref.set(Arc::downgrade(&state));
         for notice in [
             settings_notice,
             vault_notice,
@@ -857,6 +886,7 @@ impl AppState {
             .set_site_authorization_provider(move |url| weak.upgrade()?.site_authorization(url));
         state.sync_queues_to_engine(&state.settings().queues)?;
         state.evaluate_and_apply_automation(0).await;
+        state.sync_watch_service().await;
         let runtime = Arc::downgrade(&state);
         let pipe_logs = state.logs.clone();
         let stopped = state.stop.subscribe();
@@ -1225,6 +1255,11 @@ impl AppState {
         torrent
             .manager
             .set_global_max_other_seeds(settings.torrent_seeding.max_other_seeds);
+        torrent
+            .manager
+            .set_excluded_file_patterns(ExcludedFilePatterns::new(
+                &settings.torrent_excluded_patterns,
+            ));
         let persist = (|| {
             if let Some((proxy, _)) = &proxy_change {
                 self.engine
@@ -1233,7 +1268,7 @@ impl AppState {
             }
             if settings.site_rules != previous.site_rules {
                 self.engine
-                    .set_site_rules(settings.site_rules.clone())
+                    .set_site_rules_with_options(engine_site_rules(&settings.site_rules))
                     .map_err(message)?;
             }
             self.persist_settings_and_queues(&settings)
@@ -1245,10 +1280,18 @@ impl AppState {
                 }
             }
             if settings.site_rules != previous.site_rules {
-                if let Err(error) = self.engine.set_site_rules(previous.site_rules) {
+                if let Err(error) = self
+                    .engine
+                    .set_site_rules_with_options(engine_site_rules(&previous.site_rules))
+                {
                     tracing::warn!(%error, "could not restore HTTP site rules");
                 }
             }
+            torrent
+                .manager
+                .set_excluded_file_patterns(ExcludedFilePatterns::new(
+                    &previous.torrent_excluded_patterns,
+                ));
             if replaced {
                 torrent
                     .replace(previous_config, &previous_network)
@@ -1281,6 +1324,7 @@ impl AppState {
         self.cnl.set(cnl_enabled);
         let revision = self.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.evaluate_and_apply_automation(revision).await;
+        self.sync_watch_service().await;
         let _ = self.media_finished.send(MediaJobEvent::QueueChanged(None));
         self.log_event("info", "settings", "Settings updated");
         Ok(())
@@ -1301,12 +1345,76 @@ impl AppState {
     }
 
     async fn refresh_torrent_session(&self, settings: &AppSettings) -> Result<()> {
-        let mut torrent = self.torrent.write().await;
-        if torrent.needs_reconfigure(settings) && torrent.manager.list_snapshots().is_empty() {
-            self.replace_torrent_session(&mut torrent, settings, false)
-                .await?;
+        let mut replaced = false;
+        {
+            let mut torrent = self.torrent.write().await;
+            if torrent.needs_reconfigure(settings) && torrent.manager.list_snapshots().is_empty() {
+                self.replace_torrent_session(&mut torrent, settings, false)
+                    .await?;
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.sync_watch_service().await;
         }
         Ok(())
+    }
+
+    async fn sync_watch_service(&self) {
+        if *self.stop.borrow() {
+            return;
+        }
+        let settings = self.settings();
+        let vpn_blocked = self.vpn_kill_switch_active.load(Ordering::SeqCst);
+        let pause_by_automation = self.automation_stops_torrents.load(Ordering::SeqCst)
+            || self.last_decision_paused.load(Ordering::SeqCst);
+        let folders = if vpn_blocked {
+            Vec::new()
+        } else {
+            build_watch_folder_configs(&settings, pause_by_automation)
+        };
+        let manager = self.torrent.read().await.manager.clone();
+        let mut guard = self.watch_service.lock().await;
+        if let Some(active) = guard.as_ref() {
+            if Arc::ptr_eq(&active.manager, &manager) {
+                if let Err(error) = active.service.update_folders(folders).await {
+                    self.log_event(
+                        "warn",
+                        "watch",
+                        format!("Could not update torrent watch folders: {error}"),
+                    );
+                }
+                return;
+            }
+        }
+        if let Some(previous) = guard.take() {
+            previous.service.shutdown().await;
+            let _ = previous.events_task.await;
+        }
+        if folders.is_empty() {
+            return;
+        }
+        let options =
+            WatchFolderServiceOptions::default().with_deleter(crate::paths::recycle_existing_file);
+        match WatchFolderService::start_with_events(manager.clone(), folders, options) {
+            Ok((service, rx)) => {
+                let weak = self.self_ref.get().cloned().unwrap_or_default();
+                let stop = self.stop.subscribe();
+                let events_task = tokio::spawn(watch_folder_events(weak, rx, stop));
+                *guard = Some(ActiveWatchService {
+                    manager,
+                    service,
+                    events_task,
+                });
+            }
+            Err(error) => {
+                self.log_event(
+                    "warn",
+                    "watch",
+                    format!("Could not start torrent watch folder service: {error}"),
+                );
+            }
+        }
     }
 
     pub fn automation_status(&self) -> AutomationStatus {
@@ -1802,6 +1910,7 @@ impl AppState {
             settings.overwrite_existing = false;
         }
         let logs = self.logs.clone();
+        let weak = self.self_ref.get().cloned();
         let id = id.to_owned();
         let filename = candidate
             .file_name()
@@ -1828,18 +1937,42 @@ impl AppState {
                 match extract_archive_after_open(&candidate, &settings, mark_downloads, || {
                     drop(outputs)
                 }) {
-                    Ok(summary) => push_log(
-                        &logs,
-                        "info",
-                        "extract",
-                        format!(
-                            "Extracted {} files from '{}' ({}) into {}",
-                            summary.files_extracted,
-                            filename,
-                            id,
-                            summary.destination_dir.display()
-                        ),
-                    ),
+                    Ok(summary) => {
+                        if summary.deleted_archive {
+                            let dest = crate::view_model::display_path(
+                                &summary.destination_dir.to_string_lossy(),
+                            );
+                            if let Some(state) = weak.as_ref().and_then(Weak::upgrade) {
+                                if let Err(err) = state
+                                    .update_transfer_meta(std::slice::from_ref(&id), |meta| {
+                                        meta.extracted_dir = Some(dest.clone());
+                                    })
+                                {
+                                    push_log(
+                                        &logs,
+                                        "warn",
+                                        "extract",
+                                        format!(
+                                            "Could not save extracted folder for '{filename}': {err}"
+                                        ),
+                                    );
+                                }
+                                state.window_changed.notify_one();
+                            }
+                        }
+                        push_log(
+                            &logs,
+                            "info",
+                            "extract",
+                            format!(
+                                "Extracted {} files from '{}' ({}) into {}",
+                                summary.files_extracted,
+                                filename,
+                                id,
+                                summary.destination_dir.display()
+                            ),
+                        );
+                    }
                     Err(error) => push_log(
                         &logs,
                         "warn",
@@ -2159,11 +2292,11 @@ impl AppState {
         let mut added = Vec::new();
         let mut reported_cap = false;
         for (line, raw) in batch_url_lines(raw_text) {
-            let magnet = is_magnet_source(raw);
-            let url = if magnet {
-                validate_magnet_uri(raw)
+            let torrent_candidate = is_magnet_source(raw) || parse_raw_info_hash(raw).is_some();
+            let url = if torrent_candidate {
+                normalize_torrent_source(raw)
                     .map_err(message)
-                    .and_then(|_| Url::parse(raw).map_err(message))
+                    .and_then(|normalized| Url::parse(&normalized).map_err(message))
             } else {
                 validate_media_url(raw, self.allow_loopback)
             };
@@ -2191,7 +2324,7 @@ impl AppState {
                 continue;
             }
             seen.insert(url.clone());
-            let result = if magnet {
+            let result = if torrent_candidate {
                 self.add_torrent_with_preview(
                     AddTorrentRequest {
                         source: url,
@@ -2572,7 +2705,8 @@ impl AppState {
         for id in ids {
             let entry = next.entry(id.clone()).or_default();
             update(entry);
-            if entry.category_id.is_none() && entry.tags.is_empty() {
+            if entry.category_id.is_none() && entry.tags.is_empty() && entry.extracted_dir.is_none()
+            {
                 next.remove(id);
             }
         }
@@ -2797,6 +2931,14 @@ impl AppState {
             .await
     }
 
+    fn site_rule_media_headers(&self, url: &Url) -> HashMap<String, String> {
+        let raw = self
+            .engine
+            .site_rule_headers_for_url(url.as_str(), None)
+            .unwrap_or_default();
+        filter_media_headers(&raw)
+    }
+
     pub async fn probe_media_request(
         &self,
         request: ProbeMediaRequest,
@@ -2807,7 +2949,8 @@ impl AppState {
         let playlist = request
             .playlist
             .unwrap_or_else(|| is_pure_playlist_url(&url));
-        let mut key = ProbeKey::from_probe_headers(url.as_str(), playlist, &request.headers);
+        let headers = merge_media_headers(&request.headers, self.site_rule_media_headers(&url));
+        let mut key = ProbeKey::from_probe_headers(url.as_str(), playlist, &headers);
         key.cookies_file = request
             .cookies_file
             .filter(|s| !s.trim().is_empty())
@@ -2841,7 +2984,8 @@ impl AppState {
         headers: &HashMap<String, String>,
     ) -> Result<Arc<MediaProbeResult>> {
         let url = validate_media_url(source, self.allow_loopback)?;
-        let mut key = ProbeKey::from_probe_headers(url.as_str(), true, headers);
+        let merged = merge_media_headers(headers, self.site_rule_media_headers(&url));
+        let mut key = ProbeKey::from_probe_headers(url.as_str(), true, &merged);
         key.playlist_page_start = Some(first);
         self.probe_media_shared(key).await
     }
@@ -2933,6 +3077,17 @@ impl AppState {
 
     pub async fn add_media_download(&self, mut request: AddMediaDownloadRequest) -> Result<String> {
         let url = validate_media_url(&request.url, self.allow_loopback)?;
+        let mode = request
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = mode {
+            if !matches!(m, "subtitles_only" | "thumbnail_only") {
+                return Err(format!("Unsupported media download mode '{m}'"));
+            }
+        }
+        request.mode = mode.map(str::to_owned);
         if let Some(items) = &mut request.playlist_items {
             *items = items
                 .split(',')
@@ -2945,19 +3100,53 @@ impl AppState {
             validate_playlist_items(items).map_err(message)?;
         }
         let explicit_entries = request.selected_entries.take();
-        let playlist = !request.start_paused
-            && (explicit_entries.is_some()
-                || request.download_playlist
-                || request.playlist_items.is_some()
-                || is_pure_playlist_url(&url));
-        let key = ProbeKey::new(url.as_str(), playlist, &request.headers)?;
-        let selection = if playlist {
-            Some(
-                self.select_playlist_entries(key, explicit_entries, &request)
-                    .await?,
-            )
-        } else {
-            None
+        let selection = match request.mode.as_deref() {
+            Some("subtitles_only") => {
+                if let Some(entries) = explicit_entries {
+                    if entries.is_empty() {
+                        return Err("select at least one playlist entry".into());
+                    }
+                    let mut seen = HashSet::new();
+                    let mut indices = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        if entry.index == 0 {
+                            return Err("playlist entry indices must be positive".into());
+                        }
+                        if !seen.insert(entry.index) {
+                            return Err("playlist entry indices must be unique".into());
+                        }
+                        indices.push(entry.index.to_string());
+                    }
+                    request.playlist_items = Some(indices.join(","));
+                    request.download_playlist = true;
+                } else if request.playlist_items.is_some() || is_pure_playlist_url(&url) {
+                    request.download_playlist = true;
+                }
+                None
+            }
+            Some("thumbnail_only") => {
+                request.download_playlist = false;
+                request.playlist_items = None;
+                None
+            }
+            _ => {
+                let playlist = !request.start_paused
+                    && (explicit_entries.is_some()
+                        || request.download_playlist
+                        || request.playlist_items.is_some()
+                        || is_pure_playlist_url(&url));
+                let merged_headers =
+                    merge_media_headers(&request.headers, self.site_rule_media_headers(&url));
+                let key = ProbeKey::new(url.as_str(), playlist, &merged_headers)?;
+                if playlist {
+                    Some(
+                        self.select_playlist_entries(key, explicit_entries, &request)
+                            .await?,
+                    )
+                } else {
+                    None
+                }
+            }
         };
         request.url = url.into();
         let _operation = self.operation().await?;
@@ -3070,7 +3259,9 @@ impl AppState {
         let request = job.request();
         let url = validate_media_url(&request.url, self.allow_loopback)?;
         let playlist = request.download_playlist || request.playlist_items.is_some();
-        let key = ProbeKey::new(url.as_str(), playlist, &request.headers)?;
+        let site_rule_headers = self.site_rule_media_headers(&url);
+        let merged_headers = merge_media_headers(&request.headers, site_rule_headers.clone());
+        let key = ProbeKey::new(url.as_str(), playlist, &merged_headers)?;
         let pre_probe = pre_probe.or_else(|| self.probe_cache.lock().unwrap().get(&key));
         ensure_public_media_host(&url, self.allow_loopback).await?;
         let settings = self.settings();
@@ -3103,6 +3294,7 @@ impl AppState {
             resource_dir: self.resource_dir.clone(),
             toolchain_cache: self.toolchain_cache.clone(),
             speed_limit_bps,
+            site_rule_headers,
             download: DownloadOptions {
                 skip_download_mark,
                 playlist,
@@ -3132,16 +3324,13 @@ impl AppState {
         save_dir: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<TorrentPreviewResult> {
-        if source
-            .trim()
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
-        {
+        let normalized = normalize_torrent_source(source.trim()).map_err(message)?;
+        if is_magnet_source(&normalized) {
             self.check_torrent_network().await?;
         }
         self.log_event("info", "torrent", "Torrent preview started");
         let settings = self.settings();
-        let source = source.trim();
+        let source = normalized.as_str();
         let (manager, save_dir) = {
             let torrent = self.torrent.read().await;
             let save_dir = save_dir.unwrap_or(&settings.default_download_dir);
@@ -3201,7 +3390,7 @@ impl AppState {
     ) -> Result<String> {
         let _operation = self.operation().await?;
         self.check_torrent_network().await?;
-        request.source = request.source.trim().to_owned();
+        request.source = normalize_torrent_source(request.source.trim()).map_err(message)?;
         let (bytes, seen_peers) = if let Some(token) = preview_token {
             let mut previews = self.torrent_previews.lock().unwrap();
             let now = Instant::now();
@@ -4077,6 +4266,23 @@ impl AppState {
         Ok(readiness)
     }
 
+    pub fn extracted_dir(&self, id: &str) -> Option<PathBuf> {
+        let meta = self.transfer_meta.read().unwrap();
+        let raw = meta.get(id)?.extracted_dir.as_deref()?;
+        let path = PathBuf::from(raw);
+        path.is_dir().then_some(path)
+    }
+
+    pub fn is_completed_file_missing_for(&self, snapshot: &TransferSnapshot) -> bool {
+        if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
+            return false;
+        }
+        if self.extracted_dir(&snapshot.id).is_some() {
+            return false;
+        }
+        Self::is_completed_file_missing(snapshot)
+    }
+
     pub fn is_completed_file_missing(snapshot: &TransferSnapshot) -> bool {
         if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
             return false;
@@ -4088,7 +4294,27 @@ impl AppState {
                 else {
                     return false;
                 };
-                !path.exists()
+                if path.exists() {
+                    return false;
+                }
+                if let Some(dir) = snapshot
+                    .completion_notice
+                    .as_deref()
+                    .and_then(|notice| notice.strip_prefix("Extracted to "))
+                {
+                    let extracted = Path::new(dir);
+                    if extracted.is_dir() {
+                        let under_save_dir = extracted.starts_with(save_dir)
+                            || std::fs::canonicalize(extracted)
+                                .ok()
+                                .zip(std::fs::canonicalize(save_dir).ok())
+                                .is_some_and(|(ext, root)| ext.starts_with(root));
+                        if under_save_dir {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
             TransferKind::Torrent => {
                 if slipstream_protocol::safe_join_under(save_dir, &snapshot.filename)
@@ -4140,6 +4366,9 @@ impl AppState {
 
     pub async fn is_transfer_completed_file_missing(&self, snapshot: &TransferSnapshot) -> bool {
         if snapshot.status != TransferStatus::Completed || snapshot.output_superseded {
+            return false;
+        }
+        if self.extracted_dir(&snapshot.id).is_some() {
             return false;
         }
         let save_dir = Path::new(&snapshot.save_dir);
@@ -4537,9 +4766,19 @@ impl AppState {
     pub async fn reveal_in_explorer(&self, id: &str) -> Result<()> {
         let _outputs = self.engine.lock_outputs().await;
         let (root, files) = self.transfer_paths(id).await?;
-        open_reveal_action(
-            reveal_action(&root, files.first().map(String::as_str)).map_err(message)?,
-        )
+        let action = reveal_action(&root, files.first().map(String::as_str)).map_err(message)?;
+        let action = match action {
+            RevealAction::OpenDir(_) => {
+                if let Some(extracted) = self.extracted_dir(id) {
+                    let canonical = canonical_directory(&extracted).map_err(message)?;
+                    RevealAction::OpenDir(local_drive_path(&canonical).map_err(message)?)
+                } else {
+                    action
+                }
+            }
+            select => select,
+        };
+        open_reveal_action(action)
     }
 
     pub async fn open_completed_file(&self, id: &str) -> Result<()> {
@@ -4563,12 +4802,31 @@ impl AppState {
             return Err("Only completed files can be opened.".into());
         }
         let (root, paths) = self.transfer_paths(id).await?;
+        let extracted = self.extracted_dir(id);
         let [relative] = paths.as_slice() else {
+            if let Some(dir) = extracted {
+                let clean = tokio::task::spawn_blocking(move || {
+                    let _outputs = outputs;
+                    let canonical = canonical_directory(&dir)?;
+                    let clean = local_drive_path(&canonical)?;
+                    crate::win32::open_file(&clean)
+                })
+                .await
+                .map_err(message)?;
+                return clean.map_err(message);
+            }
             return Err("Opening a file requires a single transfer output.".into());
         };
         let relative = relative.clone();
         tokio::task::spawn_blocking(move || {
             let _outputs = outputs;
+            if confined_target(&root, &relative)?.is_none() {
+                if let Some(dir) = extracted {
+                    let canonical = canonical_directory(&dir)?;
+                    let clean = local_drive_path(&canonical)?;
+                    return crate::win32::open_file(&clean);
+                }
+            }
             with_completed_file(snapshot.status, &root, &relative, handler)
         })
         .await
@@ -4613,14 +4871,14 @@ impl AppState {
 
     pub async fn open_picker_with_headers(
         &self,
-        url: Option<String>,
+        mut url: Option<String>,
         headers: HashMap<String, String>,
     ) -> Result<()> {
-        if let Some(url) = url.as_deref() {
-            if is_magnet_source(url) {
-                validate_magnet_uri(url).map_err(message)?;
+        if let Some(raw) = url.as_deref() {
+            if is_magnet_source(raw) || parse_raw_info_hash(raw).is_some() {
+                url = Some(normalize_torrent_source(raw).map_err(message)?);
             } else {
-                validate_http_url(url).map_err(message)?;
+                validate_http_url(raw).map_err(message)?;
             }
         }
         self.queue_picker(OpenPickerEvent {
@@ -4762,6 +5020,10 @@ impl AppState {
                 error = Some(failure);
             }
         }
+        if let Some(watch) = self.watch_service.lock().await.take() {
+            watch.service.shutdown().await;
+            let _ = watch.events_task.await;
+        }
         self.torrent.read().await.manager.shutdown().await;
         if let Err(failure) = self.engine.shutdown().await {
             error = Some(message(failure));
@@ -4899,7 +5161,12 @@ impl AppState {
                 return self.add_media_download(request).await.map(created);
             }
             AddTorrent { mut request } => {
-                validate_magnet_uri(&request.source).map_err(message)?;
+                if !is_magnet_source(&request.source)
+                    && parse_raw_info_hash(&request.source).is_none()
+                {
+                    validate_magnet_uri(&request.source).map_err(message)?;
+                }
+                request.source = normalize_torrent_source(&request.source).map_err(message)?;
                 if request.save_dir.is_some() {
                     return Err("browser requests cannot override save_dir".into());
                 }
@@ -4972,6 +5239,7 @@ impl TorrentSession {
             global_upload_limit_bps: network.global_upload_limit_bps,
             socks_proxy_url: network.socks5_proxy_url.clone(),
             blocklist_url,
+            excluded_file_patterns: ExcludedFilePatterns::new(&settings.torrent_excluded_patterns),
             ..config.clone()
         })
     }
@@ -5145,9 +5413,8 @@ impl PipeRequestHandler for LocalPickerHandler {
 
 fn local_picker_event(source: &str) -> Result<OpenPickerEvent> {
     let source = source.trim();
-    let url = if is_magnet_source(source) {
-        validate_magnet_uri(source).map_err(message)?;
-        source.to_owned()
+    let url = if is_magnet_source(source) || parse_raw_info_hash(source).is_some() {
+        normalize_torrent_source(source).map_err(message)?
     } else {
         if !is_torrent_path(source) {
             return Err("expected a magnet link or a local .torrent file".into());
@@ -5465,15 +5732,47 @@ async fn run_media_probe(
     .map_err(message)
 }
 
+fn merge_media_headers(
+    base: &HashMap<String, String>,
+    defaults: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = base.clone();
+    for (name, value) in defaults {
+        if !merged
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            merged.insert(name, value);
+        }
+    }
+    merged
+}
+
 fn open_reveal_action(action: RevealAction) -> Result<()> {
-    let explorer = explorer_executable().map_err(message)?;
-    let mut command = StdCommand::new(explorer);
     match action {
-        RevealAction::SelectFile(raw) => command.raw_arg(raw),
-        RevealAction::OpenDir(dir) => command.arg(dir),
-    };
-    command.spawn().map_err(message)?;
-    Ok(())
+        RevealAction::SelectFile(raw) => {
+            if let Some(path) = RevealAction::SelectFile(raw.clone()).selected_file_path() {
+                if crate::win32::reveal_file_in_explorer(&path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let explorer = explorer_executable().map_err(message)?;
+            let mut command = StdCommand::new(explorer);
+            command.raw_arg(raw);
+            command.spawn().map_err(message)?;
+            Ok(())
+        }
+        RevealAction::OpenDir(dir) => {
+            if crate::win32::open_file(&dir).is_ok() {
+                return Ok(());
+            }
+            let explorer = explorer_executable().map_err(message)?;
+            let mut command = StdCommand::new(explorer);
+            command.arg(dir);
+            command.spawn().map_err(message)?;
+            Ok(())
+        }
+    }
 }
 
 fn created(transfer_id: String) -> NativeBridgeResponse {
@@ -5966,11 +6265,132 @@ async fn scan_completed(
     }
 }
 
+fn build_watch_folder_configs(
+    settings: &AppSettings,
+    automation_paused: bool,
+) -> Vec<WatchFolderConfig> {
+    let global_action =
+        match normalize_torrent_watch_post_action(&settings.torrent_watch_post_action).as_str() {
+            "rename" => WatchPostAddAction::RenameAdded,
+            "recycle" => WatchPostAddAction::Recycle,
+            _ => WatchPostAddAction::Keep,
+        };
+    let excluded = ExcludedFilePatterns::new(&settings.torrent_excluded_patterns);
+    settings
+        .watch_folders
+        .iter()
+        .filter(|rule| rule.enabled && !rule.folder.trim().is_empty())
+        .map(|rule| {
+            let post_add_action =
+                if rule.delete_torrent_after_add && global_action == WatchPostAddAction::Keep {
+                    WatchPostAddAction::Recycle
+                } else {
+                    global_action
+                };
+            WatchFolderConfig {
+                watch_dir: PathBuf::from(&rule.folder),
+                save_dir: rule
+                    .target_save_dir
+                    .as_deref()
+                    .or(settings.torrent_watch_save_dir.as_deref())
+                    .map(PathBuf::from),
+                queue_name: rule
+                    .queue_id
+                    .clone()
+                    .or_else(|| settings.torrent_watch_queue.clone()),
+                post_add_action,
+                excluded_patterns: excluded.clone(),
+                start_paused: rule.start_paused || automation_paused,
+                enabled: rule.enabled,
+            }
+        })
+        .collect()
+}
+
+async fn watch_folder_events(
+    state: Weak<AppState>,
+    mut rx: broadcast::Receiver<WatchFolderEvent>,
+    stop: watch::Receiver<bool>,
+) {
+    let stopped = stopped_signal(stop);
+    tokio::pin!(stopped);
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = &mut stopped => return,
+            received = rx.recv() => match received {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        match event {
+            WatchFolderEvent::Added(added) => {
+                let settings = state.settings();
+                let matching_rule = settings
+                    .watch_folders
+                    .iter()
+                    .find(|rule| Path::new(&rule.folder) == added.watch_dir.as_path());
+                let paused_by_automation = state.automation_stops_torrents.load(Ordering::SeqCst)
+                    || state.last_decision_paused.load(Ordering::SeqCst);
+                if paused_by_automation && matching_rule.is_none_or(|r| !r.start_paused) {
+                    state.record_torrent_automation_pause(&added.torrent_id);
+                }
+                if let Some(category_id) = matching_rule.and_then(|rule| rule.category_id.clone()) {
+                    let _ = state
+                        .update_transfer_meta(std::slice::from_ref(&added.torrent_id), |meta| {
+                            meta.category_id = Some(category_id.clone())
+                        });
+                }
+                state
+                    .torrent_completions
+                    .lock()
+                    .unwrap()
+                    .insert(added.torrent_id.clone());
+                state.torrent_changed.notify_one();
+                let started_paused =
+                    matching_rule.is_some_and(|rule| rule.start_paused) || paused_by_automation;
+                if !started_paused {
+                    state.open_progress_if_enabled(&added.torrent_id, &settings);
+                }
+                state.log_event(
+                    "info",
+                    "watch",
+                    format!(
+                        "Added torrent from watch folder: {}",
+                        added.torrent_path.display()
+                    ),
+                );
+            }
+            WatchFolderEvent::SkippedDuplicate { torrent_path, .. } => {
+                tracing::debug!(
+                    path = %torrent_path.display(),
+                    "watch folder skipped duplicate torrent"
+                );
+            }
+            WatchFolderEvent::Failed {
+                torrent_path,
+                error,
+                ..
+            } => {
+                state.log_event(
+                    "warn",
+                    "watch",
+                    format!("Watch folder skipped '{}': {error}", torrent_path.display()),
+                );
+            }
+        }
+    }
+}
+
 async fn run_automation_loop(state: Weak<AppState>, stop: watch::Receiver<bool>) {
     let stopped = stopped_signal(stop);
     tokio::pin!(stopped);
-    let tracker = Arc::new(Mutex::new(WatchFolderTracker::default()));
     let mut tick: u64 = 0;
+    let mut last_vpn_blocked = false;
     loop {
         tokio::select! {
             biased;
@@ -5987,94 +6407,13 @@ async fn run_automation_loop(state: Weak<AppState>, stop: watch::Receiver<bool>)
                 return;
             };
             state.evaluate_and_apply_automation(revision).await;
+            let vpn_blocked = state.vpn_kill_switch_active.load(Ordering::SeqCst);
+            if vpn_blocked != last_vpn_blocked {
+                last_vpn_blocked = vpn_blocked;
+                state.sync_watch_service().await;
+            }
             if let Err(error) = state.refresh_torrent_session(&state.settings()).await {
                 tracing::debug!(%error, "could not apply deferred torrent session settings");
-            }
-        }
-        if tick.is_multiple_of(3) {
-            let revision = state.settings_revision.load(Ordering::SeqCst);
-            let rules = state.settings.read().unwrap().watch_folders.clone();
-            if rules.is_empty() || state.vpn_kill_switch_active.load(Ordering::SeqCst) {
-                continue;
-            }
-            let tracker_ref = tracker.clone();
-            let candidates = tokio::task::spawn_blocking(move || {
-                let mut guard = tracker_ref.lock().unwrap();
-                scan_watch_folders(&rules, &mut guard)
-            })
-            .await
-            .unwrap_or_default();
-            for candidate in candidates {
-                let path = candidate.torrent_path;
-                let Some(mut captured) = tracker.lock().unwrap().take_captured(&path) else {
-                    continue;
-                };
-                let request = AddTorrentRequest {
-                    source: path.to_string_lossy().into_owned(),
-                    save_dir: candidate.target_save_dir.clone(),
-                    selected_file_indices: None,
-                    sequential: false,
-                    start_paused: candidate.start_paused,
-                    ..Default::default()
-                };
-                let result = {
-                    let Ok(_operation) = state.operation().await else {
-                        return;
-                    };
-                    if state.settings_revision.load(Ordering::SeqCst) != revision {
-                        break;
-                    }
-                    let bytes = Bytes::from(std::mem::take(&mut captured.bytes));
-                    state
-                        .add_torrent_locked(request, Some(bytes), Vec::new())
-                        .await
-                };
-                match result {
-                    Ok(id) => {
-                        tracker.lock().unwrap().mark_added(
-                            path.clone(),
-                            captured.size,
-                            captured.modified,
-                        );
-                        if let Some(category_id) = candidate.category_id {
-                            let _ = state
-                                .set_transfers_category(
-                                    std::slice::from_ref(&id),
-                                    Some(category_id),
-                                )
-                                .await;
-                        }
-                        if candidate.delete_torrent_after_add {
-                            let delete_path = path.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                captured.delete_after_add(&delete_path)
-                            })
-                            .await
-                            {
-                                Ok(Ok(())) => tracker.lock().unwrap().forget(&path),
-                                Ok(Err(error)) => {
-                                    tracing::debug!(%error, "could not delete the added watch file")
-                                }
-                                Err(error) => {
-                                    tracing::debug!(%error, "watch file cleanup worker failed")
-                                }
-                            }
-                        }
-                        state.log_event(
-                            "info",
-                            "watch",
-                            format!("Added torrent from watch folder: {}", path.display()),
-                        );
-                    }
-                    Err(error) => {
-                        tracker.lock().unwrap().record_failure(&path);
-                        state.log_event(
-                            "warn",
-                            "watch",
-                            format!("Watch folder skipped '{}': {error}", path.display()),
-                        );
-                    }
-                }
             }
         }
     }
@@ -7989,6 +8328,296 @@ mod tests {
             .any(|item| item.id == ids[0] && item.filename == "payload.bin"));
 
         server.abort();
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn site_rule_allow_https_to_http_auth_syncs_and_media_headers_merge() {
+        let dir = TestDir::new();
+        let state = start_test_daemon(&dir.0).await;
+
+        let mut settings = state.settings();
+        settings.site_rules.push(slipstream_protocol::SiteRule {
+            pattern: "media.example.test".into(),
+            max_connections: Some(4),
+            user_agent: Some("SlipStreamTest/4.2".into()),
+            headers: vec![
+                ("Referer".into(), "https://media.example.test/watch".into()),
+                ("Authorization".into(), "Bearer secret-token".into()),
+                ("X-Private".into(), "skip-in-media".into()),
+            ],
+            always_browserlike: false,
+            allow_https_to_http_auth: false,
+            proxy_mode: slipstream_protocol::SiteProxyMode::Inherit,
+        });
+        state.save_settings(settings.clone()).await.unwrap();
+
+        // With allow_https_to_http_auth = false, HTTPS->HTTP downgrade strips Authorization.
+        let downgraded = state
+            .engine
+            .site_rule_headers_for_url(
+                "http://media.example.test/video.m3u8",
+                Some("https://media.example.test/video.m3u8"),
+            )
+            .unwrap();
+        assert!(!downgraded
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization")));
+        assert!(downgraded.keys().any(|k| k.eq_ignore_ascii_case("referer")));
+
+        // Flip allow_https_to_http_auth = true and verify engine sync honors it.
+        settings.site_rules[0].allow_https_to_http_auth = true;
+        state.save_settings(settings).await.unwrap();
+        let allowed = state
+            .engine
+            .site_rule_headers_for_url(
+                "http://media.example.test/video.m3u8",
+                Some("https://media.example.test/video.m3u8"),
+            )
+            .unwrap();
+        assert!(allowed
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization")));
+
+        // Media header filter keeps yt-dlp-allowed canonical headers and drops custom ones.
+        let filtered = filter_media_headers(&allowed);
+        assert_eq!(
+            filtered.get("Referer").map(String::as_str),
+            Some("https://media.example.test/watch")
+        );
+        assert_eq!(
+            filtered.get("User-Agent").map(String::as_str),
+            Some("SlipStreamTest/4.2")
+        );
+        assert!(!filtered.contains_key("X-Private"));
+        assert!(!filtered.contains_key("Authorization"));
+
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_extracted_removed_archive_tracks_extracted_dir_and_is_not_missing() {
+        use std::io::{Cursor, Write as _};
+
+        let dir = TestDir::new();
+        let state = start_test_daemon(&dir.0).await;
+        let mut settings = state.settings();
+        settings.auto_extract = slipstream_protocol::AutoExtractSettings {
+            enabled: true,
+            create_subfolder: true,
+            delete_archive_after_extract: true,
+            overwrite_existing: true,
+        };
+        let downloads = PathBuf::from(&settings.default_download_dir);
+        std::fs::create_dir_all(&downloads).unwrap();
+        state.save_settings(settings).await.unwrap();
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("payload.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"extracted payload").unwrap();
+        let bytes = Arc::new(zip.finish().unwrap().into_inner());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::clone(&bytes);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = Arc::clone(&served);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req.starts_with("HEAD ");
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    if !is_head {
+                        let _ = socket.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let id = state
+            .add_http_download(AddHttpDownloadRequest {
+                url: format!("http://127.0.0.1:{}/release-pack.zip", addr.port()),
+                filename: Some("release-pack.zip".into()),
+                max_connections: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let archive = downloads.join("release-pack.zip");
+        let extracted_file = downloads.join("release-pack").join("payload.txt");
+        timeout(Duration::from_secs(10), async {
+            while !extracted_file.is_file()
+                || archive.exists()
+                || state.extracted_dir(&id).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let tracked = state.extracted_dir(&id).unwrap();
+        assert_eq!(tracked, downloads.join("release-pack"));
+        assert!(!archive.exists());
+        assert_eq!(
+            std::fs::read(&extracted_file).unwrap(),
+            b"extracted payload"
+        );
+
+        let snap = state
+            .snapshot()
+            .await
+            .transfers
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        assert_eq!(snap.status, TransferStatus::Completed);
+        assert!(!state.is_completed_file_missing_for(&snap));
+        assert!(!AppState::is_completed_file_missing(&snap));
+
+        // Once the extracted directory itself is removed, it is reported missing.
+        std::fs::remove_dir_all(&tracked).unwrap();
+        assert!(state.is_completed_file_missing_for(&snap));
+
+        server.abort();
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_enqueue_preserves_manually_paused_items() {
+        let dir = TestDir::new();
+        let state = start_test_daemon(&dir.0).await;
+
+        let paused_id = state
+            .add_http_download(AddHttpDownloadRequest {
+                url: "https://example.test/keep-me-paused.bin".into(),
+                start_paused: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.http_snapshot(&paused_id).unwrap().status,
+            TransferStatus::Paused
+        );
+
+        let summary = state
+            .add_batch_urls(
+                "https://example.test/batch-1.bin\nhttps://example.test/batch-2.bin",
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.added, 2);
+        assert_eq!(
+            state.http_snapshot(&paused_id).unwrap().status,
+            TransferStatus::Paused
+        );
+
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn torrent_raw_info_hash_excluded_patterns_and_watch_folder_service_work() {
+        let dir = TestDir::new();
+        let state = start_test_daemon(&dir.0).await;
+
+        // Raw 40-hex info-hash accepted via normalize_torrent_source.
+        let raw_hash = "0123456789abcdef0123456789abcdef01234567";
+        let raw_id = state
+            .add_torrent(AddTorrentRequest {
+                source: raw_hash.into(),
+                start_paused: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(state
+            .snapshot()
+            .await
+            .transfers
+            .iter()
+            .any(|t| t.id == raw_id && t.kind == TransferKind::Torrent));
+
+        // Configure global ExcludedFilePatterns + WatchFolderService with Rename post-action.
+        let watch_dir = dir.0.join("watch");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        let mut settings = state.settings();
+        settings.torrent_excluded_patterns = vec!["*.nfo".into(), "*sample*".into()];
+        settings.torrent_watch_post_action = "rename".into();
+        settings
+            .watch_folders
+            .push(slipstream_protocol::WatchFolderRule {
+                id: "wf-1".into(),
+                folder: watch_dir.to_string_lossy().into_owned(),
+                target_save_dir: None,
+                queue_id: None,
+                category_id: None,
+                delete_torrent_after_add: false,
+                start_paused: true,
+                enabled: true,
+            });
+        state.save_settings(settings).await.unwrap();
+
+        let files = [
+            ("movie.mkv", &b"video-content-bytes"[..]),
+            ("info.nfo", &b"nfo-metadata"[..]),
+            ("movie_sample.mp4", &b"sample-clip"[..]),
+        ];
+        let manifest =
+            slipstream_torrent::build_v1_multi_file_torrent("ReleasePack", &files, 16 * 1024)
+                .unwrap();
+        let dropped = watch_dir.join("release.torrent");
+        std::fs::write(&dropped, &manifest).unwrap();
+
+        // Wait for ReadDirectoryChangesW event-driven WatchFolderService to pick it up & rename.
+        let renamed = watch_dir.join("release.torrent.added");
+        let added_id = timeout(Duration::from_secs(8), async {
+            loop {
+                let snap = state.snapshot().await;
+                if let Some(t) = snap
+                    .transfers
+                    .iter()
+                    .find(|t| t.kind == TransferKind::Torrent && t.id != raw_id)
+                {
+                    if renamed.is_file() {
+                        break t.id.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("WatchFolderService should add dropped .torrent and rename to .added");
+
+        let torrent_files = state.list_torrent_files(&added_id).await.unwrap();
+        let selected: Vec<_> = torrent_files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert_eq!(selected, vec!["movie.mkv"]);
+        assert!(!dropped.exists());
+        assert!(renamed.is_file());
+
         state.shutdown().await.unwrap();
     }
 }

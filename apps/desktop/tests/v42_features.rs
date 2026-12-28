@@ -565,3 +565,121 @@ async fn import_download_list_backup_keeps_media_entries_paused() {
 
     state.shutdown().await.unwrap();
 }
+
+#[test]
+fn v42_plus_slint_ui_bindings_and_about_420_metadata() {
+    let dialogs = include_str!("../ui/dialogs.slint");
+    let power = include_str!("../ui/power_settings.slint");
+    let widgets = include_str!("../ui/widgets.slint");
+    let main_win = include_str!("../ui/main_window.slint");
+
+    // Video-in-playlist prompt
+    assert!(dialogs.contains("This link is part of a playlist"));
+    assert!(dialogs.contains("This video"));
+    assert!(dialogs.contains("Whole playlist"));
+
+    // 1-click subtitles & thumbnail quick actions alongside preserved full YouTube format selector
+    assert!(dialogs.contains("Subtitles Only"));
+    assert!(dialogs.contains("Thumbnail Only"));
+    assert!(dialogs.contains("Video Format"));
+    assert!(dialogs.contains("Audio Extraction Preset"));
+    assert!(dialogs.contains("Audio language"));
+    assert!(dialogs.contains("SponsorBlock"));
+    assert!(dialogs.contains("Split chapters"));
+    assert!(dialogs.contains("Embed chapters"));
+
+    // Table columns & tray preference
+    assert!(widgets.contains("show-row-numbers"));
+    assert!(widgets.contains("\"No.\""));
+    assert!(widgets.contains("show-seeds-column"));
+    assert!(widgets.contains("\"Seeds\""));
+    assert!(dialogs.contains("Hide system tray icon"));
+
+    // Watch folder post-add actions & global excluded patterns
+    assert!(dialogs.contains("Keep .torrent"));
+    assert!(dialogs.contains("Rename (.added)"));
+    assert!(dialogs.contains("Move to Recycle Bin"));
+    assert!(dialogs.contains("Excluded File Patterns"));
+    assert!(dialogs.contains("Load Recommended"));
+
+    // Site rule HTTPS -> HTTP auth opt-in
+    assert!(power.contains("Allow HTTPS → HTTP auth redirect"));
+
+    // Dedicated About 4.2.0 overlay
+    assert!(dialogs.contains("export component AboutOverlay"));
+    assert!(dialogs.contains("Mohamed Sayed"));
+    assert!(dialogs.contains("CipherVaults"));
+    assert!(main_win.contains("AboutOverlay"));
+}
+
+#[tokio::test]
+async fn media_mode_validation_and_quick_mode_enqueue_work_cleanly() {
+    let dir = tempdir().unwrap();
+    let ui = Arc::new(TestUi {
+        exit_countdowns: AtomicUsize::new(0),
+    });
+    let state = AppState::start(
+        dir.path().to_path_buf(),
+        ui,
+        DaemonOptions {
+            pipe_name: Some(format!(
+                r"\\.\pipe\slipstream-v42-mode-{}",
+                std::process::id()
+            )),
+            allow_loopback: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let bad_mode = state
+        .add_media_download(slipstream_protocol::AddMediaDownloadRequest {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            mode: Some("unsupported_mode".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(bad_mode.is_err());
+
+    let empty_playlist_subs = state
+        .add_media_download(slipstream_protocol::AddMediaDownloadRequest {
+            url: "https://www.youtube.com/playlist?list=PL1234567890".into(),
+            mode: Some("subtitles_only".into()),
+            selected_entries: Some(Vec::new()),
+            ..Default::default()
+        })
+        .await;
+    assert!(empty_playlist_subs.is_err());
+
+    let thumb_id = state
+        .add_media_download(slipstream_protocol::AddMediaDownloadRequest {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            mode: Some("thumbnail_only".into()),
+            download_playlist: true,
+            start_paused: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let subs_id = state
+        .add_media_download(slipstream_protocol::AddMediaDownloadRequest {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            mode: Some("subtitles_only".into()),
+            embed_subtitles_langs: vec!["en".into()],
+            start_paused: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let transfers = state.snapshot().await.transfers;
+    let thumb = transfers.iter().find(|t| t.id == thumb_id).unwrap();
+    assert_eq!(thumb.status, TransferStatus::Paused);
+    assert!(thumb.playlist_id.is_none());
+    let subs = transfers.iter().find(|t| t.id == subs_id).unwrap();
+    assert_eq!(subs.status, TransferStatus::Paused);
+
+    state.shutdown().await.unwrap();
+}

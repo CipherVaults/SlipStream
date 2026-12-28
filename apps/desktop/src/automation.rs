@@ -31,6 +31,7 @@ pub struct WatchFolderCandidate {
     pub start_paused: bool,
 }
 
+#[allow(dead_code)]
 pub(crate) struct CapturedWatchFile {
     pub bytes: Vec<u8>,
     pub size: u64,
@@ -39,6 +40,7 @@ pub(crate) struct CapturedWatchFile {
 }
 
 impl CapturedWatchFile {
+    #[allow(dead_code)]
     pub(crate) fn delete_after_add(&self, path: &Path) -> io::Result<()> {
         let file = open_local_file(path, true)?;
         if file_identity(&file)? != (self.identity, 1)
@@ -97,6 +99,7 @@ impl WatchFolderTracker {
         self.captured.remove(path);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn take_captured(&mut self, path: &Path) -> Option<CapturedWatchFile> {
         self.captured.remove(path)
     }

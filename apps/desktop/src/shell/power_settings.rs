@@ -133,6 +133,11 @@ impl ControllerState {
                 } else {
                     ""
                 };
+                let auth_http = if rule.allow_https_to_http_auth {
+                    " · Auth HTTP"
+                } else {
+                    ""
+                };
                 let proxy = match rule.proxy_mode {
                     SiteProxyMode::Inherit => "",
                     SiteProxyMode::Direct => " · Direct",
@@ -141,7 +146,7 @@ impl ControllerState {
                 row(
                     rule.pattern.as_str(),
                     rule.pattern.as_str(),
-                    format!("{connections}{browser}{proxy}"),
+                    format!("{connections}{browser}{auth_http}{proxy}"),
                 )
             })));
         self.main
@@ -247,6 +252,8 @@ impl ControllerState {
                 .into(),
         );
         self.main.set_set_rule_browser(rule.always_browserlike);
+        self.main
+            .set_set_rule_allow_https_to_http_auth(rule.allow_https_to_http_auth);
         let (index, url) = match &rule.proxy_mode {
             SiteProxyMode::Inherit => (0, ""),
             SiteProxyMode::Direct => (1, ""),
@@ -305,6 +312,7 @@ impl ControllerState {
             user_agent: optional_text(&main.get_set_rule_agent()),
             headers,
             always_browserlike: main.get_set_rule_browser(),
+            allow_https_to_http_auth: main.get_set_rule_allow_https_to_http_auth(),
             proxy_mode,
         })
     }

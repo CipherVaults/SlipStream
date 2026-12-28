@@ -1,7 +1,7 @@
 use crate::{BrowserHandoff, BrowserLink};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const NATIVE_HOST_NAME: &str = "com.ciphervaults.slipstream";
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1_048_576; // 1 MiB strict framing cap
@@ -197,6 +197,8 @@ pub struct SiteRule {
     pub always_browserlike: bool,
     #[serde(default)]
     pub proxy_mode: SiteProxyMode,
+    #[serde(default)]
+    pub allow_https_to_http_auth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +427,9 @@ pub struct AddMediaDownloadRequest {
     /// Register the media download in `Paused` state without immediately starting yt-dlp.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_paused: bool,
+    /// Optional 1-click specialized media download mode (`"subtitles_only"` or `"thumbnail_only"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -676,6 +681,16 @@ fn default_sort_column() -> String {
 
 fn default_speed_unit() -> String {
     "bytes".to_owned()
+}
+
+fn default_torrent_watch_post_action() -> String {
+    "keep".to_owned()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogPosition {
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1014,6 +1029,22 @@ pub struct AppSettings {
     pub default_cookies_file: Option<String>,
     #[serde(default = "default_show_dialog")]
     pub defer_helper_updates_on_metered: bool,
+    #[serde(default)]
+    pub torrent_excluded_patterns: Vec<String>,
+    #[serde(default = "default_torrent_watch_post_action")]
+    pub torrent_watch_post_action: String,
+    #[serde(default)]
+    pub torrent_watch_save_dir: Option<String>,
+    #[serde(default)]
+    pub torrent_watch_queue: Option<String>,
+    #[serde(default)]
+    pub show_row_numbers: bool,
+    #[serde(default)]
+    pub show_seeds_column: bool,
+    #[serde(default)]
+    pub hide_tray_icon: bool,
+    #[serde(default)]
+    pub dialog_positions: BTreeMap<String, DialogPosition>,
 }
 
 impl AppSettings {
@@ -1077,6 +1108,14 @@ impl Default for AppSettings {
             speed_unit: default_speed_unit(),
             default_cookies_file: None,
             defer_helper_updates_on_metered: true,
+            torrent_excluded_patterns: Vec::new(),
+            torrent_watch_post_action: default_torrent_watch_post_action(),
+            torrent_watch_save_dir: None,
+            torrent_watch_queue: None,
+            show_row_numbers: false,
+            show_seeds_column: false,
+            hide_tray_icon: false,
+            dialog_positions: BTreeMap::new(),
         }
     }
 }
@@ -1952,5 +1991,84 @@ mod media_wire_tests {
         .unwrap();
         assert!(!status_legacy.vpn_kill_switch_active);
         assert_eq!(status_legacy.rss_matches_added, 0);
+    }
+
+    #[test]
+    fn v42_plus_media_mode_site_rule_and_settings_default_and_round_trip() {
+        let mut wire = json!({
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "format_id": null,
+            "audio_only_preset": null,
+            "target_container": null,
+            "embed_subtitles_langs": [],
+            "lossless_remux": false,
+            "normalize_audio": false,
+            "save_dir": null,
+            "filename": null,
+            "playlist_items": null
+        });
+        let legacy_media: AddMediaDownloadRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy_media.mode, None);
+        assert!(to_value(&legacy_media).unwrap().get("mode").is_none());
+
+        for mode in ["subtitles_only", "thumbnail_only"] {
+            wire["mode"] = json!(mode);
+            let decoded: AddMediaDownloadRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(decoded.mode.as_deref(), Some(mode));
+            assert_eq!(to_value(&decoded).unwrap()["mode"], json!(mode));
+        }
+
+        let legacy_rule: SiteRule =
+            serde_json::from_value(json!({"pattern": "files.example.org"})).unwrap();
+        assert!(!legacy_rule.allow_https_to_http_auth);
+        let auth_rule = SiteRule {
+            pattern: "files.example.org".into(),
+            allow_https_to_http_auth: true,
+            ..SiteRule::default()
+        };
+        assert_eq!(
+            serde_json::from_value::<SiteRule>(to_value(&auth_rule).unwrap()).unwrap(),
+            auth_rule
+        );
+
+        let defaults = AppSettings::default();
+        let mut legacy = to_value(&defaults).unwrap();
+        for field in [
+            "torrent_excluded_patterns",
+            "torrent_watch_post_action",
+            "torrent_watch_save_dir",
+            "torrent_watch_queue",
+            "show_row_numbers",
+            "show_seeds_column",
+            "hide_tray_icon",
+            "dialog_positions",
+        ] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let restored: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, defaults);
+        assert_eq!(restored.torrent_watch_post_action, "keep");
+        assert!(restored.torrent_excluded_patterns.is_empty());
+        assert_eq!(restored.torrent_watch_save_dir, None);
+        assert_eq!(restored.torrent_watch_queue, None);
+        assert!(!restored.show_row_numbers);
+        assert!(!restored.show_seeds_column);
+        assert!(!restored.hide_tray_icon);
+        assert!(restored.dialog_positions.is_empty());
+
+        let mut custom = defaults;
+        custom.torrent_excluded_patterns = vec!["*.exe".into(), "Sample/*".into()];
+        custom.torrent_watch_post_action = "recycle".into();
+        custom.torrent_watch_save_dir = Some(r"C:\Downloads\Torrents".into());
+        custom.torrent_watch_queue = Some("bulk".into());
+        custom.show_row_numbers = true;
+        custom.show_seeds_column = true;
+        custom.hide_tray_icon = true;
+        custom
+            .dialog_positions
+            .insert("progress".into(), DialogPosition { x: 180, y: 120 });
+        let round_trip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(round_trip, custom);
     }
 }

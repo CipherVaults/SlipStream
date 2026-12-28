@@ -622,6 +622,8 @@ export component StyledSelect inherits Rectangle {
 export component TransferTableRow inherits Rectangle {
     in property <TransferRowModel> item;
     in property <bool> heading: false;
+    in property <bool> show-row-numbers: false;
+    in property <bool> show-seeds-column: false;
     in property <string> sort-column;
     in property <bool> sort-ascending;
     callback sort(string);
@@ -630,7 +632,7 @@ export component TransferTableRow inherits Rectangle {
     callback context-clicked(float, float);
 
     height: 34px;
-    min-width: 638px;
+    min-width: 638px + (root.show-row-numbers ? 44px : 0px) + (root.show-seeds-column ? 66px : 0px);
     background: root.heading ? Theme.bg-inspector
         : root.item.selected ? Theme.accent-soft
         : row-touch.has-hover ? Theme.bg-hover : Theme.bg-canvas;
@@ -652,15 +654,27 @@ export component TransferTableRow inherits Rectangle {
         padding-right: 10px;
         spacing: 8px;
 
+        if root.show-row-numbers : Rectangle {
+            width: 36px;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.heading ? "No." : root.item.row-number-text;
+                font-family: root.heading ? Theme.font-sans : Theme.font-mono;
+                font-size: 11px;
+                font-weight: root.heading ? Theme.semibold : 400;
+                vertical-alignment: center;
+                overflow: elide;
+                color: Theme.text-2;
+            }
+        }
+
         for column in [
             { id: "name", label: "Name", value: root.item.filename, size: 0px },
             { id: "size", label: "Size", value: root.item.size-text, size: 72px },
             { id: "progress", label: "Progress", value: root.item.progress-label, size: 76px },
             { id: "speed", label: "Speed", value: root.item.speed-text, size: 81px },
             { id: "eta", label: "ETA", value: root.item.eta-text, size: 56px },
-            { id: "status", label: "Status", value: root.item.status, size: 65px },
-            { id: "category", label: "Category", value: root.item.category-name, size: 75px },
-            { id: "date", label: "Added", value: root.item.added-text, size: 50px },
         ] : Rectangle {
             min-width: column.id == "name" ? 87px : column.size;
             max-width: column.id == "name" ? 10000px : column.size;
@@ -671,13 +685,63 @@ export component TransferTableRow inherits Rectangle {
                     min-width: 0px;
                     horizontal-stretch: 1;
                     text: root.heading ? column.label : column.value;
-                    font-family: !root.heading && (column.id == "size" || column.id == "progress" || column.id == "speed" || column.id == "eta" || column.id == "date") ? Theme.font-mono : Theme.font-sans;
+                    font-family: !root.heading && (column.id == "size" || column.id == "progress" || column.id == "speed" || column.id == "eta") ? Theme.font-mono : Theme.font-sans;
                     font-size: 11px;
                     font-weight: root.heading || column.id == "name" ? Theme.semibold : 400;
                     vertical-alignment: center;
                     overflow: elide;
                     color: root.heading && column.id == root.sort-column ? Theme.accent
                         : column.id == "name" ? Theme.text-1 : Theme.text-2;
+                }
+                if root.heading && column.id == root.sort-column : Image {
+                    width: 10px;
+                    height: 10px;
+                    y: (parent.height - self.height) / 2;
+                    source: root.sort-ascending ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+                    colorize: Theme.accent;
+                }
+            }
+            if root.heading : TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.sort(column.id); }
+            }
+        }
+
+        if root.show-seeds-column : Rectangle {
+            width: 58px;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.heading ? "Seeds" : root.item.seeds-text;
+                font-family: root.heading ? Theme.font-sans : Theme.font-mono;
+                font-size: 11px;
+                font-weight: root.heading ? Theme.semibold : 400;
+                vertical-alignment: center;
+                overflow: elide;
+                color: Theme.text-2;
+            }
+        }
+
+        for column in [
+            { id: "status", label: "Status", value: root.item.status, size: 65px },
+            { id: "category", label: "Category", value: root.item.category-name, size: 75px },
+            { id: "date", label: "Added", value: root.item.added-text, size: 50px },
+        ] : Rectangle {
+            min-width: column.size;
+            max-width: column.size;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 2px;
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.heading ? column.label : column.value;
+                    font-family: !root.heading && column.id == "date" ? Theme.font-mono : Theme.font-sans;
+                    font-size: 11px;
+                    font-weight: root.heading ? Theme.semibold : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    color: root.heading && column.id == root.sort-column ? Theme.accent : Theme.text-2;
                 }
                 if root.heading && column.id == root.sort-column : Image {
                     width: 10px;

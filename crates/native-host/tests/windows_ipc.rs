@@ -347,3 +347,78 @@ async fn post_auth_timeouts_evict_stalled_clients_and_slow_handlers() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_host_forwards_add_media_download_mode_cleanly() {
+    use slipstream_protocol::AddMediaDownloadRequest;
+
+    struct ModeEchoHandler;
+    impl PipeRequestHandler for ModeEchoHandler {
+        async fn handle(&self, request: Request) -> Response {
+            match request {
+                Request::AddMediaDownload { request } => Response::Ack {
+                    ok: true,
+                    message: Some(request.mode.unwrap_or_else(|| "none".into())),
+                },
+                _ => Response::Error {
+                    code: "unsupported".into(),
+                    message: "unsupported".into(),
+                },
+            }
+        }
+    }
+
+    timeout(Duration::from_secs(15), async {
+        let sid = current_user_sid().unwrap();
+        let pipe_name = format!(
+            "{}.media-mode.{}",
+            pipe_name_for_sid(&sid),
+            uuid::Uuid::new_v4()
+        );
+        let directory = TempDirectory::new();
+        let token_path = directory.0.join("session.token");
+        let server = PipeServer::bind(&pipe_name, &token_path).unwrap();
+        let (shutdown, stop) = oneshot::channel::<()>();
+        let task = tokio::spawn(server.run(ModeEchoHandler, async {
+            let _ = stop.await;
+        }));
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_slipstream-native-host"))
+            .args(["--stdio", "--pipe-name", &pipe_name, "--token-file"])
+            .arg(&token_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+
+        for (mode, expected) in [
+            (None, "none"),
+            (Some("subtitles_only".to_owned()), "subtitles_only"),
+            (Some("thumbnail_only".to_owned()), "thumbnail_only"),
+        ] {
+            let req = Request::AddMediaDownload {
+                request: AddMediaDownloadRequest {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    mode,
+                    ..Default::default()
+                },
+            };
+            write_frame_async(&mut stdin, &req).await.unwrap();
+            let resp = read_frame_async::<Response>(&mut stdout).await.unwrap();
+            assert!(
+                matches!(resp, Some(Response::Ack { ok: true, message: Some(ref m) }) if m == expected),
+                "expected mode {expected}, got {resp:?}"
+            );
+        }
+
+        drop(stdin);
+        assert!(child.wait().await.unwrap().success());
+        shutdown.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
