@@ -6,7 +6,10 @@ mod telemetry;
 use crate::{
     blocklist::Blocklist,
     error::session_error,
-    magnet::parse_magnet_uri_with_loopback,
+    exclude::{ExcludedFilePatterns, FileExclusionEvaluation},
+    magnet::{
+        is_magnet_or_info_hash_source, normalize_torrent_source, parse_magnet_uri_with_loopback,
+    },
     metadata::{
         parse_torrent_bytes_with_loopback, parse_wire_metadata_with_loopback,
         validate_relative_path,
@@ -14,6 +17,7 @@ use crate::{
     ownership::{cleanup_created_dirs, PayloadFiles, TorrentOwnershipStore},
     parse_torrent_bytes,
     peers::{parse_peer_addr, validate_peer_ip},
+    speed::SpeedSmoother,
     storage::{
         is_link, open_regular_file, payload_identity, reject_existing_links, remove_owned_payload,
         validate_local_path, validate_output, validate_save_directory, FileHandleCache,
@@ -83,6 +87,10 @@ pub struct TorrentFileSnapshot {
     pub downloaded_bytes: u64,
     pub selected: bool,
     pub priority: FilePriority,
+    #[serde(default)]
+    pub excluded_by_pattern: bool,
+    #[serde(default)]
+    pub matched_exclusion_pattern: Option<String>,
 }
 
 /// BitTorrent Message Stream Encryption / Protocol Encryption (MSE/PE) preference.
@@ -166,6 +174,8 @@ pub struct TorrentManagerConfig {
     pub max_other_seeds: Option<u32>,
     /// BitTorrent MSE/PE transport preference.
     pub protocol_encryption: ProtocolEncryptionMode,
+    /// Global filename exclusion glob patterns applied across magnet, `.torrent`, and watch-folder intake.
+    pub excluded_file_patterns: ExcludedFilePatterns,
 }
 
 impl Default for TorrentManagerConfig {
@@ -188,6 +198,7 @@ impl Default for TorrentManagerConfig {
             magnet_metadata_timeout: Duration::from_secs(120),
             max_other_seeds: None,
             protocol_encryption: ProtocolEncryptionMode::Enabled,
+            excluded_file_patterns: ExcludedFilePatterns::default(),
         }
     }
 }
@@ -209,6 +220,8 @@ pub struct TorrentAddOptions {
     pub download_limit_bps: Option<u64>,
     pub upload_limit_bps: Option<u64>,
     pub max_other_seeds: Option<u32>,
+    /// Additional filename exclusion glob patterns merged with global manager patterns.
+    pub excluded_file_patterns: ExcludedFilePatterns,
 }
 
 pub struct TorrentManager {
@@ -228,6 +241,7 @@ struct ManagerInner {
     blocklist: Option<Arc<Blocklist>>,
     banned_ips: Arc<RwLock<HashSet<IpAddr>>>,
     global_max_other_seeds: RwLock<Option<u32>>,
+    excluded_file_patterns: RwLock<ExcludedFilePatterns>,
 }
 
 struct Entry {
@@ -264,6 +278,8 @@ struct EntryState {
     live_storage: Option<LiveStorageHandle>,
     seen_peers: u32,
     peer_rate_samples: HashMap<String, (u64, Instant)>,
+    download_speed: SpeedSmoother,
+    upload_speed: SpeedSmoother,
     updated_at: DateTime<Utc>,
 }
 
@@ -385,6 +401,7 @@ impl TorrentManager {
             }
         };
         let global_max_other_seeds = RwLock::new(config.max_other_seeds);
+        let excluded_file_patterns = RwLock::new(config.excluded_file_patterns.clone());
         let manager = Self {
             inner: Arc::new(ManagerInner {
                 config,
@@ -399,6 +416,7 @@ impl TorrentManager {
                 blocklist,
                 banned_ips,
                 global_max_other_seeds,
+                excluded_file_patterns,
             }),
         };
         manager.inner.restore_entries().await?;
@@ -441,6 +459,132 @@ impl TorrentManager {
         parse_magnet_uri_with_loopback(uri, self.inner.config.allow_loopback)
     }
 
+    pub fn excluded_file_patterns(&self) -> ExcludedFilePatterns {
+        self.inner.excluded_file_patterns.read().unwrap().clone()
+    }
+
+    pub fn set_excluded_file_patterns(&self, patterns: ExcludedFilePatterns) {
+        *self.inner.excluded_file_patterns.write().unwrap() = patterns;
+    }
+
+    /// Evaluates a resolved torrent's files against the effective exclusion patterns
+    /// (global + per-torrent + optional `extra_patterns`) without mutating torrent state.
+    pub fn evaluate_file_exclusions(
+        &self,
+        id: &str,
+        extra_patterns: Option<&ExcludedFilePatterns>,
+    ) -> Result<Vec<FileExclusionEvaluation>, TorrentError> {
+        let entry = self.inner.entry(id)?;
+        let state = entry.state.lock().unwrap();
+        let metadata = state.metadata.as_ref().ok_or_else(unresolved)?;
+        let mut effective = self
+            .inner
+            .effective_excluded_patterns(&state.options.excluded_file_patterns);
+        if let Some(extra) = extra_patterns {
+            effective = effective.merged_with(extra);
+        }
+        Ok(effective.evaluate_files(&metadata.files))
+    }
+
+    /// Re-evaluates a resolved torrent's files against the current effective
+    /// [`ExcludedFilePatterns`], marking any matching files as unselected (`Skip`).
+    /// Returns the sorted list of file indices excluded by pattern.
+    pub async fn reapply_excluded_file_patterns(
+        &self,
+        id: &str,
+    ) -> Result<Vec<usize>, TorrentError> {
+        let _running = self.inner.running().await?;
+        let entry = self.inner.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+        let metadata = entry.metadata()?;
+        let effective = {
+            let state = entry.state.lock().unwrap();
+            self.inner
+                .effective_excluded_patterns(&state.options.excluded_file_patterns)
+        };
+        let mut excluded = Vec::new();
+        for (index, spec) in metadata.file_specs.iter().enumerate() {
+            if !spec.is_padding && effective.is_excluded(&spec.relative_path) {
+                excluded.push(index);
+            }
+        }
+        if excluded.is_empty() {
+            return Ok(excluded);
+        }
+        let excluded_set: HashSet<usize> = excluded.iter().copied().collect();
+        let (handle, bytes, current_selected, mut updated_priorities, previous_priorities) = {
+            let state = entry.state.lock().unwrap();
+            let current_selected: HashSet<usize> = metadata
+                .files
+                .iter()
+                .filter(|file| state.is_selected(file))
+                .map(|file| file.index)
+                .collect();
+            (
+                state.handle.clone(),
+                state.bytes.clone(),
+                current_selected,
+                state.options.file_priorities.clone(),
+                state.options.file_priorities.clone(),
+            )
+        };
+        let mut new_selected = current_selected.clone();
+        for &index in &excluded_set {
+            new_selected.remove(&index);
+            updated_priorities.insert(index, FilePriority::Skip);
+        }
+        if new_selected != current_selected || updated_priorities != previous_priorities {
+            let previous_selected = entry
+                .state
+                .lock()
+                .unwrap()
+                .options
+                .selected_file_indices
+                .clone();
+            let mut sorted_selected: Vec<usize> = new_selected.into_iter().collect();
+            sorted_selected.sort_unstable();
+            if let Some(handle) = handle {
+                let bytes = bytes.ok_or_else(unresolved)?;
+                check_selected_destinations(
+                    &metadata,
+                    Some(&sorted_selected),
+                    false,
+                    &entry.files,
+                )?;
+                self.inner
+                    .detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
+                    .await?;
+                {
+                    let mut state = entry.state.lock().unwrap();
+                    state.options.selected_file_indices = Some(sorted_selected);
+                    state.options.file_priorities = updated_priorities;
+                    state.updated_at = Utc::now();
+                }
+                if let Err(error) = self
+                    .inner
+                    .attach(&entry, bytes.clone(), metadata.clone(), true, None)
+                    .await
+                {
+                    {
+                        let mut state = entry.state.lock().unwrap();
+                        state.options.selected_file_indices = previous_selected;
+                        state.options.file_priorities = previous_priorities;
+                    }
+                    self.inner.reattach(&entry, bytes, metadata).await?;
+                    return Err(error);
+                }
+            } else {
+                let mut state = entry.state.lock().unwrap();
+                state.options.selected_file_indices = Some(sorted_selected);
+                state.options.file_priorities = updated_priorities;
+                state.updated_at = Utc::now();
+            }
+            self.inner.persist_registration(&entry)?;
+        }
+        Ok(excluded)
+    }
+
     pub async fn add_torrent(&self, req: AddTorrentRequest) -> Result<String, TorrentError> {
         self.add_torrent_with_options(req, TorrentAddOptions::default())
             .await
@@ -460,7 +604,8 @@ impl TorrentManager {
         options.overwrite |= req.overwrite_existing;
         options.start_paused = req.start_paused;
         if is_magnet_source(&req.source) {
-            return self.add_magnet(&req.source, options).await;
+            let normalized = normalize_torrent_source(&req.source)?;
+            return self.add_magnet(&normalized, options).await;
         }
         self.inner.check_running()?;
         let bytes = read_torrent_file(Path::new(&req.source)).await?;
@@ -477,7 +622,7 @@ impl TorrentManager {
         // A network lookup must not hold the lifecycle lock through shutdown.
         self.inner.check_running()?;
         let save_dir = self.inner.save_dir(save_dir)?;
-        let (metadata, magnet, bytes, mut seen_peers) = tokio::select! {
+        let (mut metadata, magnet, bytes, mut seen_peers) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(TorrentError::InvalidState("preview canceled".into()));
@@ -497,6 +642,8 @@ impl TorrentManager {
         if metadata.private {
             seen_peers.clear();
         }
+        let global_exclusions = self.excluded_file_patterns();
+        global_exclusions.apply_to_file_entries(&mut metadata.files);
         let trackers = magnet.as_ref().map_or_else(
             || torrent_trackers(Some(&metadata), None, &[]),
             |magnet| magnet.trackers.clone(),
@@ -603,8 +750,9 @@ impl TorrentManager {
     ) -> Result<String, TorrentError> {
         let _running = self.inner.running().await?;
         let save_dir = self.inner.save_dir(options.save_dir.as_deref())?;
-        let (mut metadata, magnet) = if is_magnet_source(&source) {
-            let magnet = self.inspect_magnet(&source)?;
+        let (source, mut metadata, magnet) = if is_magnet_source(&source) {
+            let normalized_source = normalize_torrent_source(&source)?;
+            let magnet = self.inspect_magnet(&normalized_source)?;
             let mut metadata = parse_wire_metadata_with_loopback(
                 &bytes,
                 &save_dir,
@@ -627,9 +775,10 @@ impl TorrentManager {
                 self.inner
                     .merge_peer_hints(&mut options.initial_peers, &magnet.peer_hints);
             }
-            (metadata, Some(magnet))
+            (normalized_source, metadata, Some(magnet))
         } else {
             (
+                source,
                 parse_torrent_bytes_with_loopback(
                     &bytes,
                     &save_dir,
@@ -638,6 +787,10 @@ impl TorrentManager {
                 None,
             )
         };
+        let effective_exclusions = self
+            .inner
+            .effective_excluded_patterns(&options.excluded_file_patterns);
+        apply_excluded_patterns_to_options(&metadata, &effective_exclusions, &mut options);
         normalize_initial_priorities(&metadata, &mut options)?;
         let effective_save_dir = effective_torrent_dir(&save_dir, &metadata)?;
         if effective_save_dir != save_dir {
@@ -687,7 +840,8 @@ impl TorrentManager {
         mut options: TorrentAddOptions,
     ) -> Result<String, TorrentError> {
         let _running = self.inner.running().await?;
-        let magnet = self.inspect_magnet(uri)?;
+        let normalized = normalize_torrent_source(uri)?;
+        let magnet = self.inspect_magnet(&normalized)?;
         let id = magnet.info_hash_v1_hex.clone().ok_or_else(unsupported_v2)?;
         let save_dir = self.inner.save_dir(options.save_dir.as_deref())?;
         limits(options.download_limit_bps, options.upload_limit_bps)?;
@@ -700,7 +854,7 @@ impl TorrentManager {
             .merge_peer_hints(&mut options.initial_peers, &magnet.peer_hints);
         let entry = Arc::new(Entry::new(
             id.clone(),
-            uri.trim().to_owned(),
+            normalized,
             save_dir.clone(),
             save_dir,
             Some(magnet),
@@ -722,7 +876,7 @@ impl TorrentManager {
     }
 
     pub fn list_file_snapshots(&self, id: &str) -> Result<Vec<TorrentFileSnapshot>, TorrentError> {
-        self.inner.entry(id)?.list_file_snapshots()
+        self.inner.entry(id)?.list_file_snapshots(&self.inner)
     }
 
     pub async fn set_file_priorities(
@@ -1144,9 +1298,26 @@ impl TorrentManager {
     pub async fn pause(&self, id: &str) -> Result<(), TorrentError> {
         let _running = self.inner.running().await?;
         let entry = self.inner.entry(id)?;
+        // Signal cancellation immediately so in-flight metadata resolution aborts
+        // without blocking acquisition of `entry.operation`.
+        entry.request_cancel_resolution();
         let _operation = entry.operation.lock().await;
         self.inner.check_entry(&entry)?;
         self.inner.pause_entry(&entry).await?;
+        self.inner.persist_registration(&entry)
+    }
+
+    /// Reliably stops a torrent in any state (`ResolvingMetadata`, `Initializing`,
+    /// `Active`, `Seeding`, or `Paused`), cancelling in-flight metadata/init tasks,
+    /// detaching the live session handle, releasing file handles, and transitioning
+    /// the entry to `Paused` so it can be cleanly resumed later.
+    pub async fn stop(&self, id: &str) -> Result<(), TorrentError> {
+        let _running = self.inner.running().await?;
+        let entry = self.inner.entry(id)?;
+        entry.request_cancel_resolution();
+        let _operation = entry.operation.lock().await;
+        self.inner.check_entry(&entry)?;
+        self.inner.stop_entry(&entry).await?;
         self.inner.persist_registration(&entry)
     }
 
@@ -1362,15 +1533,13 @@ impl TorrentManager {
     {
         let _running = self.inner.running().await?;
         let entry = self.inner.entry(id)?;
+        entry.request_cancel_resolution();
         let _operation = entry.operation.lock().await;
         self.inner.check_entry(&entry)?;
         entry.cancel_resolution().await;
         let handle = entry.state.lock().unwrap().handle.clone();
         if let Some(handle) = handle {
-            let _ = handle.wait_until_initialized().await;
-            self.inner
-                .detach(&entry, &handle, time::Instant::now() + RATE_LIMIT_WAIT)
-                .await?;
+            self.inner.detach_immediately(&entry, &handle).await?;
         }
         let mut skipped = Vec::new();
         if delete_files {
@@ -1614,6 +1783,7 @@ impl TorrentManager {
         let _cancel_guard = CancelOnDrop(&self.inner.stop);
         let entries = self.inner.list_entries();
         for entry in &entries {
+            entry.request_cancel_resolution();
             entry.evict_file_handles();
         }
         for entry in entries {
@@ -1626,10 +1796,12 @@ impl TorrentManager {
                 state.handle.clone()
             };
             if let Some(handle) = handle {
-                if handle.live().is_none() && !handle.is_paused() {
-                    let _ = handle.wait_until_initialized().await;
-                }
-                if let Err(error) = self.inner.pause_handle_and_record(&entry, &handle).await {
+                if handle.is_initializing() {
+                    if let Err(error) = self.inner.detach_immediately(&entry, &handle).await {
+                        tracing::warn!(id = %entry.id, %error, "could not cancel initializing torrent at shutdown");
+                    }
+                } else if let Err(error) = self.inner.pause_handle_and_record(&entry, &handle).await
+                {
                     tracing::warn!(id = %entry.id, %error, "could not checkpoint torrent at shutdown");
                 }
             }
@@ -1670,6 +1842,20 @@ impl ManagerInner {
             .as_ref()
             .is_some_and(|list| list.contains(canonical))
             || self.banned_ips.read().unwrap().contains(&canonical)
+    }
+
+    pub(super) fn effective_excluded_patterns(
+        &self,
+        per_torrent: &ExcludedFilePatterns,
+    ) -> ExcludedFilePatterns {
+        let global = self.excluded_file_patterns.read().unwrap();
+        if per_torrent.is_empty() {
+            global.clone()
+        } else if global.is_empty() {
+            per_torrent.clone()
+        } else {
+            global.merged_with(per_torrent)
+        }
     }
 
     fn merge_peer_hints(&self, target: &mut Vec<SocketAddr>, hints: &[SocketAddr]) {
@@ -1777,6 +1963,15 @@ impl ManagerInner {
                 "torrent is still initializing; try again shortly".into(),
             ));
         }
+        self.detach_immediately(entry, handle).await
+    }
+
+    async fn detach_immediately(
+        &self,
+        entry: &Entry,
+        handle: &ManagedTorrent,
+    ) -> Result<(), TorrentError> {
+        handle.cancel_initialization();
         let live = handle.live();
         let id = TorrentIdOrHash::Id(handle.id());
         let result = self.session.delete(id, false).await.map_err(session_error);
@@ -1793,6 +1988,8 @@ impl ManagerInner {
                 .previous_uploads
                 .saturating_add(live.map_or(0, |live| live.get_uploaded_bytes()));
             state.peer_rate_samples.clear();
+            state.download_speed.reset();
+            state.upload_speed.reset();
             state.updated_at = Utc::now();
         }
         if let Err(error) = &result {
@@ -2018,6 +2215,8 @@ impl ManagerInner {
         state.handle = Some(handle);
         state.claims = Some(claims);
         state.peer_rate_samples.clear();
+        state.download_speed.reset();
+        state.upload_speed.reset();
         state.error = None;
         state.existing_file_conflicts = None;
         state.bitmap_synced = false;
@@ -2077,17 +2276,25 @@ impl ManagerInner {
                 () = cancel.cancelled() => return,
                 guard = entry.operation.lock() => guard,
             };
+            if cancel.is_cancelled() || entry.state.lock().unwrap().options.start_paused {
+                return;
+            }
             let result = async {
                 let (response, trackers) =
                     result.map_err(resolution_timeout)?.map_err(session_error)?;
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
                 manager
                     .finish_resolution(&entry, resolved_magnet(response)?, &trackers)
                     .await
             }
             .await;
             if let Err(error) = result {
-                tracing::debug!(id = %entry.id, %error, "magnet resolution failed");
-                entry.set_error(&error);
+                if !cancel.is_cancelled() {
+                    tracing::debug!(id = %entry.id, %error, "magnet resolution failed");
+                    entry.set_error(&error);
+                }
             }
         });
         state.resolution = Some((token, task));
@@ -2132,12 +2339,22 @@ impl ManagerInner {
             metadata.announce_list.clear();
             merge_metadata_trackers(&mut metadata, trackers);
         }
-        if !metadata.private {
+        {
             let mut state = entry.state.lock().unwrap();
-            let peers = &mut state.options.initial_peers;
-            peers.extend(resolved.seen_peers);
-            peers.sort_unstable();
-            peers.dedup();
+            if !metadata.private {
+                let peers = &mut state.options.initial_peers;
+                peers.extend(resolved.seen_peers);
+                peers.sort_unstable();
+                peers.dedup();
+            }
+            let effective_exclusions =
+                self.effective_excluded_patterns(&state.options.excluded_file_patterns);
+            apply_excluded_patterns_to_options(
+                &metadata,
+                &effective_exclusions,
+                &mut state.options,
+            );
+            normalize_initial_priorities(&metadata, &mut state.options)?;
         }
         self.attach(
             entry,
@@ -2161,6 +2378,8 @@ impl ManagerInner {
             let mut state = entry.state.lock().unwrap();
             state.previous_uploads = state.previous_uploads.saturating_add(uploaded);
             state.peer_rate_samples.clear();
+            state.download_speed.reset();
+            state.upload_speed.reset();
             state.updated_at = Utc::now();
         }
         if let Some(access) = &entry.state.lock().unwrap().access {
@@ -2174,6 +2393,8 @@ impl ManagerInner {
         let handle = {
             let mut state = entry.state.lock().unwrap();
             state.options.start_paused = true;
+            state.download_speed.reset();
+            state.upload_speed.reset();
             state.updated_at = Utc::now();
             if let Some(access) = &state.access {
                 access.set_paused(true);
@@ -2183,56 +2404,30 @@ impl ManagerInner {
         if let Some(handle) = handle {
             if handle.live().is_some() {
                 self.pause_handle_and_record(entry, &handle).await?;
-            } else if !handle.is_paused() {
-                match time::timeout(Duration::from_secs(2), handle.wait_until_initialized()).await {
-                    Ok(Ok(())) if !handle.is_paused() => {
-                        self.pause_handle_and_record(entry, &handle).await?;
-                    }
-                    Err(_) => self.pause_after_initialization(entry, handle),
-                    _ => {}
-                }
+            } else if handle.is_initializing() {
+                self.detach_immediately(entry, &handle).await?;
             }
         }
         Ok(())
     }
 
-    fn pause_after_initialization(
-        self: &Arc<Self>,
-        entry: &Arc<Entry>,
-        handle: Arc<ManagedTorrent>,
-    ) {
-        let manager = Arc::downgrade(self);
-        let entry = Arc::downgrade(entry);
-        let stop = self.stop.clone();
-        tokio::spawn(async move {
-            let initialized = tokio::select! {
-                biased;
-                () = stop.cancelled() => return,
-                result = handle.wait_until_initialized() => result,
-            };
-            let (Ok(()), Some(manager), Some(entry)) =
-                (initialized, manager.upgrade(), entry.upgrade())
-            else {
-                return;
-            };
-            let Ok(_running) = manager.running().await else {
-                return;
-            };
-            let _operation = entry.operation.lock().await;
-            let should_pause = {
-                let state = entry.state.lock().unwrap();
-                state.options.start_paused
-                    && state
-                        .handle
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &handle))
-            };
-            if should_pause {
-                if let Err(error) = manager.pause_handle_and_record(&entry, &handle).await {
-                    entry.set_error(&error);
-                }
+    async fn stop_entry(self: &Arc<Self>, entry: &Arc<Entry>) -> Result<(), TorrentError> {
+        entry.cancel_resolution().await;
+        let handle = {
+            let mut state = entry.state.lock().unwrap();
+            state.options.start_paused = true;
+            state.download_speed.reset();
+            state.upload_speed.reset();
+            state.updated_at = Utc::now();
+            if let Some(access) = &state.access {
+                access.set_paused(true);
             }
-        });
+            state.handle.clone()
+        };
+        if let Some(handle) = handle {
+            self.detach_immediately(entry, &handle).await?;
+        }
+        Ok(())
     }
 
     async fn update_selection(
@@ -2350,6 +2545,8 @@ impl Entry {
                 live_storage: None,
                 seen_peers: 0,
                 peer_rate_samples: HashMap::new(),
+                download_speed: SpeedSmoother::default(),
+                upload_speed: SpeedSmoother::default(),
                 updated_at: created_at,
             }),
         }
@@ -2380,6 +2577,12 @@ impl Entry {
         }
     }
 
+    fn request_cancel_resolution(&self) {
+        if let Some((token, _)) = &self.state.lock().unwrap().resolution {
+            token.cancel();
+        }
+    }
+
     async fn cancel_resolution(&self) {
         let resolution = self.state.lock().unwrap().resolution.take();
         if let Some((token, task)) = resolution {
@@ -2390,10 +2593,7 @@ impl Entry {
 }
 
 fn is_magnet_source(source: &str) -> bool {
-    source
-        .trim_start()
-        .split_once(':')
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("magnet"))
+    is_magnet_or_info_hash_source(source)
 }
 
 fn resolution_timeout(_: time::error::Elapsed) -> TorrentError {
@@ -2871,6 +3071,47 @@ pub(super) fn effective_file_priority(
         .get(&file_index)
         .copied()
         .unwrap_or(FilePriority::Normal)
+}
+
+fn apply_excluded_patterns_to_options(
+    metadata: &TorrentMetadata,
+    patterns: &ExcludedFilePatterns,
+    options: &mut TorrentAddOptions,
+) -> Vec<usize> {
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let mut excluded = Vec::new();
+    for (index, spec) in metadata.file_specs.iter().enumerate() {
+        if spec.is_padding {
+            continue;
+        }
+        if patterns.is_excluded(&spec.relative_path) {
+            excluded.push(index);
+            options.file_priorities.insert(index, FilePriority::Skip);
+        }
+    }
+    if !excluded.is_empty() {
+        let excluded_set: HashSet<usize> = excluded.iter().copied().collect();
+        let mut selected: Vec<usize> = match &options.selected_file_indices {
+            Some(indices) => indices
+                .iter()
+                .copied()
+                .filter(|idx| !excluded_set.contains(idx))
+                .collect(),
+            None => metadata
+                .file_specs
+                .iter()
+                .enumerate()
+                .filter(|(idx, spec)| !spec.is_padding && !excluded_set.contains(idx))
+                .map(|(idx, _)| idx)
+                .collect(),
+        };
+        selected.sort_unstable();
+        selected.dedup();
+        options.selected_file_indices = Some(selected);
+    }
+    excluded
 }
 
 fn normalize_initial_priorities(

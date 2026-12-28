@@ -12,6 +12,7 @@ use itertools::Itertools;
 use librqbit_core::lengths::Lengths;
 use rand::Rng;
 use size_format::SizeFormatterBinary as SF;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, trace, warn};
 
 use crate::{
@@ -80,8 +81,11 @@ impl TorrentStateInitializing {
         &self,
         bitv_factory: &dyn BitVFactory,
         have_pieces: Option<Box<dyn BitV>>,
-    ) -> Option<Box<dyn BitV>> {
-        let hp = have_pieces?;
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Option<Box<dyn BitV>>> {
+        let Some(hp) = have_pieces else {
+            return Ok(None);
+        };
         let actual = hp.as_bytes().len();
         let expected = self.metadata.lengths.piece_bitfield_bytes();
         if actual != expected {
@@ -90,7 +94,7 @@ impl TorrentStateInitializing {
                 expected,
                 "the bitfield loaded isn't of correct length, ignoring it, will do full check"
             );
-            return None;
+            return Ok(None);
         }
 
         let is_broken = self.shared.spawner.spawn_block_in_place(|| {
@@ -145,8 +149,11 @@ impl TorrentStateInitializing {
                 })
                 .enumerate()
             {
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("initialization cancelled"));
+                }
                 if fo.check_piece(piece_id).is_err() {
-                    return true;
+                    return Ok(true);
                 }
 
                 #[allow(clippy::cast_possible_truncation)]
@@ -157,8 +164,8 @@ impl TorrentStateInitializing {
                 self.checked_bytes.store(progress, Ordering::Relaxed);
             }
 
-            false
-        });
+            Ok::<bool, anyhow::Error>(false)
+        })?;
 
         if is_broken {
             warn!("data corrupted, ignoring fastresume data");
@@ -166,13 +173,23 @@ impl TorrentStateInitializing {
                 warn!(error=?e, "error clearing bitfield");
             }
             self.checked_bytes.store(0, Ordering::Relaxed);
-            return None;
+            return Ok(None);
         }
 
-        Some(hp)
+        Ok(Some(hp))
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
+        self.check_with_cancel(&CancellationToken::new()).await
+    }
+
+    pub async fn check_with_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<TorrentStatePaused> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("initialization cancelled");
+        }
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
             .shared
@@ -193,7 +210,9 @@ impl TorrentStateInitializing {
                 .context("error loading have_pieces")?
         };
 
-        let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await;
+        let have_pieces = self
+            .validate_fastresume(&*bitv_factory, have_pieces, cancel)
+            .await?;
 
         let have_pieces = match have_pieces {
             Some(h) => h,
@@ -206,14 +225,21 @@ impl TorrentStateInitializing {
                         &self.metadata.file_infos,
                         &self.metadata.lengths,
                     )
-                    .initial_check(&self.checked_bytes)
+                    .initial_check_cancellable(&self.checked_bytes, cancel)
                 })?;
+                if cancel.is_cancelled() {
+                    anyhow::bail!("initialization cancelled");
+                }
                 bitv_factory
                     .store_initial_check(id, have_pieces)
                     .await
                     .context("error storing initial check bitfield")?
             }
         };
+
+        if cancel.is_cancelled() {
+            anyhow::bail!("initialization cancelled");
+        }
 
         let selected_pieces = compute_selected_pieces(
             &self.metadata.lengths,
@@ -241,6 +267,9 @@ impl TorrentStateInitializing {
         // Ensure file lenghts are correct, and reopen read-only.
         self.shared.spawner.spawn_block_in_place(|| {
             for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    anyhow::bail!("initialization cancelled");
+                }
                 if self
                     .only_files
                     .as_ref()

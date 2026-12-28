@@ -1210,6 +1210,7 @@ impl Session {
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
+                    init_cancel: None,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1277,6 +1278,7 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {} did not exist", id))?;
 
+        removed.cancel_initialization();
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
         }

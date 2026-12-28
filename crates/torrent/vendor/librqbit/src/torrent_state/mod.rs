@@ -106,6 +106,7 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    pub(crate) init_cancel: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -368,6 +369,7 @@ impl ManagedTorrent {
                     let t = t.clone();
                     let span = t.shared().span.clone();
                     let token = token.clone();
+                    g.init_cancel = Some(token.clone());
 
                     spawn_with_cancel(
                         error_span!(parent: span.clone(), "initialize_and_start"),
@@ -380,23 +382,46 @@ impl ManagedTorrent {
                                 .await
                                 .context("bug: concurrent init semaphore was closed")?;
 
-                            match init.check().await {
+                            if token.is_cancelled() {
+                                debug!("initialization cancelled before check");
+                                return Ok(());
+                            }
+
+                            match init.check_with_cancel(&token).await {
                                 Ok(paused) => {
+                                    if token.is_cancelled() {
+                                        debug!("initialization cancelled after check");
+                                        return Ok(());
+                                    }
                                     let mut g = t.locked.write();
+                                    g.init_cancel = None;
+                                    if token.is_cancelled() {
+                                        debug!("initialization cancelled before transition");
+                                        return Ok(());
+                                    }
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!("no need to start torrent anymore, as it switched state from initilizing");
                                         return Ok(());
                                     }
 
+                                    let should_stay_paused = start_paused || g.paused;
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
-                                    _start(&t, peer_rx, start_paused, session, Some(g), token)
+                                    _start(&t, peer_rx, should_stay_paused, session, Some(g), token)
                                 }
                                 Err(err) => {
+                                    if token.is_cancelled() {
+                                        debug!("initialization aborted by cancellation");
+                                        return Ok(());
+                                    }
                                     let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
-                                    t.state_change_notify.notify_waiters();
+                                    let mut g = t.locked.write();
+                                    g.init_cancel = None;
+                                    if matches!(g.state, ManagedTorrentState::Initializing(_)) {
+                                        g.state = ManagedTorrentState::Error(err);
+                                        t.state_change_notify.notify_waiters();
+                                    }
                                     Err(result)
                                 }
                             }
@@ -462,6 +487,25 @@ impl ManagedTorrent {
 
     pub fn is_paused(&self) -> bool {
         self.locked.read().paused
+    }
+
+    pub fn is_initializing(&self) -> bool {
+        matches!(self.locked.read().state, ManagedTorrentState::Initializing(_))
+    }
+
+    /// Cancels an in-flight `Initializing` check/start task without blocking.
+    /// Returns `true` if the torrent was in the `Initializing` state.
+    pub fn cancel_initialization(&self) -> bool {
+        let mut g = self.locked.write();
+        g.paused = true;
+        let was_initializing = matches!(g.state, ManagedTorrentState::Initializing(_));
+        if let Some(cancel) = g.init_cancel.take() {
+            cancel.cancel();
+        }
+        if was_initializing {
+            self.state_change_notify.notify_waiters();
+        }
+        was_initializing
     }
 
     /// Pause the torrent if it's live.

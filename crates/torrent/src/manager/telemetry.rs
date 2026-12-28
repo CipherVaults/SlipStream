@@ -47,10 +47,15 @@ impl Entry {
         Ok(files)
     }
 
-    pub(super) fn list_file_snapshots(&self) -> Result<Vec<TorrentFileSnapshot>, TorrentError> {
+    pub(super) fn list_file_snapshots(
+        &self,
+        manager: &ManagerInner,
+    ) -> Result<Vec<TorrentFileSnapshot>, TorrentError> {
         let state = self.state.lock().unwrap();
         let metadata = state.metadata.as_ref().ok_or_else(super::unresolved)?;
         let stats = state.handle.as_ref().map(|handle| handle.stats());
+        let effective_patterns =
+            manager.effective_excluded_patterns(&state.options.excluded_file_patterns);
         Ok(metadata
             .files
             .iter()
@@ -61,6 +66,10 @@ impl Entry {
                 } else {
                     effective_file_priority(&state.options, file.index)
                 };
+                let matched_exclusion_pattern = effective_patterns
+                    .matched_pattern(&file.relative_path)
+                    .map(str::to_owned);
+                let excluded_by_pattern = !selected && matched_exclusion_pattern.is_some();
                 TorrentFileSnapshot {
                     index: file.index,
                     relative_path: file.relative_path.clone(),
@@ -68,6 +77,8 @@ impl Entry {
                     downloaded_bytes: file_progress(stats.as_ref(), file),
                     selected,
                     priority,
+                    excluded_by_pattern,
+                    matched_exclusion_pattern,
                 }
             })
             .collect())
@@ -230,14 +241,40 @@ impl Entry {
             }
         };
         let live = stats.and_then(|stats| stats.live.as_ref());
-        let (download_speed_bps, upload_speed_bps, active_peers) = live.map_or((0, 0, 0), |live| {
-            let peers = &live.snapshot.peer_stats;
-            (
-                (live.download_speed.mbps * 1_048_576.0) as u64,
-                (live.upload_speed.mbps * 1_048_576.0) as u64,
-                u32::try_from(peers.live).unwrap_or(u32::MAX),
-            )
-        });
+        let now = Instant::now();
+        let (download_speed_bps, upload_speed_bps, active_peers) = match live {
+            Some(live) => {
+                let peers = &live.snapshot.peer_stats;
+                let had_down_samples = state.download_speed.sample_count() > 0;
+                let had_up_samples = state.upload_speed.sample_count() > 0;
+                let smoothed_down = state
+                    .download_speed
+                    .record_at(live.snapshot.fetched_bytes, now);
+                let smoothed_up = state
+                    .upload_speed
+                    .record_at(live.snapshot.uploaded_bytes, now);
+                let down_bps = if had_down_samples {
+                    smoothed_down
+                } else {
+                    (live.download_speed.mbps * 1_048_576.0) as u64
+                };
+                let up_bps = if had_up_samples {
+                    smoothed_up
+                } else {
+                    (live.upload_speed.mbps * 1_048_576.0) as u64
+                };
+                (
+                    down_bps,
+                    up_bps,
+                    u32::try_from(peers.live).unwrap_or(u32::MAX),
+                )
+            }
+            None => {
+                state.download_speed.reset();
+                state.upload_speed.reset();
+                (0, 0, 0)
+            }
+        };
         let seen_peers = state.seen_peers.max(live.map_or(0, |live| {
             u32::try_from(live.snapshot.peer_stats.seen).unwrap_or(u32::MAX)
         }));

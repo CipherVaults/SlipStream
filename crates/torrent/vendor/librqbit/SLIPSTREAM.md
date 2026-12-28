@@ -10,3 +10,6 @@ counting, and verified metadata paths. The piece scheduler honors explicit
 per-file priority ordering (including alongside sequential mode) and can place
 the first and last pieces of selected files ahead of file interiors. The
 storage backend receives a notification when the selected data is ready to seed.
+Torrent initialization checks honor per-torrent cancellation tokens so pausing,
+stopping, or removing an initializing torrent aborts promptly without leaking
+background tasks.

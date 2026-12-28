@@ -1,5 +1,5 @@
 use crate::{peers::parse_peer_addr, trackers::allowed_tracker_url, TorrentError};
-use slipstream_protocol::{sanitize_filename, validate_magnet_uri, UrlSecurityError};
+use slipstream_protocol::{sanitize_filename, UrlSecurityError};
 use std::{collections::BTreeSet, net::SocketAddr};
 use url::Url;
 
@@ -44,6 +44,97 @@ impl ParsedMagnet {
     }
 }
 
+/// Parses a raw 40-character hexadecimal (SHA-1) or 32-character RFC 4648 Base32
+/// BitTorrent v1 info-hash into canonical lowercase 40-character hex.
+pub fn parse_raw_info_hash(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    normalize_btih(raw.trim())
+}
+
+/// Parses a bare raw info-hash or an explicitly prefixed `btih:<hash>` / `urn:btih:<hash>`
+/// into canonical lowercase 40-character hex.
+fn parse_raw_or_prefixed_info_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = parse_raw_info_hash(trimmed) {
+        return Some(hex);
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "urn:btih:") {
+        return normalize_btih(rest.trim());
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "btih:") {
+        return normalize_btih(rest.trim());
+    }
+    None
+}
+
+/// Normalizes a torrent source input into a canonical form:
+/// - Raw 40-char hex or 32-char Base32 info-hashes (and `btih:` / `urn:btih:` forms)
+///   are converted to `magnet:?xt=urn:btih:<40-char-lower-hex>`.
+/// - `magnet:` URIs (including multi-hash magnets) are validated and returned trimmed.
+/// - Local `.torrent` file paths are returned trimmed.
+pub fn normalize_torrent_source(raw: &str) -> Result<String, TorrentError> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(UrlSecurityError::InvalidFormat.into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UrlSecurityError::InvalidFormat.into());
+    }
+    if let Some(hex) = parse_raw_or_prefixed_info_hash(trimmed) {
+        return Ok(format!("magnet:?xt=urn:btih:{hex}"));
+    }
+    if has_magnet_scheme(trimmed) {
+        // Validate syntax and BitTorrent hash presence without rejecting multi-hash magnets.
+        parse_magnet_uri_with_loopback(trimmed, true)?;
+        return Ok(trimmed.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Returns `true` when `source` is a `magnet:` URI or a raw/prefixed BitTorrent info-hash.
+pub(crate) fn is_magnet_or_info_hash_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    has_magnet_scheme(trimmed) || parse_raw_or_prefixed_info_hash(trimmed).is_some()
+}
+
+/// Extracts a canonical lowercase 40-character hex BitTorrent v1 info-hash from
+/// clipboard text **only** when explicitly labeled (`Info hash: <hash>`,
+/// `info-hash: <hash>`, `info_hash: <hash>`, `infohash: <hash>`, `btih:<hash>`,
+/// or `urn:btih:<hash>`).
+///
+/// Unlabeled 40-character hexadecimal strings (such as Git commit SHAs) are
+/// deliberately ignored so clipboard monitoring never hijacks developer text.
+pub fn extract_labeled_info_hash(clipboard_text: &str) -> Option<String> {
+    if clipboard_text.is_empty() || clipboard_text.contains('\0') {
+        return None;
+    }
+    let bytes = clipboard_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Labels must begin on a word boundary (start of text or non-identifier char).
+        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_boundary {
+            if let Some(after_label) = match_explicit_label(bytes, i) {
+                if let Some(hex) = extract_bounded_hash_token(bytes, after_label) {
+                    return Some(hex);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Convenience wrapper around [`extract_labeled_info_hash`] that returns a
+/// canonical `magnet:?xt=urn:btih:<hex>` URI when an explicitly labeled hash is found.
+pub fn extract_labeled_magnet_uri(clipboard_text: &str) -> Option<String> {
+    extract_labeled_info_hash(clipboard_text).map(|hex| format!("magnet:?xt=urn:btih:{hex}"))
+}
+
 pub fn parse_magnet_uri(raw: &str) -> Result<ParsedMagnet, TorrentError> {
     parse_magnet_uri_with_loopback(raw, false)
 }
@@ -52,14 +143,33 @@ pub(crate) fn parse_magnet_uri_with_loopback(
     raw: &str,
     allow_loopback: bool,
 ) -> Result<ParsedMagnet, TorrentError> {
-    let verified = validate_magnet_uri(raw)?;
-    let uri = Url::parse(&verified.raw).map_err(|_| UrlSecurityError::InvalidMagnet)?;
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(UrlSecurityError::InvalidFormat.into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UrlSecurityError::InvalidMagnet.into());
+    }
+
+    let normalized;
+    let effective = if let Some(hex) = parse_raw_or_prefixed_info_hash(trimmed) {
+        normalized = format!("magnet:?xt=urn:btih:{hex}");
+        normalized.as_str()
+    } else {
+        trimmed
+    };
+
+    let uri = Url::parse(effective).map_err(|_| UrlSecurityError::InvalidMagnet)?;
+    if uri.scheme() != "magnet" {
+        return Err(UrlSecurityError::InvalidMagnet.into());
+    }
+
     let mut magnet = ParsedMagnet {
         info_hash_hex: String::new(),
         is_v2: false,
         info_hash_v1_hex: None,
         info_hash_v2_hex: None,
-        display_name: verified.display_name,
+        display_name: None,
         trackers: Vec::new(),
         exact_length: None,
         select_only: None,
@@ -69,21 +179,28 @@ pub(crate) fn parse_magnet_uri_with_loopback(
     let mut selection = BTreeSet::new();
     let mut expansion_budget = MAX_SELECTED_INDICES;
     for (key, value) in uri.query_pairs() {
-        match key.as_ref() {
-            "xt" => {
-                if let Some(hash) = value.strip_prefix("urn:btih:").and_then(normalize_btih) {
-                    magnet.info_hash_hex = hash.clone();
-                    magnet.is_v2 = false;
+        let key_ref = key.as_ref();
+        if is_exact_topic_key(key_ref) {
+            if let Some(hash) =
+                strip_ascii_prefix_ignore_case(&value, "urn:btih:").and_then(normalize_btih)
+            {
+                if magnet.info_hash_v1_hex.is_none() {
                     magnet.info_hash_v1_hex = Some(hash);
-                } else if let Some(hash) = value
-                    .strip_prefix("urn:btmh:1220")
-                    .filter(|hash| is_hex(hash, 64))
-                {
-                    let hash = hash.to_ascii_lowercase();
-                    magnet.info_hash_hex = hash.clone();
-                    magnet.is_v2 = true;
-                    magnet.info_hash_v2_hex = Some(hash);
                 }
+            } else if let Some(hash) =
+                strip_ascii_prefix_ignore_case(&value, "urn:btmh:1220").filter(|h| is_hex(h, 64))
+            {
+                if magnet.info_hash_v2_hex.is_none() {
+                    magnet.info_hash_v2_hex = Some(hash.to_ascii_lowercase());
+                }
+            }
+            // Other network hashes (e.g. `urn:sha1:...`, `urn:ed2k:...`, `urn:tree:tiger:...`,
+            // or non-SHA2-256 `urn:btmh:...`) are accepted alongside a valid BitTorrent hash.
+            continue;
+        }
+        match key_ref {
+            "dn" if magnet.display_name.is_none() && !value.trim().is_empty() => {
+                magnet.display_name = Some(value.into_owned());
             }
             "tr" if magnet.trackers.len() < MAX_MAGNET_TRACKERS
                 && allowed_tracker_url(&value, allow_loopback)
@@ -107,10 +224,107 @@ pub(crate) fn parse_magnet_uri_with_loopback(
             _ => {}
         }
     }
+
+    if let Some(v2) = &magnet.info_hash_v2_hex {
+        magnet.info_hash_hex = v2.clone();
+        magnet.is_v2 = true;
+    } else if let Some(v1) = &magnet.info_hash_v1_hex {
+        magnet.info_hash_hex = v1.clone();
+        magnet.is_v2 = false;
+    } else {
+        return Err(UrlSecurityError::InvalidMagnet.into());
+    }
+
     if magnet.select_only.is_some() {
         magnet.select_only = Some(selection.into_iter().collect());
     }
     Ok(magnet)
+}
+
+fn has_magnet_scheme(raw: &str) -> bool {
+    raw.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("magnet"))
+}
+
+/// Matches `xt` or indexed `xt.<digits>` (e.g. `xt.1`, `xt.2`) per Magnet URI multi-topic syntax.
+fn is_exact_topic_key(key: &str) -> bool {
+    if key == "xt" {
+        return true;
+    }
+    key.strip_prefix("xt.")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_len = prefix.len();
+    if value.len() < prefix_len || !value.is_char_boundary(prefix_len) {
+        return None;
+    }
+    value[..prefix_len]
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix_len..])
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn match_ascii_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> Option<usize> {
+    let end = pos.checked_add(needle.len())?;
+    if end <= bytes.len() && bytes[pos..end].eq_ignore_ascii_case(needle) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn skip_horizontal_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+/// Matches an explicit BitTorrent info-hash label starting at `pos` and returns
+/// the byte index immediately after the label and separator.
+fn match_explicit_label(bytes: &[u8], pos: usize) -> Option<usize> {
+    // `urn:btih:` or `btih:`
+    if let Some(after) =
+        match_ascii_ci(bytes, pos, b"urn:btih:").or_else(|| match_ascii_ci(bytes, pos, b"btih:"))
+    {
+        return Some(skip_horizontal_ws(bytes, after));
+    }
+
+    // `infohash`, `info hash`, `info-hash`, `info_hash` followed by `:` or `=`
+    let after_word = match_ascii_ci(bytes, pos, b"infohash")
+        .or_else(|| match_ascii_ci(bytes, pos, b"info-hash"))
+        .or_else(|| match_ascii_ci(bytes, pos, b"info_hash"))
+        .or_else(|| {
+            let after_info = match_ascii_ci(bytes, pos, b"info")?;
+            let after_ws = skip_horizontal_ws(bytes, after_info);
+            if after_ws == after_info {
+                return None;
+            }
+            match_ascii_ci(bytes, after_ws, b"hash")
+        })?;
+
+    let sep_pos = skip_horizontal_ws(bytes, after_word);
+    if sep_pos < bytes.len() && matches!(bytes[sep_pos], b':' | b'=') {
+        return Some(skip_horizontal_ws(bytes, sep_pos + 1));
+    }
+    None
+}
+
+fn extract_bounded_hash_token(bytes: &[u8], start: usize) -> Option<String> {
+    if start >= bytes.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    let token = std::str::from_utf8(&bytes[start..end]).ok()?;
+    normalize_btih(token)
 }
 
 fn is_hex(hash: &str, len: usize) -> bool {
@@ -277,6 +491,137 @@ pub(crate) mod tests {
             parse_magnet_uri(&format!("magnet:?xt=urn:btih:{hash}&dn=..%2Fescape")).unwrap();
         assert!(!parsed.is_v2);
         assert_eq!(parsed.safe_display_name(), hash.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn normalizes_raw_hex_and_base32_info_hashes_into_canonical_magnets() {
+        let hex_upper = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let expected_hex = hex_upper.to_ascii_lowercase();
+        assert_eq!(
+            normalize_torrent_source(&format!("  {hex_upper}  ")).unwrap(),
+            format!("magnet:?xt=urn:btih:{expected_hex}")
+        );
+        let parsed = parse_magnet_uri(hex_upper).unwrap();
+        assert_eq!(
+            parsed.info_hash_v1_hex.as_deref(),
+            Some(expected_hex.as_str())
+        );
+        assert!(!parsed.is_v2);
+
+        let base32 = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U";
+        let expected_b32_hex = hex::encode(b"abcdefghijklmnopqrst");
+        assert_eq!(
+            normalize_torrent_source(base32).unwrap(),
+            format!("magnet:?xt=urn:btih:{expected_b32_hex}")
+        );
+        assert_eq!(
+            normalize_torrent_source(&format!("btih:{base32}")).unwrap(),
+            format!("magnet:?xt=urn:btih:{expected_b32_hex}")
+        );
+        assert_eq!(
+            normalize_torrent_source(&format!("urn:btih:{hex_upper}")).unwrap(),
+            format!("magnet:?xt=urn:btih:{expected_hex}")
+        );
+        let parsed_b32 = parse_magnet_uri(base32).unwrap();
+        assert_eq!(
+            parsed_b32.info_hash_v1_hex.as_deref(),
+            Some(expected_b32_hex.as_str())
+        );
+
+        // Local file paths pass through untouched.
+        assert_eq!(
+            normalize_torrent_source(r"  C:\Downloads\ubuntu.torrent  ").unwrap(),
+            r"C:\Downloads\ubuntu.torrent"
+        );
+    }
+
+    #[test]
+    fn accepts_multi_hash_magnets_with_other_network_hashes_and_indexed_xt() {
+        let btih = "0123456789abcdef0123456789abcdef01234567";
+        let btmh = "cd".repeat(32);
+
+        // Standard multi-hash magnet: btih + sha1 + ed2k + non-v2 btmh
+        let multi = format!(
+            "magnet:?xt=urn:sha1:3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ&xt=urn:btih:{btih}&xt=urn:ed2k:31D6CFE0D16AE931B73C59D7E0C089C0&xt=urn:btmh:1230deadbeef&dn=MultiHash"
+        );
+        let parsed = parse_magnet_uri(&multi).unwrap();
+        assert_eq!(parsed.info_hash_v1_hex.as_deref(), Some(btih));
+        assert_eq!(parsed.info_hash_hex, btih);
+        assert!(!parsed.is_v2);
+        assert_eq!(parsed.safe_display_name(), "MultiHash");
+        assert_eq!(normalize_torrent_source(&multi).unwrap(), multi);
+
+        // Indexed xt.1 / xt.2 multi-hash magnet with hybrid btmh + btih
+        let indexed = format!(
+            "magnet:?xt.1=urn:sha1:3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ&xt.2=urn:btmh:1220{btmh}&xt.3=URN:BTIH:{btih}"
+        );
+        let parsed_indexed = parse_magnet_uri(&indexed).unwrap();
+        assert_eq!(parsed_indexed.info_hash_v1_hex.as_deref(), Some(btih));
+        assert_eq!(
+            parsed_indexed.info_hash_v2_hex.as_deref(),
+            Some(btmh.as_str())
+        );
+        assert!(parsed_indexed.is_v2);
+
+        // Non-BitTorrent hashes alone must still be rejected.
+        assert!(parse_magnet_uri("magnet:?xt=urn:sha1:3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ").is_err());
+    }
+
+    #[test]
+    fn extract_labeled_info_hash_only_matches_explicit_labels_and_ignores_git_shas() {
+        let hex_hash = "0123456789abcdef0123456789abcdef01234567";
+        let b32_hash = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U";
+        let b32_hex = hex::encode(b"abcdefghijklmnopqrst");
+
+        // Accepted explicitly labeled inputs
+        for (input, expected) in [
+            (format!("Info hash: {hex_hash}"), hex_hash.to_owned()),
+            (
+                format!("INFO HASH: {}", hex_hash.to_ascii_uppercase()),
+                hex_hash.to_owned(),
+            ),
+            (format!("infohash: {hex_hash}"), hex_hash.to_owned()),
+            (format!("info-hash: {b32_hash}"), b32_hex.clone()),
+            (format!("info_hash = {hex_hash}"), hex_hash.to_owned()),
+            (format!("btih:{hex_hash}"), hex_hash.to_owned()),
+            (format!("urn:btih:{b32_hash}"), b32_hex.clone()),
+            (
+                format!("Name: Linux ISO\nInfo hash: {hex_hash}\nSize: 4.1 GiB"),
+                hex_hash.to_owned(),
+            ),
+            (
+                format!("magnet:?xt=urn:btih:{hex_hash}&dn=Example"),
+                hex_hash.to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                extract_labeled_info_hash(&input).as_deref(),
+                Some(expected.as_str()),
+                "expected match for {input:?}"
+            );
+        }
+
+        // Rejected unlabeled inputs (Git commit SHAs, URLs, SHA-256, non-boundary prefixes)
+        for rejected in [
+            hex_hash.to_owned(),
+            b32_hash.to_owned(),
+            format!("commit {hex_hash}"),
+            format!("git checkout {hex_hash}"),
+            format!("HEAD is now at {hex_hash}"),
+            format!("https://github.com/org/repo/commit/{hex_hash}"),
+            format!("sha1: {hex_hash}"),
+            format!("notinfohash: {hex_hash}"),
+            format!("Info hash: {hex_hash}deadbeef"), // 48 chars, not a 40-char hash
+            format!("Info hash: {}", "ab".repeat(32)), // 64-char SHA-256
+            "Info hash: not-a-hash".to_owned(),
+            format!("Info hash: {hex_hash}\0"),
+        ] {
+            assert_eq!(
+                extract_labeled_info_hash(&rejected),
+                None,
+                "must NOT hijack {rejected:?}"
+            );
+        }
     }
 
     #[test]
