@@ -181,15 +181,9 @@ impl DownloadEngine {
         )?;
         fs::create_dir_all(target_dir).await?;
         let root = fs::canonicalize(target_dir).await?;
-        let volume = root.clone();
-        let available =
-            tokio::task::spawn_blocking(move || crate::output::available_disk_space(&volume))
-                .await??;
-        if declared > available {
-            return Err(EngineError::InvalidState(
-                "Insufficient disk space to extract the selected ZIP entries",
-            ));
-        }
+        self.inner
+            .check_disk_space_for_transfer(None, &root, declared)
+            .await?;
         #[cfg(windows)]
         let mark = self
             .inner

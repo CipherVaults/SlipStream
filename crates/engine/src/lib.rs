@@ -22,13 +22,17 @@ mod tests;
 mod wildcard;
 
 pub use browserlike::HostConnectionMode;
-pub use hosts::{HostLimits, LearnedHostLimit};
+pub use download::{select_speed_weighted_split, SplitCandidate, SplitDecision};
+pub use hosts::{parse_retry_after, HostBackoffGate, HostLimits, LearnedHostLimit};
 pub use http::validate_redirect_target;
-pub use output::numbered_filename;
+pub use output::{
+    available_space_after_reservations, check_disk_space_with_reservations, numbered_filename,
+    storage_volume_key, DiskReservation,
+};
 pub use proxy::{system_http_proxy_for, EngineProxyConfig};
 pub use remotezip::{RemoteZipEntry, RemoteZipExtractOptions, RemoteZipPreview};
 pub use repair::ResumeMetadata;
-pub use site_rules::SiteRuleMatcher;
+pub use site_rules::{site_rule_headers_for_url, EngineSiteRule, SiteRuleMatcher};
 pub use slipstream_protocol::{
     AddHttpDownloadRequest, PostQueueAction, RefreshDownloadUrlRequest, SegmentSnapshot,
     SegmentState, SiteProxyMode, SiteRule, TelemetryBatch, TransferSnapshot, TransferStatus,
@@ -101,6 +105,12 @@ pub enum EngineError {
     InvalidState(&'static str),
     #[error("{0} checksum mismatch")]
     ChecksumMismatch(&'static str),
+    #[error("insufficient disk space: need {needed_bytes} bytes, but only {available_bytes} bytes available after {reserved_bytes} bytes reserved by active/queued downloads")]
+    InsufficientDiskSpace {
+        needed_bytes: u64,
+        available_bytes: u64,
+        reserved_bytes: u64,
+    },
     #[error("download stopped")]
     Interrupted,
     #[error("download representation changed or server refused its range")]
@@ -283,7 +293,16 @@ struct RunControl {
     stop: watch::Sender<bool>,
     done: watch::Sender<Option<std::result::Result<TransferStatus, String>>>,
     desired: Option<TransferStatus>,
+    manual_pause: bool,
+    queue_pause: bool,
     max_connections: watch::Sender<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseReason {
+    Manual,
+    Queue,
+    None,
 }
 
 pub(crate) struct Job {
@@ -367,6 +386,7 @@ impl DownloadEngine {
             config.request_timeout,
             proxy,
             Arc::new(SiteRuleMatcher::new(site_rules)?),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         )?;
@@ -498,13 +518,18 @@ impl DownloadEngine {
             Arc::clone(&current.rules),
             Arc::clone(&current.modes),
             Arc::clone(&current.limits),
+            Arc::clone(&current.backoff),
         )?;
         *current = Arc::new(http);
         Ok(())
     }
 
     pub fn set_site_rules(&self, rules: Vec<SiteRule>) -> Result<()> {
-        let rules = Arc::new(SiteRuleMatcher::new(rules)?);
+        self.set_site_rules_with_options(rules.into_iter().map(EngineSiteRule::from).collect())
+    }
+
+    pub fn set_site_rules_with_options(&self, rules: Vec<EngineSiteRule>) -> Result<()> {
+        let rules = Arc::new(SiteRuleMatcher::new_with_options(rules)?);
         let mut current = self.inner.http.write().unwrap();
         *current = Arc::new(Http::configured(
             self.inner.config.allow_loopback,
@@ -513,8 +538,40 @@ impl DownloadEngine {
             rules,
             Arc::clone(&current.modes),
             Arc::clone(&current.limits),
+            Arc::clone(&current.backoff),
         )?);
         Ok(())
+    }
+
+    /// Resolve the active site-rule headers for `url` (respecting cross-origin
+    /// credential stripping and per-site HTTPS->HTTP opt-in when `initial_url` is set).
+    pub fn site_rule_headers_for_url(
+        &self,
+        url: &str,
+        initial_url: Option<&str>,
+    ) -> Result<HashMap<String, String>> {
+        let target = validate_http_url(url)?;
+        let initial = initial_url.map(validate_http_url).transpose()?;
+        let http = Arc::clone(&self.inner.http.read().unwrap());
+        Ok(http.rules.headers_for_url(&target, initial.as_ref()))
+    }
+
+    pub fn host_backoff_gate(&self) -> Arc<HostBackoffGate> {
+        Arc::clone(&self.inner.http.read().unwrap().backoff)
+    }
+
+    /// Return total bytes currently reserved by active/queued transfers on the
+    /// storage volume backing `path`.
+    pub fn reserved_bytes_on_volume(&self, path: &Path) -> u64 {
+        let target_volume = output::storage_volume_key(path);
+        let reservations = self.inner.collect_active_reservations(None);
+        let (_, reserved) =
+            output::available_space_after_reservations(u64::MAX, &target_volume, &reservations);
+        reserved
+    }
+
+    pub fn is_manually_paused(&self, id: &str) -> Result<bool> {
+        Ok(self.inner.lock().job(id)?.record.manually_paused)
     }
 
     pub fn learned_host_limits(&self) -> Vec<LearnedHostLimit> {
@@ -564,6 +621,13 @@ impl DownloadEngine {
         tokio::fs::create_dir_all(&record.save_dir).await?;
         record.save_dir = tokio::fs::canonicalize(&record.save_dir).await?;
         record.paths()?;
+        if record.status == TransferStatus::Queued {
+            if let Some(needed) = record.total.filter(|&bytes| bytes > 0) {
+                self.inner
+                    .check_disk_space_for_transfer(None, &record.save_dir, needed)
+                    .await?;
+            }
+        }
         let mut state = self.inner.lock();
         state.open()?;
         if state.jobs.contains_key(&record.id) {
@@ -736,6 +800,9 @@ impl DownloadEngine {
 
     /// Enqueue a batch in one transaction using a canonical download directory
     /// that the caller has already created and validated.
+    ///
+    /// Only the newly added items are queued; previously manually paused transfers
+    /// in the same queue remain paused.
     pub fn add_http_batch(
         &self,
         urls: Vec<String>,
@@ -743,6 +810,22 @@ impl DownloadEngine {
         save_dir: PathBuf,
         max_connections: u8,
     ) -> Result<()> {
+        self.add_http_batch_to_queue(urls, referrer, save_dir, max_connections, None)?;
+        Ok(())
+    }
+
+    /// Enqueue a batch into a specific queue (or the default queue when `None`),
+    /// returning the created transfer IDs. Never unpauses previously manually paused
+    /// transfers already sitting in the same queue.
+    pub fn add_http_batch_to_queue(
+        &self,
+        urls: Vec<String>,
+        referrer: Option<String>,
+        save_dir: PathBuf,
+        max_connections: u8,
+        queue_id: Option<String>,
+    ) -> Result<Vec<String>> {
+        let target_queue = queue_id.clone().unwrap_or_else(|| DEFAULT_QUEUE.into());
         let mut records = urls
             .into_iter()
             .map(|url| {
@@ -752,7 +835,7 @@ impl DownloadEngine {
                         filename: None,
                         save_dir: None,
                         max_connections: Some(max_connections),
-                        queue_id: None,
+                        queue_id: queue_id.clone(),
                         headers: HashMap::new(),
                         referrer: referrer.clone(),
                         expected_sha256: None,
@@ -776,16 +859,22 @@ impl DownloadEngine {
         }
         let mut state = self.inner.lock();
         state.open()?;
+        if !state.queues.contains_key(&target_queue) {
+            return Err(EngineError::NotFound(target_queue));
+        }
         state
             .database
             .as_mut()
             .ok_or(EngineError::Closed)?
             .save_records(&records)?;
+        let mut ids = Vec::with_capacity(records.len());
         for record in records {
-            self.register_http_job(&mut state, record);
+            ids.push(self.register_http_job(&mut state, record));
         }
-        self.inner.wake.notify_one();
-        Ok(())
+        if !ids.is_empty() {
+            self.inner.wake.notify_one();
+        }
+        Ok(ids)
     }
 
     fn new_http_record(
@@ -848,6 +937,7 @@ impl DownloadEngine {
             protocol: String::new(),
             queue_id,
             queue_paused: false,
+            manually_paused: request.start_paused || options.start_paused,
             error: None,
             sha256_verified: None,
             commit_digest: None,
@@ -1042,17 +1132,18 @@ impl DownloadEngine {
                             Some(TransferStatus::Canceled | TransferStatus::Completed)
                         )
                     }) {
-                        stop.push((record.id.clone(), TransferStatus::Paused));
+                        stop.push((record.id.clone(), TransferStatus::Paused, false));
                     }
                 }
                 Some(queue) if queue.paused && running.is_some_and(|run| run.desired.is_none()) => {
                     record.queue_paused = true;
-                    stop.push((record.id.clone(), TransferStatus::Paused));
+                    record.manually_paused = false;
+                    stop.push((record.id.clone(), TransferStatus::Paused, true));
                 }
-                Some(queue) if !queue.paused && record.queue_paused => {
+                Some(queue) if !queue.paused && record.queue_paused && !record.manually_paused => {
                     record.queue_paused = false;
                     if running.is_some_and(|run| run.desired == Some(TransferStatus::Paused)) {
-                        stop.push((record.id.clone(), TransferStatus::Queued));
+                        stop.push((record.id.clone(), TransferStatus::Queued, false));
                     } else if running.is_none() && record.status == TransferStatus::Paused {
                         record.set_status(TransferStatus::Queued);
                     }
@@ -1088,9 +1179,13 @@ impl DownloadEngine {
                 self.inner.status(&id, status);
             }
         }
-        for (id, desired) in stop {
+        for (id, desired, is_queue_pause) in stop {
             let run = state.running.get_mut(&id).unwrap();
             run.desired = Some(desired);
+            if is_queue_pause {
+                run.queue_pause = true;
+                run.manual_pause = false;
+            }
             run.stop.send_replace(true);
         }
         self.inner.wake.notify_one();
@@ -1117,7 +1212,10 @@ impl DownloadEngine {
                 .collect()
         };
         for id in running_ids {
-            match self.pause_transfer(&id).await {
+            match self
+                .stop_transfer_with_reason(&id, TransferStatus::Paused, PauseReason::Queue)
+                .await
+            {
                 Ok(()) | Err(EngineError::InvalidState(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -1137,7 +1235,13 @@ impl DownloadEngine {
         let now = Utc::now();
         let mut updated = Vec::new();
         for job in state.jobs.values() {
-            if job.record.queue_id == queue_id && job.record.status == TransferStatus::Paused {
+            // Preserve transfers that were manually paused by the user; only unpause
+            // transfers that were paused by the queue or not marked manually_paused.
+            if job.record.queue_id == queue_id
+                && job.record.status == TransferStatus::Paused
+                && !job.record.manually_paused
+                && !job.record.request_fields_unavailable
+            {
                 let mut record = job.record.clone();
                 record.set_status(TransferStatus::Queued);
                 record.updated_at = now;
@@ -1168,6 +1272,58 @@ impl DownloadEngine {
         }
         self.inner.wake.notify_one();
         Ok(())
+    }
+
+    /// Explicitly start/resume ALL paused transfers in `queue_id`, including those
+    /// that were previously manually paused by the user.
+    pub async fn resume_all_in_queue(&self, queue_id: &str) -> Result<usize> {
+        let mut state = self.inner.lock();
+        state.open()?;
+        let mut cfg = state
+            .queues
+            .get(queue_id)
+            .cloned()
+            .ok_or_else(|| EngineError::NotFound(queue_id.into()))?;
+        cfg.paused = false;
+        let now = Utc::now();
+        let mut updated = Vec::new();
+        for job in state.jobs.values() {
+            if job.record.queue_id == queue_id
+                && job.record.status == TransferStatus::Paused
+                && !job.record.request_fields_unavailable
+            {
+                let mut record = job.record.clone();
+                record.set_status(TransferStatus::Queued);
+                record.updated_at = now;
+                updated.push(record);
+            }
+        }
+        let resumed_count = updated.len();
+        let has_queued_work = resumed_count > 0
+            || state
+                .jobs
+                .values()
+                .any(|job| job.record.queue_id == queue_id && is_queued_work(job.record.status));
+        {
+            let db = state.database.as_mut().ok_or(EngineError::Closed)?;
+            db.save_queue(&cfg)?;
+            if !updated.is_empty() {
+                db.save_records(&updated)?;
+            }
+        }
+        state.queues.insert(queue_id.into(), cfg);
+        for record in updated {
+            let id = record.id.clone();
+            if let Some(job) = state.jobs.get_mut(&id) {
+                job.record = record;
+            }
+            self.inner.status(&id, TransferStatus::Queued);
+        }
+        if has_queued_work {
+            state.arm_queue(queue_id.into());
+        }
+        self.inner.wake.notify_one();
+        Ok(resumed_count)
     }
 
     pub async fn remove_queue(&self, queue_id: &str) -> Result<()> {
@@ -1410,16 +1566,19 @@ impl DownloadEngine {
     }
 
     pub async fn pause_transfer(&self, id: &str) -> Result<()> {
-        self.stop_transfer(id, TransferStatus::Paused).await
+        self.stop_transfer_with_reason(id, TransferStatus::Paused, PauseReason::Manual)
+            .await
     }
 
     pub async fn cancel_transfer(&self, id: &str) -> Result<()> {
-        self.stop_transfer(id, TransferStatus::Canceled).await
+        self.stop_transfer_with_reason(id, TransferStatus::Canceled, PauseReason::None)
+            .await
     }
 
     /// Publish the bytes already saved from an active unknown-size stream.
     pub async fn stop_and_keep(&self, id: &str) -> Result<()> {
-        self.stop_transfer(id, TransferStatus::Completed).await
+        self.stop_transfer_with_reason(id, TransferStatus::Completed, PauseReason::None)
+            .await
     }
 
     pub async fn keep_partial(&self, id: &str) -> Result<()> {
@@ -1443,7 +1602,12 @@ impl DownloadEngine {
         Ok(())
     }
 
-    async fn stop_transfer(&self, id: &str, target: TransferStatus) -> Result<()> {
+    async fn stop_transfer_with_reason(
+        &self,
+        id: &str,
+        target: TransferStatus,
+        reason: PauseReason,
+    ) -> Result<()> {
         let mut done = {
             let mut state = self.inner.lock();
             state.open()?;
@@ -1467,15 +1631,27 @@ impl DownloadEngine {
                     ));
                 }
             }
-            if state.job(id)?.record.queue_paused {
+            let manual_pause = target == TransferStatus::Paused && reason == PauseReason::Manual;
+            let queue_pause = target == TransferStatus::Paused && reason == PauseReason::Queue;
+            if current == target {
+                if target == TransferStatus::Paused && manual_pause {
+                    let (db, job) = state.job_mut(id)?;
+                    if !job.record.manually_paused || job.record.queue_paused {
+                        let mut record = job.record.clone();
+                        record.manually_paused = true;
+                        record.queue_paused = false;
+                        db.save_record(&record)?;
+                        job.record = record;
+                    }
+                }
+                return Ok(());
+            }
+            if state.job(id)?.record.queue_paused && !queue_pause {
                 let (db, job) = state.job_mut(id)?;
                 let mut record = job.record.clone();
                 record.queue_paused = false;
                 db.save_record(&record)?;
                 job.record = record;
-            }
-            if current == target {
-                return Ok(());
             }
             if matches!(
                 current,
@@ -1489,12 +1665,18 @@ impl DownloadEngine {
                     Some(TransferStatus::Canceled | TransferStatus::Completed)
                 ) {
                     control.desired = Some(target);
+                    if manual_pause {
+                        control.manual_pause = true;
+                        control.queue_pause = false;
+                    } else if queue_pause && !control.manual_pause {
+                        control.queue_pause = true;
+                    }
                 }
                 control.stop.send_replace(true);
                 control.done.subscribe()
             } else {
                 let (db, job) = state.job_mut(id)?;
-                save_status(db, job, target, None)?;
+                save_status_with_flags(db, job, target, None, manual_pause, queue_pause)?;
                 if target == TransferStatus::Canceled {
                     let queue = job.record.queue_id.clone();
                     state.mark_queue_incomplete(queue);
@@ -1527,6 +1709,37 @@ impl DownloadEngine {
     }
 
     pub async fn resume_transfer(&self, id: &str) -> Result<()> {
+        let disk_check = {
+            let state = self.inner.lock();
+            state.open()?;
+            let job = state.job(id)?;
+            if job.record.request_fields_unavailable {
+                return Err(EngineError::InvalidState(storage::REFRESH_REQUEST_DETAILS));
+            }
+            if !matches!(
+                job.record.status,
+                TransferStatus::Paused | TransferStatus::Failed
+            ) {
+                return Err(EngineError::InvalidState(
+                    "transfer must be paused or failed to resume",
+                ));
+            }
+            let downloaded: u64 = job
+                .segments
+                .values()
+                .map(|segment| segment.cursor.saturating_sub(segment.start))
+                .sum();
+            job.record
+                .total
+                .map(|total| total.saturating_sub(downloaded))
+                .filter(|&needed| needed > 0)
+                .map(|needed| (job.record.save_dir.clone(), needed))
+        };
+        if let Some((save_dir, needed)) = disk_check {
+            self.inner
+                .check_disk_space_for_transfer(Some(id), &save_dir, needed)
+                .await?;
+        }
         let mut state = self.inner.lock();
         state.open()?;
         let (db, job) = state.job_mut(id)?;
@@ -1631,15 +1844,26 @@ fn is_queued_work(status: TransferStatus) -> bool {
     )
 }
 
-fn save_status(
+fn save_status_with_flags(
     db: &mut Database,
     job: &mut Job,
     status: TransferStatus,
     error: Option<String>,
+    manual_pause: bool,
+    queue_pause: bool,
 ) -> Result<()> {
     let mut record = job.record.clone();
     let mut segments = job.segments.clone();
     record.set_status(status);
+    if status == TransferStatus::Paused {
+        if manual_pause {
+            record.manually_paused = true;
+            record.queue_paused = false;
+        } else if queue_pause {
+            record.queue_paused = true;
+            record.manually_paused = false;
+        }
+    }
     record.error = error;
     if status == TransferStatus::Canceled {
         scrub_record_credentials(&mut record);
@@ -1722,6 +1946,105 @@ impl Inner {
         self.state.lock().unwrap()
     }
 
+    fn collect_active_reservations(
+        &self,
+        exclude_id: Option<&str>,
+    ) -> Vec<output::DiskReservation> {
+        let other_dirs: Vec<(PathBuf, u64)> = {
+            let state = self.lock();
+            state
+                .jobs
+                .values()
+                .filter(|job| {
+                    exclude_id != Some(job.record.id.as_str())
+                        && matches!(
+                            job.record.status,
+                            TransferStatus::Queued
+                                | TransferStatus::Probing
+                                | TransferStatus::Active
+                        )
+                })
+                .filter_map(|job| {
+                    let total = job.record.total?;
+                    let downloaded: u64 = job
+                        .segments
+                        .values()
+                        .map(|segment| segment.cursor.saturating_sub(segment.start))
+                        .sum();
+                    let remaining = total.saturating_sub(downloaded);
+                    (remaining > 0).then(|| (job.record.save_dir.clone(), remaining))
+                })
+                .collect()
+        };
+        other_dirs
+            .into_iter()
+            .map(|(dir, remaining_bytes)| output::DiskReservation {
+                volume_key: output::storage_volume_key(&dir),
+                remaining_bytes,
+            })
+            .collect()
+    }
+
+    pub(crate) async fn check_disk_space_for_transfer(
+        &self,
+        exclude_id: Option<&str>,
+        save_dir: &Path,
+        needed_bytes: u64,
+    ) -> Result<()> {
+        if needed_bytes == 0 {
+            return Ok(());
+        }
+        let other_dirs: Vec<(PathBuf, u64)> = {
+            let state = self.lock();
+            state
+                .jobs
+                .values()
+                .filter(|job| {
+                    exclude_id != Some(job.record.id.as_str())
+                        && matches!(
+                            job.record.status,
+                            TransferStatus::Queued
+                                | TransferStatus::Probing
+                                | TransferStatus::Active
+                        )
+                })
+                .filter_map(|job| {
+                    let total = job.record.total?;
+                    let downloaded: u64 = job
+                        .segments
+                        .values()
+                        .map(|segment| segment.cursor.saturating_sub(segment.start))
+                        .sum();
+                    let remaining = total.saturating_sub(downloaded);
+                    (remaining > 0).then(|| (job.record.save_dir.clone(), remaining))
+                })
+                .collect()
+        };
+        let target_dir = save_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let free_bytes = match output::available_disk_space(&target_dir) {
+                Ok(free) => free,
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+                Err(error) => return Err(EngineError::Io(error)),
+            };
+            let target_volume = output::storage_volume_key(&target_dir);
+            let reservations: Vec<output::DiskReservation> = other_dirs
+                .into_iter()
+                .map(|(dir, remaining_bytes)| output::DiskReservation {
+                    volume_key: output::storage_volume_key(&dir),
+                    remaining_bytes,
+                })
+                .collect();
+            output::check_disk_space_with_reservations(
+                free_bytes,
+                &target_volume,
+                needed_bytes,
+                &reservations,
+            )
+        })
+        .await?
+    }
+
     fn status(&self, id: &str, status: TransferStatus) {
         let _ = self.events.send(EngineEvent::StatusChanged {
             transfer_id: id.to_owned(),
@@ -1793,6 +2116,7 @@ impl Inner {
             .values()
             .filter(|job| {
                 job.record.status == TransferStatus::Queued
+                    && !job.record.manually_paused
                     && !state.running.contains_key(&job.record.id)
             })
             .map(|job| (job.record.created_at, job.record.id.clone()))
@@ -1833,6 +2157,8 @@ impl Inner {
                     stop,
                     done,
                     desired: None,
+                    manual_pause: false,
+                    queue_pause: false,
                     max_connections: max_connections_tx,
                 },
             );
@@ -1894,7 +2220,17 @@ impl Inner {
                     (_, error) => (TransferStatus::Failed, Some(error.to_string())),
                 };
                 let (db, job) = state.job_mut(&id)?;
-                (status, save_status(db, job, status, error))
+                (
+                    status,
+                    save_status_with_flags(
+                        db,
+                        job,
+                        status,
+                        error,
+                        run.manual_pause,
+                        run.queue_pause,
+                    ),
+                )
             }
         };
         if let Err(err) = saved {

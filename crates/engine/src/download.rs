@@ -34,6 +34,109 @@ const RESTARTS: usize = 3;
 const MAX_LINK_REFRESHES: usize = 8;
 const SLOW_SAMPLE: Duration = Duration::from_secs(1);
 
+/// Snapshot of an active segment considered for tail-segment work stealing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitCandidate {
+    pub index: u8,
+    pub cursor: u64,
+    pub reserved_end: u64,
+    pub end: u64,
+    pub speed_bps: u64,
+}
+
+/// Selected donor segment and byte split offset for speed-weighted tail splitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitDecision {
+    pub donor_index: u8,
+    pub split_point: u64,
+}
+
+/// Select the active segment with the longest estimated time remaining
+/// (`ETA = remaining_bytes / effective_speed`, defaulting unmeasured segments to
+/// the average measured active worker speed) and compute a proportional split point
+/// weighted by `(existing_speed, stealing_speed)`.
+///
+/// The split point is strictly clamped so the existing worker keeps at least its
+/// active write reservation and `WRITE_SIZE`, and the stealing worker receives at
+/// least `WRITE_SIZE`.
+pub fn select_speed_weighted_split(
+    candidates: &[SplitCandidate],
+    all_active_speeds: &[u64],
+    stealing_speed_bps: Option<u64>,
+) -> Option<SplitDecision> {
+    let eligible: Vec<&SplitCandidate> = candidates
+        .iter()
+        .filter(|c| c.end > c.cursor && c.end - c.cursor >= SPLIT_THRESHOLD)
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+
+    let (speed_sum, speed_count) = all_active_speeds
+        .iter()
+        .copied()
+        .filter(|&speed| speed > 0)
+        .fold((0_u128, 0_u128), |(sum, count), speed| {
+            (sum + u128::from(speed), count + 1)
+        });
+    let default_speed = speed_sum
+        .checked_div(speed_count)
+        .map(|avg| u64::try_from(avg.max(1)).unwrap_or(u64::MAX))
+        .unwrap_or_else(|| stealing_speed_bps.filter(|&speed| speed > 0).unwrap_or(1));
+
+    // Select donor with maximum exact ETA = remaining / effective_speed using u128 cross-multiplication.
+    let donor = eligible.into_iter().max_by(|a, b| {
+        let rem_a = a.end - a.cursor;
+        let rem_b = b.end - b.cursor;
+        let spd_a = if a.speed_bps > 0 {
+            a.speed_bps
+        } else {
+            default_speed
+        }
+        .max(1);
+        let spd_b = if b.speed_bps > 0 {
+            b.speed_bps
+        } else {
+            default_speed
+        }
+        .max(1);
+        let lhs = u128::from(rem_a) * u128::from(spd_b);
+        let rhs = u128::from(rem_b) * u128::from(spd_a);
+        lhs.cmp(&rhs)
+            .then_with(|| rem_a.cmp(&rem_b))
+            .then_with(|| b.index.cmp(&a.index))
+    })?;
+
+    let remaining = donor.end - donor.cursor;
+    let existing_speed = if donor.speed_bps > 0 {
+        donor.speed_bps
+    } else {
+        default_speed
+    }
+    .max(1);
+    let stealing_speed = stealing_speed_bps
+        .filter(|&speed| speed > 0)
+        .unwrap_or(default_speed)
+        .max(1);
+
+    let total_speed = u128::from(existing_speed) + u128::from(stealing_speed);
+    let raw_lower = (u128::from(remaining) * u128::from(existing_speed)) / total_speed;
+    let min_lower = donor
+        .reserved_end
+        .saturating_sub(donor.cursor)
+        .max(WRITE_SIZE as u64);
+    let max_lower = remaining.saturating_sub(WRITE_SIZE as u64);
+    if min_lower > max_lower {
+        return None;
+    }
+    let lower_bytes = (raw_lower as u64).clamp(min_lower, max_lower);
+    let split_point = donor.cursor + lower_bytes;
+    Some(SplitDecision {
+        donor_index: donor.index,
+        split_point,
+    })
+}
+
 struct Run<'a> {
     engine: &'a Inner,
     id: &'a str,
@@ -204,6 +307,18 @@ impl Inner {
                     .map(|url| source.for_mirror(url, self.config.allow_loopback))
                     .transpose()?
                     .or_else(|| {
+                        sites::itchio::derive_refresh_seed_url(
+                            &source.url,
+                            record.referrer.as_deref(),
+                            self.config.allow_loopback,
+                        )
+                        .and_then(|url| {
+                            source
+                                .for_mirror(url.as_str(), self.config.allow_loopback)
+                                .ok()
+                        })
+                    })
+                    .or_else(|| {
                         (record.resolved_page || sites::known_site(&source)).then(|| source.clone())
                     })
             } else {
@@ -342,6 +457,16 @@ impl Run<'_> {
         {
             return Ok(None);
         }
+        let downloaded: u64 = segments
+            .values()
+            .map(|segment| segment.cursor.saturating_sub(segment.start))
+            .sum();
+        let remaining = total.saturating_sub(downloaded);
+        if remaining > 0 {
+            self.engine
+                .check_disk_space_for_transfer(Some(self.id), &record.save_dir, remaining)
+                .await?;
+        }
         {
             let mut state = self.engine.lock();
             let (db, job) = state.job_mut(self.id)?;
@@ -474,6 +599,9 @@ impl Run<'_> {
                 continue;
             }
             let Some(seed) = active.refresh_seed.clone() else {
+                if sites::itchio::is_expired_cdn_url(&source.url) {
+                    return Err(sites::SiteRefusal::ItchLinkExpired.into());
+                }
                 return result;
             };
             if active.attempted.len() >= MAX_LINK_REFRESHES
@@ -567,9 +695,20 @@ impl Run<'_> {
 
     async fn wait_for_server(&self, stop: &mut Stop) -> Result<()> {
         loop {
-            let deadline = self.concurrency.lock().unwrap().retry_at;
-            let Some(delay) = deadline.and_then(|time| time.checked_duration_since(Instant::now()))
-            else {
+            let (local_deadline, host) = {
+                let concurrency = self.concurrency.lock().unwrap();
+                (concurrency.retry_at, concurrency.host.clone())
+            };
+            let local_delay =
+                local_deadline.and_then(|time| time.checked_duration_since(Instant::now()));
+            let host_delay = self.http.backoff.remaining(&host);
+            let delay = match (local_delay, host_delay) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let Some(delay) = delay else {
                 return Ok(());
             };
             stop.wait(delay).await?;
@@ -588,22 +727,61 @@ impl Run<'_> {
             return stop.during(replay.probe(&self.http, &source, form)).await;
         }
         for retry in 0..=RETRIES {
+            let current_source = self.active_source.lock().await.source.clone();
             let response = stop
-                .during(self.fetch(&source, true, |profile| {
-                    sites::probe(&self.http, &source, profile, mode)
+                .during(self.fetch(&current_source, true, |profile| {
+                    sites::probe(&self.http, &current_source, profile, mode)
                 }))
                 .await;
             if let Err(EngineError::Status {
                 status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                retry_after,
                 host,
                 ..
             }) = &response
             {
+                self.http.backoff.record_busy(host, *retry_after);
                 let mut concurrency = self.concurrency.lock().unwrap();
                 concurrency.effective_max_workers = (concurrency.effective_max_workers / 2).max(1);
                 self.engine
                     .host_limits
                     .back_off(host, concurrency.effective_max_workers);
+            }
+            if matches!(
+                response,
+                Err(EngineError::Status {
+                    status: StatusCode::FORBIDDEN | StatusCode::GONE,
+                    ..
+                })
+            ) {
+                let maybe_seed = {
+                    let mut active = self.active_source.lock().await;
+                    let can_refresh = active
+                        .refresh_seed
+                        .as_ref()
+                        .is_some_and(|seed| seed.url != current_source.url)
+                        && active.attempted.len() < MAX_LINK_REFRESHES
+                        && !active.attempted.contains(&current_source.url);
+                    if can_refresh {
+                        active.attempted.insert(current_source.url.clone());
+                        active.refresh_seed.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(seed) = maybe_seed {
+                    let refreshed = stop
+                        .during(self.fetch(&seed, true, |profile| {
+                            sites::probe(&self.http, &seed, profile, mode)
+                        }))
+                        .await?;
+                    let mut active = self.active_source.lock().await;
+                    active.source = refreshed.source.clone();
+                    active.generation += 1;
+                    return Ok(refreshed);
+                } else if sites::itchio::is_expired_cdn_url(&current_source.url) {
+                    return Err(sites::SiteRefusal::ItchLinkExpired.into());
+                }
             }
             match response {
                 Err(error) if error.is_transient() && retry < RETRIES && !self.more_sources => {
@@ -652,6 +830,12 @@ impl Run<'_> {
             ));
         }
         stop.check()?;
+        if let Some(total) = meta.total.filter(|&bytes| bytes > 0) {
+            let save_dir = self.engine.lock().job(self.id)?.record.save_dir.clone();
+            self.engine
+                .check_disk_space_for_transfer(Some(self.id), &save_dir, total)
+                .await?;
+        }
         {
             let mut active = self.active_source.lock().await;
             active.source = source;
@@ -1090,6 +1274,15 @@ impl Run<'_> {
             if using_mirror && matches!(error, EngineError::RestartRequired) {
                 record_restart(restart, RestartReason::RepresentationChanged);
             }
+            if let EngineError::Status {
+                status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
+                retry_after,
+                host,
+                ..
+            } = &error
+            {
+                self.http.backoff.record_busy(host, *retry_after);
+            }
             if plan.ranges && self.retire_on_congestion(index, &error)? {
                 return Ok(SegmentOutcome::Retired);
             }
@@ -1318,20 +1511,33 @@ impl Run<'_> {
         if !ranges {
             return Ok(None);
         }
-        let donor = job
+        let candidates: Vec<SplitCandidate> = job
             .segments
             .values()
             .filter(|segment| segment.state == SegmentState::Active)
             .filter_map(|segment| {
-                let remaining = segment.end? - segment.cursor;
-                (remaining >= SPLIT_THRESHOLD).then_some((remaining, segment))
+                Some(SplitCandidate {
+                    index: segment.index,
+                    cursor: segment.cursor,
+                    reserved_end: segment.reserved_end,
+                    end: segment.end?,
+                    speed_bps: segment.speed,
+                })
             })
-            .max_by_key(|(remaining, segment)| (*remaining, std::cmp::Reverse(segment.index)));
-        let Some((remaining, donor)) = donor else {
+            .collect();
+        let all_active_speeds: Vec<u64> = job
+            .segments
+            .values()
+            .filter(|segment| segment.state == SegmentState::Active)
+            .map(|segment| segment.speed)
+            .collect();
+        let Some(decision) = select_speed_weighted_split(&candidates, &all_active_speeds, None)
+        else {
             return Ok(None);
         };
+        let donor = &job.segments[&decision.donor_index];
         let mut lower = donor.clone();
-        let split_point = lower.cursor + remaining / 2;
+        let split_point = decision.split_point;
         debug_assert!(lower.reserved_end <= split_point);
         let old_end = lower.end.replace(split_point);
         let (next_index, merge) = free_index(&job.segments)?;
@@ -1688,6 +1894,7 @@ impl Run<'_> {
         let (db, job) = state.job_mut(self.id)?;
         let mut complete = job.segments[&index].clone();
         debug_assert!(complete.end.is_none_or(|end| end == complete.cursor));
+        let stealing_speed = (complete.speed > 0).then_some(complete.speed);
         complete.end = Some(complete.cursor);
         complete.state = SegmentState::Completed;
         complete.speed = 0;
@@ -1715,32 +1922,44 @@ impl Run<'_> {
             return Ok((Some(next_index), false));
         }
 
-        let donor = (ranges && can_continue)
+        let decision = (ranges && can_continue)
             .then(|| {
-                job.segments
+                let candidates: Vec<SplitCandidate> = job
+                    .segments
                     .values()
                     .filter(|segment| {
                         segment.index != index && segment.state == SegmentState::Active
                     })
                     .filter_map(|segment| {
-                        let remaining = segment.end? - segment.cursor;
-                        (remaining >= SPLIT_THRESHOLD).then_some((remaining, segment))
+                        Some(SplitCandidate {
+                            index: segment.index,
+                            cursor: segment.cursor,
+                            reserved_end: segment.reserved_end,
+                            end: segment.end?,
+                            speed_bps: segment.speed,
+                        })
                     })
-                    .max_by_key(|(remaining, segment)| {
-                        (*remaining, std::cmp::Reverse(segment.index))
+                    .collect();
+                let all_active_speeds: Vec<u64> = job
+                    .segments
+                    .values()
+                    .filter(|segment| {
+                        segment.index != index && segment.state == SegmentState::Active
                     })
+                    .map(|segment| segment.speed)
+                    .collect();
+                select_speed_weighted_split(&candidates, &all_active_speeds, stealing_speed)
             })
             .flatten();
-        let Some((remaining, donor)) = donor else {
+        let Some(decision) = decision else {
             db.edit_segments(self.id, &[&complete], None)?;
             job.segments.insert(index, complete);
             return Ok((None, retire));
         };
 
-        let mut lower = donor.clone();
-        let split_point = lower.cursor + remaining / 2;
-        // A donor may have an in-flight write. Even at the minimum split size,
-        // half the remaining bytes exceed the largest write reservation.
+        let mut lower = job.segments[&decision.donor_index].clone();
+        let split_point = decision.split_point;
+        // Split clamping guarantees the existing worker retains its write reservation.
         debug_assert!(lower.reserved_end <= split_point);
         let old_end = lower.end.replace(split_point);
         let (next_index, merge) = free_index(&job.segments)?;

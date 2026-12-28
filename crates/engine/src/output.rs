@@ -60,6 +60,157 @@ pub(crate) fn available_disk_space(_path: &Path) -> std::io::Result<u64> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskReservation {
+    pub volume_key: String,
+    pub remaining_bytes: u64,
+}
+
+/// Return a normalized storage volume / mount root key for `path` so downloads
+/// targeting the same underlying filesystem share a disk-space reservation pool.
+pub fn storage_volume_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(volume) = windows_volume_path_name(path) {
+            return normalize_windows_volume_key(&volume);
+        }
+        windows_prefix_volume_key(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ancestor in path.ancestors() {
+            if let Ok(meta) = fs::metadata(ancestor) {
+                return format!("dev:{}", meta.dev());
+            }
+        }
+        "/".to_owned()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        "default".to_owned()
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume_path_name(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let wide: Vec<u16> = ancestor
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buffer = vec![0_u16; wide.len().max(260) + 16];
+        // Both buffers are valid for the duration of the call; buffer length is passed in UTF-16 code units.
+        let ok =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if ok != 0 {
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            if len > 0 {
+                return Some(
+                    std::ffi::OsString::from_wide(&buffer[..len])
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn normalize_windows_volume_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let mut normalized = stripped.replace('/', r"\").to_ascii_lowercase();
+    if !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    normalized
+}
+
+#[cfg(windows)]
+fn windows_prefix_volume_key(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        let key = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                format!("{}:\\", (drive as char).to_ascii_lowercase())
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                format!(
+                    "\\\\{}\\{}\\",
+                    server.to_string_lossy().to_ascii_lowercase(),
+                    share.to_string_lossy().to_ascii_lowercase()
+                )
+            }
+            Prefix::DeviceNS(device) => {
+                format!("\\\\.\\{}\\", device.to_string_lossy().to_ascii_lowercase())
+            }
+            Prefix::Verbatim(raw) => normalize_windows_volume_key(&raw.to_string_lossy()),
+        };
+        return key;
+    }
+    normalize_windows_volume_key(&path.to_string_lossy())
+}
+
+/// Compute effective free space on `target_volume_key` after subtracting
+/// `remaining_bytes` reserved by other active/queued downloads on the same volume.
+///
+/// Returns `(available_after_reservations, reserved_on_volume)`.
+pub fn available_space_after_reservations<'a>(
+    volume_free_bytes: u64,
+    target_volume_key: &str,
+    other_reservations: impl IntoIterator<Item = &'a DiskReservation>,
+) -> (u64, u64) {
+    let reserved = other_reservations
+        .into_iter()
+        .filter(|entry| entry.volume_key.eq_ignore_ascii_case(target_volume_key))
+        .fold(0_u64, |acc, entry| {
+            acc.saturating_add(entry.remaining_bytes)
+        });
+    (volume_free_bytes.saturating_sub(reserved), reserved)
+}
+
+/// Validate that `needed_bytes` fits into the remaining free space on `target_volume_key`
+/// after subtracting all other active/queued reservations targeting the same volume.
+pub fn check_disk_space_with_reservations<'a>(
+    volume_free_bytes: u64,
+    target_volume_key: &str,
+    needed_bytes: u64,
+    other_reservations: impl IntoIterator<Item = &'a DiskReservation>,
+) -> Result<()> {
+    let (available_bytes, reserved_bytes) = available_space_after_reservations(
+        volume_free_bytes,
+        target_volume_key,
+        other_reservations,
+    );
+    if needed_bytes > available_bytes {
+        return Err(EngineError::InsufficientDiskSpace {
+            needed_bytes,
+            available_bytes,
+            reserved_bytes,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -380,4 +531,86 @@ pub(crate) fn mark_of_the_web(path: &Path, host: &str, referrer: Option<&str>) -
 #[cfg(not(windows))]
 pub(crate) fn mark_of_the_web(_path: &Path, _host: &str, _referrer: Option<&str>) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn available_space_subtracts_same_volume_and_ignores_other_volumes() {
+        let reservations = vec![
+            DiskReservation {
+                volume_key: "c:\\".into(),
+                remaining_bytes: 300,
+            },
+            DiskReservation {
+                volume_key: "C:\\".into(),
+                remaining_bytes: 250,
+            },
+            DiskReservation {
+                volume_key: "d:\\".into(),
+                remaining_bytes: 9_000,
+            },
+            DiskReservation {
+                volume_key: "\\\\nas\\media\\".into(),
+                remaining_bytes: 5_000,
+            },
+        ];
+
+        // Same volume ("c:\") subtracts 300 + 250 = 550; other volumes are excluded.
+        assert_eq!(
+            available_space_after_reservations(1_000, "c:\\", &reservations),
+            (450, 550)
+        );
+        // Exact fit succeeds.
+        assert!(check_disk_space_with_reservations(1_000, "c:\\", 450, &reservations).is_ok());
+        // Over-commit fails fast with detailed insufficient-space error.
+        let err = check_disk_space_with_reservations(1_000, "c:\\", 451, &reservations)
+            .expect_err("over-committed disk space must fail");
+        assert!(matches!(
+            err,
+            EngineError::InsufficientDiskSpace {
+                needed_bytes: 451,
+                available_bytes: 450,
+                reserved_bytes: 550,
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("451") && msg.contains("450") && msg.contains("550"));
+
+        // Different volume ("e:\") has zero reservations.
+        assert_eq!(
+            available_space_after_reservations(1_000, "e:\\", &reservations),
+            (1_000, 0)
+        );
+        // Over-reserved volume saturates cleanly at 0 without underflow.
+        assert_eq!(
+            available_space_after_reservations(500, "d:\\", &reservations),
+            (0, 9_000)
+        );
+    }
+
+    #[test]
+    fn storage_volume_key_matches_paths_on_same_volume() {
+        let root = std::env::temp_dir();
+        let a = root.join("slipstream-vol-a");
+        let b = root.join("slipstream-vol-b");
+        assert_eq!(storage_volume_key(&a), storage_volume_key(&b));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                windows_prefix_volume_key(Path::new(r"C:\Downloads\a.bin")),
+                "c:\\"
+            );
+            assert_eq!(
+                windows_prefix_volume_key(Path::new(r"\\?\D:\Media\b.bin")),
+                "d:\\"
+            );
+            assert_ne!(
+                windows_prefix_volume_key(Path::new(r"C:\Downloads")),
+                windows_prefix_volume_key(Path::new(r"D:\Downloads"))
+            );
+        }
+    }
 }

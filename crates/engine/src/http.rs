@@ -1,5 +1,7 @@
 use crate::browserlike::{self, ConnectionModes, HostConnectionMode};
-use crate::hosts::{HostConnection, HostLimits};
+use crate::hosts::{
+    parse_http_date, parse_retry_after, HostBackoffGate, HostConnection, HostLimits,
+};
 use crate::site_rules::SiteRuleMatcher;
 use crate::{EngineError, EngineProxyConfig, Result};
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
@@ -114,21 +116,6 @@ impl Validators {
     }
 }
 
-fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
-    if value.ends_with(" GMT") {
-        return DateTime::parse_from_rfc2822(value)
-            .map(|date| date.to_utc())
-            .or_else(|_| {
-                NaiveDateTime::parse_from_str(value, "%A, %d-%b-%y %H:%M:%S GMT")
-                    .map(|date| date.and_utc())
-            })
-            .ok();
-    }
-    NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y")
-        .ok()
-        .map(|date| date.and_utc())
-}
-
 pub(crate) struct Metadata {
     pub url: Url,
     pub total: Option<u64>,
@@ -176,6 +163,7 @@ pub(crate) struct Http {
     pub(crate) rules: Arc<SiteRuleMatcher>,
     pub(crate) modes: Arc<ConnectionModes>,
     pub(crate) limits: Arc<HostLimits>,
+    pub(crate) backoff: Arc<HostBackoffGate>,
     base: RoutedClients,
     site_clients: Vec<Option<RoutedClients>>,
     pub(crate) allow_loopback: bool,
@@ -608,6 +596,7 @@ impl Http {
             Arc::default(),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -618,6 +607,7 @@ impl Http {
         rules: Arc<SiteRuleMatcher>,
         modes: Arc<ConnectionModes>,
         limits: Arc<HostLimits>,
+        backoff: Arc<HostBackoffGate>,
     ) -> Result<Self> {
         let base = RoutedClients::new(allow_loopback, timeout, &config)?;
         let site_clients = rules
@@ -634,6 +624,7 @@ impl Http {
             rules,
             modes,
             limits,
+            backoff,
             base,
             site_clients,
             allow_loopback,
@@ -682,6 +673,7 @@ impl Http {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("https://"));
         let mut allow_site_credentials = url.origin() == source.credential_scope;
+        let mut downgrade_auth_active = false;
         for hop in 0..=10 {
             if profile.ipv4_only && matches!(url.host(), Some(Host::Ipv6(_))) {
                 return Err(EngineError::InvalidRequest(
@@ -694,6 +686,7 @@ impl Http {
                 .unwrap_or(&self.base);
             let host = url.host_str().unwrap_or_default();
             let rule = rule_index.map(|i| &self.rules.rules[i]);
+            self.backoff.wait_if_busy(host).await;
             let connection = self
                 .limits
                 .acquire(host, rule.and_then(|rule| rule.max_connections()))
@@ -721,14 +714,17 @@ impl Http {
                 }
             }
             let browser_cookie = !profile.strip_cookies
-                && (!secure_chain || url.scheme() == "https")
+                && (!secure_chain || url.scheme() == "https" || downgrade_auth_active)
                 && (hop == 0 || url != source.url)
                 && source.browser_cookies.get(&url).is_some_and(|cookie| {
                     scoped.insert(COOKIE, cookie.clone());
                     true
                 });
             if profile.strip_cookies
-                || secure_chain && url.scheme() == "http" && !source.browser_cookies.is_empty()
+                || (secure_chain
+                    && url.scheme() == "http"
+                    && !downgrade_auth_active
+                    && !source.browser_cookies.is_empty())
             {
                 scoped.remove(COOKIE);
                 scoped.remove("cookie2");
@@ -751,6 +747,18 @@ impl Http {
             let rtt = *first_rtt.get_or_insert_with(|| {
                 u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
             });
+            if matches!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) && !browserlike::is_refusal(&response)
+            {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| parse_retry_after(value, Utc::now()));
+                self.backoff.record_busy(host, retry_after);
+            }
             if !matches!(
                 response.status(),
                 StatusCode::MOVED_PERMANENTLY
@@ -798,17 +806,28 @@ impl Http {
                     headers.remove(CONTENT_TYPE);
                 }
             }
-            if !profile.strip_cookies && url.origin() == next.origin() {
-                if !browser_cookie {
-                    if let Some(cookie) = scoped.get(COOKIE).cloned() {
-                        headers.insert(COOKIE, cookie);
+            let allow_downgrade_auth =
+                allow_site_credentials && self.rules.allows_downgrade_auth(&url, &next);
+            let same_origin = url.origin() == next.origin();
+            if same_origin || allow_downgrade_auth {
+                if !profile.strip_cookies {
+                    if !browser_cookie {
+                        if let Some(cookie) = scoped.get(COOKIE).cloned() {
+                            headers.insert(COOKIE, cookie);
+                        }
                     }
+                    merge_redirect_cookies(&mut headers, response.headers(), &next);
                 }
-                merge_redirect_cookies(&mut headers, response.headers(), &next);
-            } else if url.origin() != next.origin() {
+            } else {
                 allow_site_credentials = false;
             }
-            apply_redirect_header_policy(&mut headers, &url, &next);
+            downgrade_auth_active = allow_downgrade_auth || (downgrade_auth_active && same_origin);
+            apply_redirect_header_policy_with_downgrade(
+                &mut headers,
+                &url,
+                &next,
+                allow_downgrade_auth,
+            );
             secure_chain |= next.scheme() == "https";
             url = next;
         }
@@ -1087,15 +1106,30 @@ pub(crate) fn sanitize_http_url_credentials(raw: &str) -> Option<String> {
 }
 
 fn apply_redirect_header_policy(headers: &mut HeaderMap, previous: &Url, next: &Url) {
+    apply_redirect_header_policy_with_downgrade(headers, previous, next, false);
+}
+
+fn apply_redirect_header_policy_with_downgrade(
+    headers: &mut HeaderMap,
+    previous: &Url,
+    next: &Url,
+    allow_downgrade_auth: bool,
+) {
     if previous.origin() == next.origin() {
         return;
     }
     let mut safe = HeaderMap::new();
     for (name, value) in headers.iter() {
-        if matches!(
+        let keep_safe = matches!(
             name.as_str(),
             "user-agent" | "accept" | "accept-encoding" | "accept-language" | "range" | "if-range"
-        ) {
+        );
+        let keep_downgrade_auth = allow_downgrade_auth
+            && matches!(
+                name.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+            );
+        if keep_safe || keep_downgrade_auth {
             safe.append(name.clone(), value.clone());
         }
     }
@@ -1332,19 +1366,6 @@ pub(crate) fn status_error(response: &Response) -> EngineError {
         sent_cookie: response.extensions().get::<SentCookie>().is_some(),
         host: response.url().host_str().unwrap_or_default().into(),
     }
-}
-
-fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
-    let value = value.trim();
-    let delay = if let Ok(seconds) = value.parse::<u64>() {
-        Duration::from_secs(seconds)
-    } else {
-        parse_http_date(value)?
-            .signed_duration_since(now)
-            .to_std()
-            .unwrap_or_default()
-    };
-    Some(delay.clamp(Duration::from_millis(250), Duration::from_secs(10)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1747,11 +1768,24 @@ mod tests {
         }
         assert_eq!(headers[REFERER], "https://app.example.com:8443/");
 
-        let mut headers = original;
+        let mut headers = original.clone();
         apply_redirect_header_policy(&mut headers, &origin, &downgrade);
         assert_eq!(headers.len(), allowed.len());
         assert!(!headers.contains_key(REFERER));
         assert!(!headers.contains_key("origin"));
+
+        let mut opted_in_headers = original;
+        apply_redirect_header_policy_with_downgrade(
+            &mut opted_in_headers,
+            &origin,
+            &downgrade,
+            true,
+        );
+        assert_eq!(opted_in_headers[AUTHORIZATION], "value");
+        assert_eq!(opted_in_headers[COOKIE], "value");
+        assert_eq!(opted_in_headers[PROXY_AUTHORIZATION], "value");
+        assert!(!opted_in_headers.contains_key(REFERER));
+        assert!(!opted_in_headers.contains_key("x-custom"));
     }
 
     #[test]

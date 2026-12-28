@@ -1,5 +1,6 @@
 pub mod form;
 pub mod gdrive;
+pub mod itchio;
 pub mod mediafire;
 pub mod wetransfer;
 
@@ -33,6 +34,12 @@ pub enum SiteRefusal {
     WeTransferUnavailable,
     #[error("WeTransfer transfer requires a password")]
     WeTransferPasswordRequired,
+    #[error("itch.io download link has expired")]
+    ItchLinkExpired,
+    #[error("itch.io file is invalid or unavailable")]
+    ItchUnavailable,
+    #[error("itch.io download requires sign-in or purchase")]
+    ItchAuthRequired,
 }
 
 pub(crate) struct ResolvedProbe {
@@ -46,6 +53,7 @@ pub(crate) fn known_site(source: &Source) -> bool {
     gdrive::handles(&source.url)
         || mediafire::handles(&source.url)
         || wetransfer::handles(&source.url)
+        || itchio::is_page_or_api(&source.url)
 }
 
 pub(crate) async fn probe(
@@ -77,6 +85,7 @@ async fn resolve(
     let drive = gdrive::handles(&seed.url);
     let mediafire = mediafire::handles(&seed.url);
     let wetransfer = wetransfer::handles(&seed.url);
+    let itchio = itchio::is_page_or_api(&seed.url);
     let mapped = gdrive::download_url(&seed.url);
     let suggested_filename = mapped.as_ref().and_then(|mapped| mapped.filename.clone());
     let mut source = match mapped {
@@ -120,7 +129,8 @@ async fn resolve(
             && (gdrive::handles(page.url())
                 || page.url().host_str() == Some("accounts.google.com"))
             || mediafire && mediafire::is_host(page.url())
-            || wetransfer && wetransfer::is_host(page.url());
+            || wetransfer && wetransfer::is_host(page.url())
+            || itchio && itchio::is_site_host(page.url());
         let (prefix, html) = if is_html(&page) {
             inspect_page(&mut page).await?
         } else {
@@ -136,6 +146,21 @@ async fn resolve(
             metadata = None;
             resolved = true;
             continue;
+        }
+        if itchio && itchio::is_site_host(page.url()) {
+            if let Some(next_source) =
+                itchio::resolve_response(http, &source, &mut page, html.as_deref(), profile, posts)
+                    .await?
+            {
+                if step == MAX_PAGE_ACTIONS {
+                    return Err(EngineError::InvalidResponse("too many download page steps"));
+                }
+                source = next_source;
+                drop(page);
+                metadata = None;
+                resolved = true;
+                continue;
+            }
         }
         let mut action = None;
         if let Some(html) = html.as_deref() {

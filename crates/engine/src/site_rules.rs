@@ -5,7 +5,37 @@ use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, USER_AGENT,
 };
 use slipstream_protocol::{SiteProxyMode, SiteRule};
+use std::collections::HashMap;
 use url::Url;
+
+/// Engine-side site rule configuration extending [`SiteRule`] with opt-in security controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineSiteRule {
+    pub rule: SiteRule,
+    /// Opt-in flag allowing credentials/cookies to be forwarded across a same-host
+    /// `https://` -> `http://` redirect. Defaults to `false` (strict downgrade protection).
+    pub allow_https_to_http_auth: bool,
+}
+
+impl EngineSiteRule {
+    pub fn new(rule: SiteRule) -> Self {
+        Self {
+            rule,
+            allow_https_to_http_auth: false,
+        }
+    }
+
+    pub fn with_allow_https_to_http_auth(mut self, allow: bool) -> Self {
+        self.allow_https_to_http_auth = allow;
+        self
+    }
+}
+
+impl From<SiteRule> for EngineSiteRule {
+    fn from(rule: SiteRule) -> Self {
+        Self::new(rule)
+    }
+}
 
 #[derive(Default)]
 pub struct SiteRuleMatcher {
@@ -17,11 +47,18 @@ pub(crate) struct CompiledRule {
     scheme: Option<String>,
     host: String,
     headers: HeaderMap,
+    allow_https_to_http_auth: bool,
 }
 
 impl SiteRuleMatcher {
     /// Use the most specific matching rule. Equal patterns use configuration order.
     pub fn new(rules: Vec<SiteRule>) -> Result<Self> {
+        Self::new_with_options(rules.into_iter().map(EngineSiteRule::from).collect())
+    }
+
+    /// Compile site rules with explicit engine-level options (such as per-site
+    /// `allow_https_to_http_auth` opt-in).
+    pub fn new_with_options(rules: Vec<EngineSiteRule>) -> Result<Self> {
         let mut rules = rules
             .into_iter()
             .map(CompiledRule::new)
@@ -40,10 +77,51 @@ impl SiteRuleMatcher {
         self.find(url).map(|index| &self.rules[index].rule)
     }
 
+    /// Returns whether the matching rule for `url` explicitly opted into forwarding
+    /// credentials on same-host HTTPS->HTTP downgrade redirects.
+    pub fn allows_https_to_http_auth(&self, url: &Url) -> bool {
+        self.find(url)
+            .is_some_and(|index| self.rules[index].allow_https_to_http_auth)
+    }
+
+    /// Returns `true` only for a same-host `https://` -> `http://` transition where
+    /// the originating site rule explicitly opted into `allow_https_to_http_auth` and
+    /// no more-specific rule on the target URL explicitly disables it.
+    pub fn allows_downgrade_auth(&self, previous: &Url, next: &Url) -> bool {
+        if previous.scheme() != "https" || next.scheme() != "http" {
+            return false;
+        }
+        let (Some(prev_host), Some(next_host)) = (previous.host_str(), next.host_str()) else {
+            return false;
+        };
+        if host_key(prev_host) != host_key(next_host) {
+            return false;
+        }
+        if !self.allows_https_to_http_auth(previous) {
+            return false;
+        }
+        match self.find(next) {
+            Some(index) => self.rules[index].allow_https_to_http_auth,
+            None => true,
+        }
+    }
+
     pub fn scoped_headers(&self, initial: &Url, target: &Url) -> HeaderMap {
+        let allow_credentials =
+            initial.origin() == target.origin() || self.allows_downgrade_auth(initial, target);
         self.find(target)
-            .map(|index| self.rules[index].headers(initial.origin() == target.origin()))
+            .map(|index| self.rules[index].headers(allow_credentials))
             .unwrap_or_default()
+    }
+
+    /// Resolve effective site-rule headers (including `user-agent` and custom headers)
+    /// as a string map for callers such as HLS/DASH media segment fetchers.
+    pub fn headers_for_url(&self, url: &Url, initial_url: Option<&Url>) -> HashMap<String, String> {
+        let map = match initial_url {
+            Some(initial) => self.scoped_headers(initial, url),
+            None => self.scoped_headers(url, url),
+        };
+        header_map_to_hash_map(&map)
     }
 
     pub(crate) fn find(&self, url: &Url) -> Option<usize> {
@@ -57,24 +135,56 @@ impl SiteRuleMatcher {
     }
 }
 
-impl CompiledRule {
-    fn new(rule: SiteRule) -> Result<Self> {
-        let pattern = host_key(&rule.pattern);
-        let (scheme, host) = match pattern.split_once("://") {
-            Some((scheme @ ("http" | "https"), host)) => (Some(scheme.to_owned()), host),
-            Some(_) => return Err(invalid_pattern()),
-            None => (None, pattern.as_str()),
+/// Resolve per-site headers (including `user-agent` and custom headers) for `url`
+/// from a list of [`SiteRule`]s. Reusable by desktop and media HLS/DASH segment fetchers.
+///
+/// When `initial_url` is provided and has a different origin from `url`, credential
+/// headers (`cookie`, `cookie2`, `authorization`, `proxy-authorization`) are stripped.
+pub fn site_rule_headers_for_url(
+    rules: &[SiteRule],
+    url: &Url,
+    initial_url: Option<&Url>,
+) -> Result<HashMap<String, String>> {
+    let matcher = SiteRuleMatcher::new(rules.to_vec())?;
+    Ok(matcher.headers_for_url(url, initial_url))
+}
+
+fn header_map_to_hash_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (name, value) in headers {
+        let Ok(val) = value.to_str() else {
+            continue;
         };
-        let valid_host = url::Host::parse(&host.replace('*', "wildcard")).is_ok();
-        if !valid_host
-            || host.len() > 253
-            || host == "*"
-            || host.split('.').any(str::is_empty)
-            || host.contains(['/', '\\', '@', '?', '#', '%'])
-            || (host.contains(':') && !host.starts_with('['))
-        {
-            return Err(invalid_pattern());
-        }
+        let key = name.as_str().to_owned();
+        let separator = if *name == COOKIE { "; " } else { ", " };
+        out.entry(key)
+            .and_modify(|existing| {
+                existing.push_str(separator);
+                existing.push_str(val);
+            })
+            .or_insert_with(|| val.to_owned());
+    }
+    out
+}
+
+impl CompiledRule {
+    fn new(entry: EngineSiteRule) -> Result<Self> {
+        let EngineSiteRule {
+            rule,
+            allow_https_to_http_auth,
+        } = entry;
+        let raw = rule.pattern.trim().trim_end_matches('.');
+        let (scheme, raw_host) = match raw.split_once("://") {
+            Some((scheme, host)) => {
+                let lower = scheme.to_ascii_lowercase();
+                if lower != "http" && lower != "https" {
+                    return Err(invalid_pattern());
+                }
+                (Some(lower), host)
+            }
+            None => (None, raw),
+        };
+        let host = normalize_rule_host(raw_host)?;
         let mut headers = HeaderMap::new();
         for (name, value) in &rule.headers {
             if let Some((name, value)) = parse_request_header(name, value)? {
@@ -91,8 +201,9 @@ impl CompiledRule {
         Ok(Self {
             rule,
             scheme,
-            host: host.to_owned(),
+            host,
             headers,
+            allow_https_to_http_auth,
         })
     }
 
@@ -127,6 +238,51 @@ impl CompiledRule {
             }),
         }
     }
+}
+
+fn normalize_rule_host(raw_host: &str) -> Result<String> {
+    let host = raw_host.trim().trim_end_matches('.');
+    if host.is_empty()
+        || host == "*"
+        || host.split('.').any(str::is_empty)
+        || host.contains(['/', '\\', '@', '?', '#', '%'])
+        || (host.contains(':') && !host.starts_with('['))
+    {
+        return Err(invalid_pattern());
+    }
+
+    let normalized = if !host.contains('*') {
+        url::Host::parse(host)
+            .map_err(|_| invalid_pattern())?
+            .to_string()
+    } else {
+        if host.starts_with('[') {
+            return Err(invalid_pattern());
+        }
+        let mut labels = Vec::new();
+        for label in host.split('.') {
+            if label.contains('*') {
+                // Wildcard labels must be ASCII so punycode matching stays exact.
+                if !label.is_ascii() {
+                    return Err(invalid_pattern());
+                }
+                labels.push(label.to_ascii_lowercase());
+            } else {
+                let parsed = url::Host::parse(label).map_err(|_| invalid_pattern())?;
+                labels.push(parsed.to_string());
+            }
+        }
+        let joined = labels.join(".");
+        if url::Host::parse(&joined.replace('*', "wildcard")).is_err() {
+            return Err(invalid_pattern());
+        }
+        joined
+    };
+
+    if normalized.len() > 253 {
+        return Err(invalid_pattern());
+    }
+    Ok(normalized)
 }
 
 fn invalid_pattern() -> EngineError {

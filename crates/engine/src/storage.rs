@@ -58,6 +58,8 @@ pub(crate) struct Record {
     pub queue_id: String,
     #[serde(default)]
     pub queue_paused: bool,
+    #[serde(default)]
+    pub manually_paused: bool,
     pub error: Option<String>,
     pub sha256_verified: Option<bool>,
     pub commit_digest: Option<String>,
@@ -85,6 +87,7 @@ impl Record {
         self.status = status;
         if status != TransferStatus::Paused {
             self.queue_paused = false;
+            self.manually_paused = false;
         }
         self.updated_at = Utc::now();
         self.error = None;

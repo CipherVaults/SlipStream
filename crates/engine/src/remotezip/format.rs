@@ -315,11 +315,16 @@ fn extended_size(legacy: u32, extra: &mut &[u8]) -> Result<u64> {
     Ok(value)
 }
 
-fn decode_name(bytes: &[u8], flags: u16) -> Result<String> {
+pub(super) fn decode_name(bytes: &[u8], flags: u16) -> Result<String> {
     if flags & (1 << 11) != 0 {
         return String::from_utf8(bytes.to_vec()).map_err(|_| invalid());
     }
-    const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
+    // Many archivers emit UTF-8 filenames without setting general-purpose bit 11;
+    // prefer valid UTF-8 before falling back to legacy CP437 decoding.
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return Ok(utf8.to_owned());
+    }
+    const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{00a0}";
     let high: Vec<_> = CP437.chars().collect();
     Ok(bytes
         .iter()

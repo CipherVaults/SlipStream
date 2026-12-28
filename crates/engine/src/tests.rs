@@ -3565,3 +3565,675 @@ async fn v42_canceled_paused_transfer_does_not_suppress_future_post_queue_action
     assert_eq!(drained_action, PostQueueAction::Sleep);
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn v42_disk_space_reservation_fails_fast_on_add_and_resume() {
+    let data = payload(64 * KIB, 101);
+    let source = Arc::clone(&data);
+    let server = Server::new(move |req| Reply::resource(req, &source, "\"disk-res\"")).await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+
+    // Active/queued reservation check: huge expected size fails fast on add_http_download.
+    let mut huge = request(server.url("/huge.bin"), Some("huge.bin"), 1);
+    huge.expected_size_bytes = Some(u64::MAX / 2);
+    let err = engine
+        .add_http_download(huge)
+        .await
+        .expect_err("huge download should fail fast on insufficient disk space");
+    assert!(matches!(err, EngineError::InsufficientDiskSpace { .. }));
+
+    // Adding start_paused succeeds (no immediate commitment), but resume_transfer fails fast!
+    let mut paused_huge = request(server.url("/paused-huge.bin"), Some("paused-huge.bin"), 1);
+    paused_huge.expected_size_bytes = Some(u64::MAX / 2);
+    paused_huge.start_paused = true;
+    let paused_id = engine.add_http_download(paused_huge).await.unwrap();
+    // Paused transfers do NOT count toward active volume reservations.
+    assert_eq!(
+        engine.reserved_bytes_on_volume(&dir.config().default_download_dir),
+        0
+    );
+    let resume_err = engine
+        .resume_transfer(&paused_id)
+        .await
+        .expect_err("resuming huge download should fail fast");
+    assert!(matches!(
+        resume_err,
+        EngineError::InsufficientDiskSpace { .. }
+    ));
+    assert_eq!(
+        engine.snapshot(&paused_id).unwrap().status,
+        TransferStatus::Paused
+    );
+
+    // Pause scheduling to inspect aggregate reservations across multiple queued transfers on same volume.
+    engine.set_scheduling_paused(true);
+    let mut q1 = request(server.url("/q1.bin"), Some("q1.bin"), 1);
+    q1.expected_size_bytes = Some(100 * KIB as u64);
+    let mut q2 = request(server.url("/q2.bin"), Some("q2.bin"), 1);
+    q2.expected_size_bytes = Some(250 * KIB as u64);
+    let _id1 = engine.add_http_download(q1).await.unwrap();
+    let _id2 = engine.add_http_download(q2).await.unwrap();
+    assert_eq!(
+        engine.reserved_bytes_on_volume(&dir.config().default_download_dir),
+        350 * KIB as u64
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn v42_speed_weighted_tail_segment_splitting_selects_longest_eta_and_splits_proportionally() {
+    use crate::{select_speed_weighted_split, SplitCandidate};
+
+    let mib = 1024 * 1024_u64;
+    // Segment 0: 4 MiB left @ 100 KiB/s -> ETA ~40.96s (slower, longest ETA!)
+    // Segment 1: 10 MiB left @ 2 MiB/s -> ETA ~5.0s (more bytes, but much shorter ETA!)
+    let candidates = vec![
+        SplitCandidate {
+            index: 0,
+            cursor: 0,
+            reserved_end: 0,
+            end: 4 * mib,
+            speed_bps: 100 * 1024,
+        },
+        SplitCandidate {
+            index: 1,
+            cursor: 0,
+            reserved_end: 0,
+            end: 10 * mib,
+            speed_bps: 2 * mib,
+        },
+    ];
+    // Idle worker was running at 900 KiB/s -> should steal from Segment 0 (longest ETA)
+    // and split proportionally 100 : 900 => existing keeps 10% (409.6 KiB), stealer takes 90%.
+    let decision =
+        select_speed_weighted_split(&candidates, &[100 * 1024, 2 * mib], Some(900 * 1024))
+            .expect("split decision");
+    assert_eq!(decision.donor_index, 0);
+    let expected = (4 * mib * 100) / 1000;
+    assert_eq!(decision.split_point, expected);
+
+    // Unmeasured donor uses average active speed as default:
+    // Segment 0: 2 MiB left, unmeasured (0) -> default = avg(2 MiB/s) = 2 MiB/s -> ETA 1s.
+    // Segment 1: 4 MiB left, unmeasured (0) -> default = 2 MiB/s -> ETA 2s (selected!).
+    // With stealing speed unmeasured (None), splits 50/50.
+    let unmeasured = vec![
+        SplitCandidate {
+            index: 0,
+            cursor: 0,
+            reserved_end: 0,
+            end: 2 * mib,
+            speed_bps: 0,
+        },
+        SplitCandidate {
+            index: 1,
+            cursor: 0,
+            reserved_end: 0,
+            end: 4 * mib,
+            speed_bps: 0,
+        },
+    ];
+    let decision = select_speed_weighted_split(&unmeasured, &[2 * mib], None).unwrap();
+    assert_eq!(decision.donor_index, 1);
+    assert_eq!(decision.split_point, 2 * mib);
+
+    // Extreme speed ratio clamping: existing 1 B/s vs stealing 100 MiB/s must still respect
+    // in-flight write reservation (`reserved_end`) and keep >= WRITE_SIZE for both halves.
+    let clamped = vec![SplitCandidate {
+        index: 3,
+        cursor: 1024,
+        reserved_end: 1024 + 16 * 1024,
+        end: 1024 + mib,
+        speed_bps: 1,
+    }];
+    let decision = select_speed_weighted_split(&clamped, &[1], Some(100 * mib)).unwrap();
+    assert_eq!(decision.donor_index, 3);
+    assert!(decision.split_point >= 1024 + 16 * 1024);
+    assert!(decision.split_point <= 1024 + mib - 16 * 1024);
+}
+
+#[tokio::test]
+async fn v42_shared_429_host_backoff_pauses_sibling_transfers() {
+    let data = payload(64 * KIB, 102);
+    let source = Arc::clone(&data);
+    let busy_fired = Arc::new(AtomicUsize::new(0));
+    let busy_at = Arc::new(Mutex::new(None::<Instant>));
+    let sibling_at = Arc::new(Mutex::new(None::<Instant>));
+
+    let fired_flag = Arc::clone(&busy_fired);
+    let busy_ts = Arc::clone(&busy_at);
+    let sibling_ts = Arc::clone(&sibling_at);
+    let server = Server::new(move |req| {
+        if req.path == "/first.bin" && fired_flag.fetch_add(1, Ordering::SeqCst) == 0 {
+            *busy_ts.lock().unwrap() = Some(Instant::now());
+            let mut reply = Reply::empty("429 Too Many Requests");
+            reply.headers.push(("Retry-After", "1".into()));
+            return reply;
+        }
+        if req.path == "/sibling.bin" {
+            let mut slot = sibling_ts.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(Instant::now());
+            }
+        }
+        Reply::resource(req, &source, "\"shared-429\"")
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let first = engine
+        .add_http_download(request(server.url("/first.bin"), Some("first.bin"), 1))
+        .await
+        .unwrap();
+
+    // Wait until the 429 response has been observed by the server and recorded in the shared gate.
+    timeout(WAIT, async {
+        while busy_at.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !engine.host_backoff_gate().is_busy("127.0.0.1") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Launch a sibling transfer targeting the same host while the shared cooldown is active.
+    let sibling = engine
+        .add_http_download(request(server.url("/sibling.bin"), Some("sibling.bin"), 1))
+        .await
+        .unwrap();
+
+    completed(&engine, &first).await;
+    completed(&engine, &sibling).await;
+
+    let t_busy = busy_at.lock().unwrap().unwrap();
+    let t_sibling = sibling_at.lock().unwrap().unwrap();
+    assert!(
+        t_sibling.saturating_duration_since(t_busy) >= Duration::from_millis(900),
+        "sibling transfer should wait for shared host 429 cooldown instead of hammering"
+    );
+    dir.assert_output("first.bin", &data).await;
+    dir.assert_output("sibling.bin", &data).await;
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn v42_site_rules_idn_punycode_headers_helper_and_https_to_http_auth_opt_in() {
+    use crate::{site_rule_headers_for_url, EngineSiteRule, SiteRule, SiteRuleMatcher};
+
+    // 1. IDN punycode matching both ways (Unicode rule <-> punycode URL, punycode rule <-> Unicode URL, wildcard IDN).
+    let unicode_rule = SiteRule {
+        pattern: "bücher.de".into(),
+        user_agent: Some("SlipStream-IDN/1.0".into()),
+        headers: vec![
+            ("X-Custom".into(), "idn-ok".into()),
+            ("Cookie".into(), "sid=secret".into()),
+        ],
+        ..SiteRule::default()
+    };
+    let wildcard_idn = SiteRule {
+        pattern: "*.bücher.de".into(),
+        headers: vec![("X-Cdn".into(), "hls-seg".into())],
+        ..SiteRule::default()
+    };
+    let punycode_rule = SiteRule {
+        pattern: "xn--mnchen-3ya.de".into(),
+        headers: vec![("X-City".into(), "munich".into())],
+        ..SiteRule::default()
+    };
+
+    let matcher = SiteRuleMatcher::new(vec![
+        unicode_rule.clone(),
+        wildcard_idn.clone(),
+        punycode_rule.clone(),
+    ])
+    .unwrap();
+    let puny_url = Url::parse("https://xn--bcher-kva.de/video/master.m3u8").unwrap();
+    let unicode_url = Url::parse("https://bücher.de/video/master.m3u8").unwrap();
+    let sub_url = Url::parse("https://cdn.xn--bcher-kva.de/seg01.ts").unwrap();
+    let munich_url = Url::parse("https://münchen.de/file.bin").unwrap();
+
+    assert_eq!(
+        matcher.matching_rule(&puny_url).map(|r| r.pattern.as_str()),
+        Some("bücher.de")
+    );
+    assert_eq!(
+        matcher
+            .matching_rule(&unicode_url)
+            .map(|r| r.pattern.as_str()),
+        Some("bücher.de")
+    );
+    assert_eq!(
+        matcher.matching_rule(&sub_url).map(|r| r.pattern.as_str()),
+        Some("*.bücher.de")
+    );
+    assert_eq!(
+        matcher
+            .matching_rule(&munich_url)
+            .map(|r| r.pattern.as_str()),
+        Some("xn--mnchen-3ya.de")
+    );
+
+    // 2. Reusable site_rule_headers_for_url helper for desktop/media HLS/DASH segment requests.
+    let rules = vec![unicode_rule.clone(), wildcard_idn];
+    let same_origin_headers = site_rule_headers_for_url(&rules, &puny_url, None).unwrap();
+    assert_eq!(
+        same_origin_headers.get("user-agent").map(String::as_str),
+        Some("SlipStream-IDN/1.0")
+    );
+    assert_eq!(
+        same_origin_headers.get("x-custom").map(String::as_str),
+        Some("idn-ok")
+    );
+    assert_eq!(
+        same_origin_headers.get("cookie").map(String::as_str),
+        Some("sid=secret")
+    );
+
+    let cross_origin_headers =
+        site_rule_headers_for_url(&rules, &puny_url, Some(&sub_url)).unwrap();
+    assert!(!cross_origin_headers.contains_key("cookie"));
+    assert_eq!(
+        cross_origin_headers.get("x-custom").map(String::as_str),
+        Some("idn-ok")
+    );
+    let seg_headers = site_rule_headers_for_url(&rules, &sub_url, Some(&puny_url)).unwrap();
+    assert_eq!(
+        seg_headers.get("x-cdn").map(String::as_str),
+        Some("hls-seg")
+    );
+
+    // 3. Per-site allow_https_to_http_auth opt-in (default false -> strict protection).
+    let auth_rule = SiteRule {
+        pattern: "files.example.org".into(),
+        headers: vec![
+            ("Authorization".into(), "Bearer tok123".into()),
+            ("Cookie".into(), "auth=1".into()),
+            ("X-Public".into(), "yes".into()),
+        ],
+        ..SiteRule::default()
+    };
+    let https_u = Url::parse("https://files.example.org/start").unwrap();
+    let http_same_host = Url::parse("http://files.example.org/final").unwrap();
+    let http_other_host = Url::parse("http://mirror.example.org/final").unwrap();
+
+    // Default (opt-in false): strips Authorization & Cookie on HTTPS -> HTTP downgrade.
+    let strict_matcher = SiteRuleMatcher::new(vec![auth_rule.clone()]).unwrap();
+    assert!(!strict_matcher.allows_https_to_http_auth(&https_u));
+    let strict_downgrade = strict_matcher.scoped_headers(&https_u, &http_same_host);
+    assert!(!strict_downgrade.contains_key("authorization"));
+    assert!(!strict_downgrade.contains_key("cookie"));
+    assert_eq!(strict_downgrade["x-public"], "yes");
+
+    // Opt-in true: preserves Authorization & Cookie on SAME-HOST HTTPS -> HTTP downgrade,
+    // while still refusing cross-host downgrade.
+    let opted_in = SiteRuleMatcher::new_with_options(vec![
+        EngineSiteRule::new(auth_rule).with_allow_https_to_http_auth(true)
+    ])
+    .unwrap();
+    assert!(opted_in.allows_https_to_http_auth(&https_u));
+    assert!(opted_in.allows_downgrade_auth(&https_u, &http_same_host));
+    assert!(!opted_in.allows_downgrade_auth(&https_u, &http_other_host));
+    let allowed = opted_in.scoped_headers(&https_u, &http_same_host);
+    assert_eq!(allowed["authorization"], "Bearer tok123");
+    assert_eq!(allowed["cookie"], "auth=1");
+    assert_eq!(allowed["x-public"], "yes");
+}
+
+#[tokio::test]
+async fn v42_remote_zip_decodes_unflagged_utf8_and_falls_back_to_cp437() {
+    fn build_raw_zip(entries: &[(&[u8], u16, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut central = Vec::new();
+        for &(raw_name, flags, data) in entries {
+            let offset = bytes.len() as u32;
+            let len = data.len() as u32;
+            let crc = crc32fast::hash(data);
+
+            bytes.extend(b"PK\x03\x04");
+            bytes.extend(20_u16.to_le_bytes());
+            bytes.extend(flags.to_le_bytes());
+            bytes.extend(0_u16.to_le_bytes()); // store
+            bytes.extend([0; 4]);
+            bytes.extend(crc.to_le_bytes());
+            bytes.extend(len.to_le_bytes());
+            bytes.extend(len.to_le_bytes());
+            bytes.extend((raw_name.len() as u16).to_le_bytes());
+            bytes.extend(0_u16.to_le_bytes());
+            bytes.extend(raw_name);
+            bytes.extend(data);
+
+            central.extend(b"PK\x01\x02");
+            central.extend([0; 4]);
+            central.extend(flags.to_le_bytes());
+            central.extend(0_u16.to_le_bytes());
+            central.extend([0; 4]);
+            central.extend(crc.to_le_bytes());
+            central.extend(len.to_le_bytes());
+            central.extend(len.to_le_bytes());
+            central.extend((raw_name.len() as u16).to_le_bytes());
+            central.extend(0_u16.to_le_bytes());
+            central.extend([0; 10]);
+            central.extend(offset.to_le_bytes());
+            central.extend(raw_name);
+        }
+        let cd_offset = bytes.len() as u32;
+        let cd_size = central.len() as u32;
+        bytes.extend(&central);
+        bytes.extend(b"PK\x05\x06");
+        bytes.extend([0; 4]);
+        let count = entries.len() as u16;
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(cd_size.to_le_bytes());
+        bytes.extend(cd_offset.to_le_bytes());
+        bytes.extend([0; 2]);
+        bytes
+    }
+
+    // Entry 1: valid UTF-8 filename WITHOUT bit 11 set (flags = 0).
+    // Entry 2: legacy CP437 byte 0x82 ('é') which is NOT valid UTF-8 -> falls back to CP437.
+    // Entry 3: explicit UTF-8 flag (bit 11 = 0x0800) set.
+    let archive = Arc::new(build_raw_zip(&[
+        ("日本語/über.txt".as_bytes(), 0, b"utf8-unflagged"),
+        (b"caf\x82.txt", 0, b"cp437-fallback"),
+        ("flagged/naïve.txt".as_bytes(), 1 << 11, b"utf8-flagged"),
+    ]));
+    let server = Server::new(move |req| Reply::resource(req, &archive, "\"zip-utf8\"")).await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let preview = engine
+        .probe_remote_zip(&server.url("/names.zip"))
+        .await
+        .unwrap();
+    let names: Vec<&str> = preview.entries().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["日本語/über.txt", "café.txt", "flagged/naïve.txt"]
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v42_itchio_resolver_ssrf_checks_and_expired_cdn_auto_refresh() {
+    use crate::sites::{itchio, SiteRefusal};
+
+    // 1. URL classification coverage.
+    assert!(matches!(
+        itchio::classify_url(&Url::parse("https://itch.io/game/download/AbC123_xy").unwrap()),
+        Some(itchio::ItchUrlKind::GameDownloadPage { .. })
+    ));
+    assert!(matches!(
+        itchio::classify_url(
+            &Url::parse("https://indie.itch.io/cool-game/download/tok_98765").unwrap()
+        ),
+        Some(itchio::ItchUrlKind::GameDownloadPage { .. })
+    ));
+    assert!(matches!(
+        itchio::classify_url(&Url::parse("https://indie.itch.io/cool-game/file/4242").unwrap()),
+        Some(itchio::ItchUrlKind::UploadEndpoint { .. })
+    ));
+    assert!(matches!(
+        itchio::classify_url(
+            &Url::parse("https://cdn.itch.zone/upload2/game/11/4242/game.zip?exp=1&sig=old")
+                .unwrap()
+        ),
+        Some(itchio::ItchUrlKind::CdnDownload { upload_id: Some(ref id) }) if id == "4242"
+    ));
+
+    // 2. Strict public-IP SSRF checks on parsed JSON & HTML targets.
+    let base = Url::parse("https://indie.itch.io/cool-game/download/tok_98765").unwrap();
+    for blocked in [
+        r#"{"url":"http://127.0.0.1/secret"}"#,
+        r#"{"url":"http://169.254.169.254/latest/meta-data"}"#,
+        r#"{"url":"http://10.0.0.1/internal"}"#,
+        r#"{"url":"file:///etc/passwd"}"#,
+    ] {
+        assert!(
+            itchio::parse_download_json(&base, blocked.as_bytes(), false).is_err(),
+            "SSRF payload should be rejected: {blocked}"
+        );
+    }
+    assert_eq!(
+        itchio::parse_download_json(&base, br#"{"errors":["Download key has expired"]}"#, false)
+            .unwrap_err()
+            .to_string(),
+        EngineError::Site(SiteRefusal::ItchLinkExpired).to_string()
+    );
+    assert_eq!(
+        itchio::parse_download_json(
+            &base,
+            br#"{"url":"https://cdn.itch.zone/upload2/game/11/4242/game.zip?sig=fresh"}"#,
+            false
+        )
+        .unwrap()
+        .as_str(),
+        "https://cdn.itch.zone/upload2/game/11/4242/game.zip?sig=fresh"
+    );
+
+    // 3. End-to-end expired CDN auto-refresh via local proxy:
+    //    - Download page serves HTML with csrf_token + data-upload_id=42
+    //    - POST /cool-game/file/42 returns rotating signed cdn.itch.zone URLs (sig=v1, then sig=v2)
+    //    - First CDN URL cuts off after CHUNK and expires with 403 Forbidden
+    //    - Engine automatically re-resolves via download page -> gets sig=v2 -> finishes seamlessly!
+    let data = payload(128 * KIB, 177);
+    let content = Arc::clone(&data);
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::clone(&post_count);
+    let proxy_server = Server::new(move |req| {
+        if req.path.contains("/cool-game/download/tok_98765") {
+            let doc = r#"<html><head><meta name="csrf_token" value="itch-csrf-ok" /></head>
+                <body><a class="button download_btn" data-upload_id="42">Download</a></body></html>"#;
+            let bytes = Arc::new(doc.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        if req.path.contains("/cool-game/file/42") && req.method == "POST" {
+            assert!(String::from_utf8_lossy(&req.body).contains("csrf_token=itch-csrf-ok"));
+            let n = posts.fetch_add(1, Ordering::SeqCst);
+            let sig = if n == 0 { "v1" } else { "v2" };
+            let json = format!(
+                r#"{{"url":"http://cdn.itch.zone/upload2/game/11/42/demo.bin?sig={sig}"}}"#
+            );
+            let bytes = Arc::new(json.into_bytes());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "application/json".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        if req.path.contains("sig=v1") {
+            if req.method == "HEAD" {
+                return Reply::resource(req, &content, "\"itch-demo\"");
+            }
+            if req.range().is_some_and(|r| r.start == 0) {
+                let mut reply = Reply::resource(req, &content, "\"itch-demo\"");
+                reply.cutoff = Some(CHUNK);
+                return reply;
+            }
+            return Reply::empty("403 Forbidden");
+        }
+        if req.path.contains("sig=v2") {
+            return Reply::resource(req, &content, "\"itch-demo\"");
+        }
+        if req.path.contains("sig=already-expired") {
+            return Reply::empty("410 Gone");
+        }
+        Reply::empty("404 Not Found")
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new_with_proxy(
+        dir.config(),
+        EngineProxyConfig::Manual {
+            url: proxy_server.url.clone(),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let id = engine
+        .add_http_download(request(
+            "http://indie.itch.io/cool-game/download/tok_98765".into(),
+            Some("itch-demo.bin"),
+            1,
+        ))
+        .await
+        .unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("itch-demo.bin", &data).await;
+    assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+    // 4. Starting directly from an already-expired *.itch.zone CDN URL with itch.io referrer
+    //    auto-refreshes on initial probe and downloads cleanly!
+    let mut expired_cdn_req = request(
+        "http://cdn.itch.zone/upload2/game/11/42/demo.bin?sig=already-expired".into(),
+        Some("itch-refreshed-from-cdn.bin"),
+        1,
+    );
+    expired_cdn_req.referrer = Some("http://indie.itch.io/cool-game/download/tok_98765".into());
+    let id2 = engine.add_http_download(expired_cdn_req).await.unwrap();
+    completed(&engine, &id2).await;
+    dir.assert_output("itch-refreshed-from-cdn.bin", &data)
+        .await;
+    assert_eq!(post_count.load(Ordering::SeqCst), 3);
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v42_batch_enqueue_and_queue_resume_preserve_manually_paused_transfers() {
+    let data = payload(128 * KIB, 188);
+    let source = Arc::clone(&data);
+    let (release_a, hold_a) = watch::channel(false);
+    let (release_c, hold_c) = watch::channel(false);
+    let server = Server::new(move |req| {
+        let mut reply = Reply::resource(req, &source, "\"manual-pause\"");
+        if req.path == "/manual-a.bin" && req.method == "GET" {
+            reply.body_gate = Some(hold_a.clone());
+        } else if req.path == "/queue-c.bin" && req.method == "GET" {
+            reply.body_gate = Some(hold_c.clone());
+        }
+        reply
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    engine
+        .set_queue_config(QueueConfig {
+            id: "playlist".into(),
+            max_concurrent_downloads: 2,
+            post_action: PostQueueAction::None,
+            paused: false,
+            speed_limit_bps: None,
+        })
+        .await
+        .unwrap();
+
+    // Transfer A: started then manually paused by the user.
+    let mut req_a = request(server.url("/manual-a.bin"), Some("manual-a.bin"), 1);
+    req_a.queue_id = Some("playlist".into());
+    let id_a = engine.add_http_download(req_a).await.unwrap();
+    wait_for(&engine, &id_a, |s| s.status == TransferStatus::Active).await;
+    engine.pause_transfer(&id_a).await.unwrap();
+    assert_eq!(
+        engine.snapshot(&id_a).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(engine.is_manually_paused(&id_a).unwrap());
+
+    // Transfer B: added explicitly with start_paused = true (manually paused).
+    let mut req_b = request(server.url("/manual-b.bin"), Some("manual-b.bin"), 1);
+    req_b.queue_id = Some("playlist".into());
+    req_b.start_paused = true;
+    let id_b = engine.add_http_download(req_b).await.unwrap();
+    assert!(engine.is_manually_paused(&id_b).unwrap());
+
+    let reqs_before_batch = server.requests().len();
+
+    // Enqueue a new batch into the SAME queue: ONLY the newly added items must start!
+    let save_dir = tokio::fs::canonicalize(&dir.config().default_download_dir)
+        .await
+        .unwrap();
+    let batch_ids = engine
+        .add_http_batch_to_queue(
+            vec![server.url("/batch-1.bin"), server.url("/batch-2.bin")],
+            None,
+            save_dir,
+            1,
+            Some("playlist".into()),
+        )
+        .unwrap();
+    assert_eq!(batch_ids.len(), 2);
+    for id in &batch_ids {
+        completed(&engine, id).await;
+    }
+
+    // Previously manually paused A and B must remain Paused and never contacted during batch run!
+    assert_eq!(
+        engine.snapshot(&id_a).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert_eq!(
+        engine.snapshot(&id_b).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(engine.is_manually_paused(&id_a).unwrap());
+    assert!(engine.is_manually_paused(&id_b).unwrap());
+    assert!(server.requests()[reqs_before_batch..]
+        .iter()
+        .all(|r| r.path != "/manual-a.bin" && r.path != "/manual-b.bin"));
+
+    // Pause and resume the queue while Transfer C is active: C must resume, A and B stay paused!
+    let mut req_c = request(server.url("/queue-c.bin"), Some("queue-c.bin"), 1);
+    req_c.queue_id = Some("playlist".into());
+    let id_c = engine.add_http_download(req_c).await.unwrap();
+    wait_for(&engine, &id_c, |s| s.status == TransferStatus::Active).await;
+    engine.pause_queue("playlist").await.unwrap();
+    assert_eq!(
+        engine.snapshot(&id_c).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(!engine.is_manually_paused(&id_c).unwrap());
+
+    release_c.send_replace(true);
+    engine.resume_queue("playlist").await.unwrap();
+    completed(&engine, &id_c).await;
+    assert_eq!(
+        engine.snapshot(&id_a).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert_eq!(
+        engine.snapshot(&id_b).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(engine.is_manually_paused(&id_a).unwrap());
+    assert!(engine.is_manually_paused(&id_b).unwrap());
+
+    // Explicit start-all / resume_all_in_queue DOES unpause A and B and completes them.
+    release_a.send_replace(true);
+    let resumed = engine.resume_all_in_queue("playlist").await.unwrap();
+    assert_eq!(resumed, 2);
+    completed(&engine, &id_a).await;
+    completed(&engine, &id_b).await;
+
+    engine.shutdown().await.unwrap();
+}
