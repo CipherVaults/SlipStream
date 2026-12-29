@@ -16,6 +16,13 @@ fn log(dir: &Path, line: &str) {
         .unwrap();
 }
 
+fn mp4_fixture(tag: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(12 + tag.len());
+    bytes.extend_from_slice(b"\x00\x00\x00\x0cftypisom");
+    bytes.extend_from_slice(tag);
+    bytes
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let executable = std::env::current_exe().unwrap();
@@ -98,13 +105,13 @@ fn main() {
             let index: u32 = args.windows(2).find(|pair| pair[0] == "--playlist-items").unwrap()[1].parse().unwrap();
             assert!(args.windows(2).any(|pair| pair == ["--add-header", "Origin:https://example.com"]));
             println!("SLIPSTREAM|4|4|4|4000|1|1|1|18");
-            fs::write(format!("media-{index:06}-000001.mp4"), format!("item {index}")).unwrap();
+            fs::write(format!("media-{index:06}-000001.mp4"), mp4_fixture(format!("item {index}").as_bytes())).unwrap();
             return;
         }
         if url.ends_with("list=PL6000") {
             assert!(!args.iter().any(|arg| arg == "--playlist-items"));
-            fs::write("media-000001-000001.mp4", b"first").unwrap();
-            fs::write("media-006000-006000.mp4", b"last").unwrap();
+            fs::write("media-000001-000001.mp4", mp4_fixture(b"first")).unwrap();
+            fs::write("media-006000-006000.mp4", mp4_fixture(b"last")).unwrap();
             return;
         }
         for (ordinal, (index, bytes)) in
@@ -113,9 +120,10 @@ fn main() {
                 .enumerate()
         {
             let ordinal = ordinal + 1;
-            let size = bytes.len();
+            let payload = mp4_fixture(bytes);
+            let size = payload.len();
             println!("SLIPSTREAM|{size}|{size}|NA|4000|1|{ordinal}|4|18");
-            std::fs::write(format!("media-{index:06}-{ordinal:06}.mp4"), bytes).unwrap();
+            std::fs::write(format!("media-{index:06}-{ordinal:06}.mp4"), payload).unwrap();
         }
         std::fs::write("media-000001-000001.en.srt", b"subtitle").unwrap();
         std::fs::write("media-000002.en.srt", b"unavailable").unwrap();
@@ -143,10 +151,10 @@ fn main() {
             eprintln!("fixture playlist entry failed");
             std::process::exit(1);
         }
-        fs::write("media-1.mp4", name).unwrap();
+        fs::write("media-1.mp4", mp4_fixture(name.as_bytes())).unwrap();
     } else {
         println!("SLIPSTREAM|2|4|4|4000|1");
         std::thread::sleep(std::time::Duration::from_millis(400));
-        std::fs::write("media-1.mp4", b"test").unwrap();
+        std::fs::write("media-1.mp4", mp4_fixture(b"test")).unwrap();
     }
 }

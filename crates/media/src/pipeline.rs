@@ -1422,9 +1422,10 @@ impl MediaPipeline {
                 "final media output is empty or contains an HTML error page".into(),
             ));
         }
-        if crate::hls::validate_media_container_header(path, &head[..read]).is_ok() {
-            return Ok(());
-        }
+        let header_err = match crate::hls::validate_media_container_header(path, &head[..read]) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
         if let Some(ffprobe) = self.tools.ffprobe() {
             let mut cmd = command(&ffprobe.path, "ffprobe");
             cmd.args([
@@ -1457,7 +1458,7 @@ impl MediaPipeline {
                 path.display()
             )));
         }
-        Ok(())
+        Err(header_err)
     }
 
     async fn detects_demuxer(&self, input: &Path, whitelist: &'static str, name: &str) -> bool {

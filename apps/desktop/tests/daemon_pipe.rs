@@ -51,6 +51,14 @@ use windows_sys::Win32::{
 };
 
 const TEST_HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const TEST_MP4_HASH: &str = "ca664f1d832ef8db76497bc6ddce069009e146147a98a6cf495262d0102d43cb";
+
+fn mp4_fixture(tag: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(12 + tag.len());
+    bytes.extend_from_slice(b"\x00\x00\x00\x0cftypisom");
+    bytes.extend_from_slice(tag);
+    bytes
+}
 
 struct TempDir(PathBuf);
 
@@ -1434,9 +1442,12 @@ async fn pipe_routes_transfers_and_reopens_a_hibernated_window() {
     assert!(!media_snap.resumable);
     assert!(media_snap.format_tags.contains(&"18".to_owned()));
     assert!(state.pause_transfer(&media).await.is_err());
-    assert_eq!(fs::read(downloads.join("video.mp4")).unwrap(), b"test");
+    assert_eq!(
+        fs::read(downloads.join("video.mp4")).unwrap(),
+        mp4_fixture(b"test")
+    );
     assert!(state
-        .verify_transfer_checksum(&media, TEST_HASH)
+        .verify_transfer_checksum(&media, TEST_MP4_HASH)
         .await
         .unwrap());
 
@@ -2037,12 +2048,13 @@ async fn media_playlist_publishes_successful_items_with_original_indices_and_mot
         Some("2 of 4 videos downloaded (2 skipped). Requested subtitles were unavailable for 1 downloaded video.")
     );
     assert!(done.error_message.is_none());
-    assert_eq!(done.downloaded_bytes, 11);
-    assert_eq!(done.total_bytes, Some(11));
+    let expected_total = (mp4_fixture(b"first").len() + mp4_fixture(b"fourth").len()) as u64;
+    assert_eq!(done.downloaded_bytes, expected_total);
+    assert_eq!(done.total_bytes, Some(expected_total));
     let downloads = downloads.join("Fixture playlist");
     for (name, payload) in [
-        ("Fixture playlist-000001.mp4", &b"first"[..]),
-        ("Fixture playlist-000004.mp4", &b"fourth"[..]),
+        ("Fixture playlist-000001.mp4", mp4_fixture(b"first")),
+        ("Fixture playlist-000004.mp4", mp4_fixture(b"fourth")),
     ] {
         assert_eq!(fs::read(downloads.join(name)).unwrap(), payload);
         assert_eq!(
@@ -2115,7 +2127,7 @@ async fn media_probes_coalesce_across_the_pipe_and_reuse_toolchain_and_download_
     wait_for(&state, &id, TransferStatus::Completed).await;
     assert_eq!(
         fs::read(downloads.join("Fixture video.mp4")).unwrap(),
-        b"test"
+        mp4_fixture(b"test")
     );
     assert_eq!(
         media_tool_log(&temp.0),
@@ -2362,10 +2374,13 @@ async fn selected_playlist_runs_sequentially_with_pause_resume_and_middle_failur
     );
     assert_eq!(
         fs::read(folder.join("02 - One_ video.mp4")).unwrap(),
-        b"one"
+        mp4_fixture(b"one")
     );
     assert!(!folder.join("07 - Two.mp4").exists());
-    assert_eq!(fs::read(folder.join("11 - Three.mp4")).unwrap(), b"three");
+    assert_eq!(
+        fs::read(folder.join("11 - Three.mp4")).unwrap(),
+        mp4_fixture(b"three")
+    );
     assert_eq!(
         log.lines().filter(|line| *line == "yt-dlp version").count(),
         1
@@ -2398,13 +2413,16 @@ async fn probed_playlist_filter_keeps_original_numbers_and_cancel_advances() {
     let done = wait_for(&state, &jobs[1].id, TransferStatus::Completed).await;
     let folder = temp.0.join("Downloads/Linked_ playlist");
     assert_eq!(done.playlist_title.as_deref(), Some("Linked: playlist"));
-    assert_eq!(fs::read(folder.join("11 - Three.mp4")).unwrap(), b"three");
+    assert_eq!(
+        fs::read(folder.join("11 - Three.mp4")).unwrap(),
+        mp4_fixture(b"three")
+    );
     let unpreviewed = wait_for(&state, &jobs[2].id, TransferStatus::Completed).await;
     assert_eq!(unpreviewed.playlist_index, Some(3));
     assert_eq!(unpreviewed.playlist_total, Some(3));
     assert_eq!(
         fs::read(folder.join("12 - Video 12.mp4")).unwrap(),
-        b"item 12"
+        mp4_fixture(b"item 12")
     );
     assert!(!folder.join("02 - One_ video.mp4").exists());
     assert!(!media_tool_log(&temp.0).contains("start two"));
@@ -2463,7 +2481,7 @@ async fn playlist_larger_than_the_preview_downloads_as_one_unrestricted_job() {
     let folder = temp.0.join("Downloads/Full playlist");
     assert_eq!(
         fs::read(folder.join("download-006000.mp4")).unwrap(),
-        b"last"
+        mp4_fixture(b"last")
     );
     state.shutdown().await.unwrap();
 }

@@ -267,7 +267,9 @@ fn slint_ui_v410_bug_regressions_and_v420_versions() {
     assert!(dialogs.contains("(!root.probing || (root.active-tab == 0 && root.force-direct-http))"));
     // Bug #3: Tab 0 media-only blocks gated on !root.is-direct-http
     assert!(dialogs.contains("if root.is-playlist && !root.is-direct-http : DialogField"));
-    assert!(dialogs.contains("if root.has-probe && !root.is-playlist && !root.is-direct-http && root.format-options.length > 0"));
+    assert!(dialogs.contains(
+        "if root.active-tab == 0 && root.has-probe && !root.is-playlist && !root.is-direct-http && root.format-options.length > 0"
+    ));
     assert!(dialogs.contains("if !root.is-direct-http : HorizontalLayout"));
     assert!(dialogs.contains("if root.has-probe && !root.is-direct-http : HorizontalLayout"));
     // Bug #4: opt-auto-close defaults to true
