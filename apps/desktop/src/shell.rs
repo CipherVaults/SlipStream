@@ -1340,16 +1340,13 @@ impl DesktopModels {
         sync_vec_model_by(&self.inspector_segments_model, seg_models, PartialEq::eq);
 
         let is_torrent = t.kind == TransferKind::Torrent;
-        let ratio = peers.map_or_else(
-            || {
-                if t.downloaded_bytes == 0 {
-                    0.0
-                } else {
-                    t.uploaded_bytes as f64 / t.downloaded_bytes as f64
-                }
-            },
-            |p| p.ratio,
-        );
+        let ratio = if let Some(p) = peers {
+            p.ratio
+        } else if t.downloaded_bytes == 0 {
+            0.0
+        } else {
+            t.uploaded_bytes as f64 / t.downloaded_bytes as f64
+        };
         InspectorModel {
             has_selection: true,
             id: t.id.clone().into(),
