@@ -2612,7 +2612,7 @@ export component MainWindow inherits Window {
                                                         value: root.inspector.ratio-text + " • " + root.inspector.pieces-text;
                                                     }
                                                 }
-                                                if !root.inspector.is-torrent && !root.inspector.is-completed : VerticalLayout {
+                                                if !root.inspector.is-torrent && !root.inspector.is-completed && root.inspector.connections-count > 0 : VerticalLayout {
                                                     spacing: 6px;
                                                     HorizontalLayout {
                                                         spacing: 6px;

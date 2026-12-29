@@ -495,11 +495,125 @@ pub fn looks_like_direct_file_url(raw: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "raw.githubusercontent.com"
+            | "gist.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "releases.githubusercontent.com"
+    ) {
+        return true;
+    }
     let lower_path = parsed.path().to_ascii_lowercase();
     const EXTS: &[&str] = &[
-        ".zip", ".7z", ".rar", ".tar", ".gz", ".xz", ".bz2", ".exe", ".msi", ".msix", ".iso",
-        ".img", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".pdf", ".mp4", ".mkv", ".webm", ".bin",
-        ".mov", ".avi", ".m4v", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".flac", ".wav",
+        ".zip",
+        ".7z",
+        ".rar",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".xz",
+        ".txz",
+        ".bz2",
+        ".tbz2",
+        ".zst",
+        ".lz4",
+        ".lzma",
+        ".cab",
+        ".exe",
+        ".msi",
+        ".msix",
+        ".appx",
+        ".iso",
+        ".img",
+        ".dmg",
+        ".pkg",
+        ".deb",
+        ".rpm",
+        ".apk",
+        ".appimage",
+        ".flatpak",
+        ".whl",
+        ".nupkg",
+        ".jar",
+        ".war",
+        ".vhd",
+        ".vhdx",
+        ".vdi",
+        ".vmdk",
+        ".ova",
+        ".qcow2",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".epub",
+        ".mobi",
+        ".md",
+        ".txt",
+        ".json",
+        ".csv",
+        ".tsv",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".log",
+        ".sql",
+        ".db",
+        ".sqlite",
+        ".parquet",
+        ".safetensors",
+        ".gguf",
+        ".onnx",
+        ".pt",
+        ".ckpt",
+        ".wasm",
+        ".ttf",
+        ".otf",
+        ".woff",
+        ".woff2",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".ico",
+        ".tiff",
+        ".avif",
+        ".sh",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".sig",
+        ".asc",
+        ".sha256",
+        ".sha512",
+        ".md5",
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".bin",
+        ".mov",
+        ".avi",
+        ".m4v",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".opus",
+        ".ogg",
+        ".flac",
+        ".wav",
     ];
     EXTS.iter().any(|ext| lower_path.ends_with(ext))
 }
@@ -1430,8 +1544,8 @@ mod tests {
     #[test]
     fn display_path_strips_windows_verbatim_prefixes() {
         assert_eq!(
-            display_path(r"\\?\C:\Users\moham\Downloads"),
-            r"C:\Users\moham\Downloads"
+            display_path(r"\\?\C:\Users\Alex\Downloads"),
+            r"C:\Users\Alex\Downloads"
         );
         assert_eq!(display_path(r"\\?\E:\Games Setup"), r"E:\Games Setup");
         assert_eq!(
@@ -1442,6 +1556,29 @@ mod tests {
         assert_eq!(display_path(r"D:\Media\Videos"), r"D:\Media\Videos");
         assert_eq!(display_path("/home/user/downloads"), "/home/user/downloads");
         assert_eq!(display_path(""), "");
+    }
+
+    #[test]
+    fn looks_like_direct_file_url_covers_raw_hosts_and_common_files_without_catching_video_pages() {
+        assert!(looks_like_direct_file_url(
+            "https://raw.githubusercontent.com/CipherVaults/SlipStream/main/THIRD_PARTY_NOTICES.md"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://example.org/models/weights.gguf"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://cdn.example.org/docs/report.json"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://cdn.example.org/assets/banner.png"
+        ));
+        assert!(!looks_like_direct_file_url(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        ));
+        assert!(!looks_like_direct_file_url(
+            "https://www.youtube.com/playlist?list=PL123456"
+        ));
+        assert!(!looks_like_direct_file_url("https://vimeo.com/123456789"));
     }
 
     #[test]
