@@ -156,7 +156,7 @@ export component AddDownloadOverlay inherits Rectangle {
 
         Rectangle {
             width: Math.min(636px, parent.width - 32px);
-            height: Math.min(680px, parent.height - 24px);
+            height: Math.min(760px, parent.height - 24px);
             border-radius: 16px;
             background: Theme.add-surface;
             border-width: 1px;
@@ -169,8 +169,8 @@ export component AddDownloadOverlay inherits Rectangle {
             TouchArea { }
 
             VerticalLayout {
-                padding-top: 18px; padding-right: 22px; padding-bottom: 18px; padding-left: 22px;
-                spacing: 12px;
+                padding-top: 16px; padding-right: 22px; padding-bottom: 16px; padding-left: 22px;
+                spacing: 10px;
 
                 // Header
                 HorizontalLayout {
@@ -435,7 +435,7 @@ export component AddDownloadOverlay inherits Rectangle {
 
                         if root.active-tab != 4 : VerticalLayout {
                             alignment: start;
-                            spacing: 11px;
+                            spacing: 10px;
 
                         // Probe header summary
                         if root.has-probe : Rectangle {
@@ -707,6 +707,69 @@ export component AddDownloadOverlay inherits Rectangle {
                             }
                         }
 
+                        // Primary Tab 0 format / quality selector right below preview & quick extract
+                        if root.active-tab == 0 && root.has-probe && !root.is-playlist && !root.is-direct-http && root.format-options.length > 0 : VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                vertical-alignment: center;
+                                text: "Video Format";
+                                font-size: Theme.caption-size;
+                                font-weight: 600;
+                                color: Theme.add-muted;
+                            }
+                            ScrollView {
+                                min-height: Math.min(root.format-options.length * 38px - 2px, 226px);
+                                preferred-height: Math.min(root.format-options.length * 38px - 2px, 230px);
+                                max-height: 230px;
+                                content-width: self.visible-width;
+                                content-height: Math.max(self.visible-height, format-list.min-height);
+                                format-list := VerticalLayout {
+                                    padding-right: root.format-options.length > 6 ? 10px : 0px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    for fmt in root.format-options : Rectangle {
+                                        height: 34px;
+                                        border-radius: 8px;
+                                        clip: true;
+                                        background: fmt.selected
+                                            ? Theme.add-accent-soft
+                                            : (f-ta.has-hover ? Theme.add-hover : Theme.add-raised);
+                                        border-width: 1px;
+                                        border-color: fmt.selected ? Theme.add-accent : Theme.add-border;
+
+                                        HorizontalLayout {
+                                            padding-left: 11px;
+                                            padding-right: 11px;
+                                            spacing: 8px;
+                                            Text {
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                text: fmt.title;
+                                                font-size: 12.5px;
+                                                font-weight: Theme.semibold;
+                                                color: Theme.add-text;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                min-width: 0px;
+                                                overflow: elide;
+                                                text: fmt.detail;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.caption-size;
+                                                color: Theme.add-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        f-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.format-selected(fmt.format-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if root.active-tab == 0 && !root.is-torrent-input && (!root.is-direct-http || root.force-direct-http) : CheckBoxRow {
                             porcelain: true;
                             label: "Download as a direct file";
@@ -837,66 +900,6 @@ export component AddDownloadOverlay inherits Rectangle {
                                     options: ["Best available", "2160p (4K)", "1440p", "1080p", "720p", "480p", "360p"];
                                     current-index <=> root.playlist-quality-index;
                                     current-value: self.options[root.playlist-quality-index];
-                                }
-                            }
-
-                            if root.has-probe && !root.is-playlist && !root.is-direct-http && root.format-options.length > 0 : VerticalLayout {
-                                spacing: 5px;
-                                Text {
-                                    vertical-alignment: center;
-                                    text: "Video Format";
-                                    font-size: Theme.caption-size;
-                                    font-weight: 600;
-                                    color: Theme.add-muted;
-                                }
-                                ScrollView {
-                                    height: Math.min(root.format-options.length * 41px - 5px, 200px);
-                                    content-width: self.visible-width;
-                                    content-height: Math.max(self.visible-height, format-list.min-height);
-                                    format-list := VerticalLayout {
-                                        padding-right: root.format-options.length > 5 ? 10px : 0px;
-                                        spacing: 5px;
-                                        alignment: start;
-                                        for fmt in root.format-options : Rectangle {
-                                            height: 36px;
-                                            border-radius: 8px;
-                                            clip: true;
-                                            background: fmt.selected
-                                                ? Theme.add-accent-soft
-                                                : (f-ta.has-hover ? Theme.add-hover : Theme.add-raised);
-                                            border-width: 1px;
-                                            border-color: fmt.selected ? Theme.add-accent : Theme.add-border;
-
-                                            HorizontalLayout {
-                                                padding-left: 11px;
-                                                padding-right: 11px;
-                                                spacing: 8px;
-                                                Text {
-                                                    min-width: 0px;
-                                                    horizontal-stretch: 1;
-                                                    text: fmt.title;
-                                                    font-size: 12.5px;
-                                                    font-weight: Theme.semibold;
-                                                    color: Theme.add-text;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    min-width: 0px;
-                                                    overflow: elide;
-                                                    text: fmt.detail;
-                                                    font-family: Theme.font-mono;
-                                                    font-size: Theme.caption-size;
-                                                    color: Theme.add-muted;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                            f-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.format-selected(fmt.format-id); }
-                                            }
-                                        }
-                                    }
                                 }
                             }
 
@@ -3932,7 +3935,7 @@ export component AboutOverlay inherits Rectangle {
                             alignment: start;
                             spacing: 8px;
                             Text {
-                                text: "SlipStream " + root.version-text;
+                                text: "SlipStream";
                                 font-family: Theme.font-display;
                                 font-size: 17px;
                                 font-weight: Theme.bold;

@@ -22,8 +22,8 @@ use slipstream_desktop_lib::{
 };
 use slipstream_protocol::{
     default_download_categories, default_download_queues, AppSettings, DuplicateMatch,
-    PendingDownloadPreview, SpeedSample, TorrentFileEntry, TorrentPeerEntry, TorrentPeerSummary,
-    TransferStatus,
+    PendingDownloadPreview, SegmentSnapshot, SegmentState, SpeedSample, TelemetryBatch,
+    TorrentFileEntry, TorrentPeerEntry, TorrentPeerSummary, TransferStatus,
 };
 use std::{cell::RefCell, collections::HashSet, fs::File, io::BufWriter, path::Path, rc::Rc};
 
@@ -107,6 +107,27 @@ fn render_to_png(
     Ok(())
 }
 
+const SHOWCASE_DOWNLOAD_DIR: &str = r"C:\Users\Alex\Downloads";
+
+fn sanitize_showcase_path(path: &str) -> String {
+    let mut cleaned = path.replace(r"C:\Users\moham\", r"C:\Users\Alex\");
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim_end_matches(['\\', '/']);
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(r"C:\Users\Alex") {
+            cleaned = cleaned.replace(trimmed, r"C:\Users\Alex");
+        }
+    }
+    cleaned
+}
+
+fn clean_demo_batch() -> TelemetryBatch {
+    let mut batch = demo_telemetry_batch();
+    for transfer in &mut batch.transfers {
+        transfer.save_dir = sanitize_showcase_path(&transfer.save_dir);
+    }
+    batch
+}
+
 fn setup_demo_main(main: &MainWindow, is_light: bool) {
     let theme = main.global::<Theme<'_>>();
     configure_ui_fonts(&theme);
@@ -118,7 +139,7 @@ fn setup_demo_main(main: &MainWindow, is_light: bool) {
     main.set_version_label(slipstream_desktop_lib::desktop_version().into());
     main.set_vpn_kill_switch_active(false);
 
-    let mut batch = demo_telemetry_batch();
+    let mut batch = clean_demo_batch();
     if main.get_compact_table_view() {
         for transfer in batch.transfers.iter_mut().take(3) {
             transfer.category_id = Some("compressed".into());
@@ -157,6 +178,7 @@ fn setup_demo_main(main: &MainWindow, is_light: bool) {
             &categories,
         );
     }
+    main.set_missing_completed_count(0);
     models.update_inspector_files(&demo_torrent_files(), None);
     let peers = demo_peers();
     models.update_inspector_peers(Some(&peers));
@@ -360,11 +382,11 @@ fn render_v42_youtube_add_preview(
     main.set_add_is_playlist(false);
     main.set_add_is_direct_http(false);
     main.set_add_is_torrent_input(false);
-    main.set_add_source_text("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
+    main.set_add_source_text("https://www.youtube.com/watch?v=aqz-KE-bpKQ".into());
     main.set_add_has_probe(true);
-    main.set_add_probe_title("Alpine HDR Cinematography — 4K60 Master Reference".into());
-    main.set_add_probe_meta("youtube · 14:22 · 7 formats · 6 subtitle tracks".into());
-    main.set_add_save_dir("C:\\Users\\Alex\\Downloads\\Video".into());
+    main.set_add_probe_title("Big Buck Bunny 60fps 4K — Blender Open Movie".into());
+    main.set_add_probe_meta("youtube · 10:34 · 6 formats · 6 subtitle tracks".into());
+    main.set_add_save_dir(format!(r"{SHOWCASE_DOWNLOAD_DIR}\Video").into());
     main.set_add_footer_hint("16 HTTP threads".into());
     main.set_add_audio_languages(
         Rc::new(VecModel::from(vec![
@@ -380,45 +402,39 @@ fn render_v42_youtube_add_preview(
     main.set_add_embed_cover(true);
     main.set_add_format_options(ModelRc::from(Rc::new(VecModel::from(vec![
         FormatOptionModel {
-            format_id: "315".into(),
-            title: "2160p60 4K HDR (AV1 + Opus)".into(),
-            detail: "MKV · 1.48 GB · 14,900 kbps".into(),
+            format_id: "compat".into(),
+            title: "Most compatible (H.264 + AAC)".into(),
+            detail: "MP4 · 412 MB · 5,450 kbps".into(),
+            selected: false,
+        },
+        FormatOptionModel {
+            format_id: "401+140".into(),
+            title: "2160p60 · AV1 · MP4".into(),
+            detail: "MP4 · 1.18 GB · 15,600 kbps".into(),
             selected: true,
         },
         FormatOptionModel {
-            format_id: "313".into(),
-            title: "2160p60 4K (VP9 + Opus)".into(),
-            detail: "WebM · 1.41 GB · 14,200 kbps".into(),
+            format_id: "315+251".into(),
+            title: "2160p60 · VP9 · WebM".into(),
+            detail: "WebM · 1.29 GB · 17,100 kbps".into(),
             selected: false,
         },
         FormatOptionModel {
-            format_id: "308".into(),
-            title: "1440p60 QHD (VP9 + Opus)".into(),
-            detail: "WebM · 892 MB · 8,950 kbps".into(),
+            format_id: "308+251".into(),
+            title: "1440p60 · VP9 · WebM".into(),
+            detail: "WebM · 764 MB · 10,120 kbps".into(),
             selected: false,
         },
         FormatOptionModel {
-            format_id: "299".into(),
-            title: "Most compatible · 1080p60 (H.264 + AAC)".into(),
-            detail: "MP4 · 640 MB · 6,400 kbps".into(),
+            format_id: "299+140".into(),
+            title: "1080p60 · H.264 · MP4".into(),
+            detail: "MP4 · 468 MB · 6,190 kbps".into(),
             selected: false,
         },
         FormatOptionModel {
-            format_id: "248".into(),
-            title: "1080p Full HD (VP9 + Opus)".into(),
-            detail: "WebM · 486 MB · 4,880 kbps".into(),
-            selected: false,
-        },
-        FormatOptionModel {
-            format_id: "298".into(),
-            title: "720p60 HD (H.264 + AAC)".into(),
-            detail: "MP4 · 290 MB · 2,840 kbps".into(),
-            selected: false,
-        },
-        FormatOptionModel {
-            format_id: "135".into(),
-            title: "480p SD (H.264 + AAC)".into(),
-            detail: "MP4 · 142 MB · 1,410 kbps".into(),
+            format_id: "298+140".into(),
+            title: "720p60 · H.264 · MP4".into(),
+            detail: "MP4 · 224 MB · 2,960 kbps".into(),
             selected: false,
         },
     ]))));
@@ -665,15 +681,56 @@ fn main() -> Result<(), String> {
         let theme = win.global::<Theme<'_>>();
         configure_ui_fonts(&theme);
         theme.set_is_light(preview_light(false));
-        let demo = demo_telemetry_batch();
+        let demo = clean_demo_batch();
         let models = ProgressModels::default();
         models.attach(&win);
-        let http_transfer = demo
+        let mut active_http = demo
             .transfers
             .iter()
             .find(|t| t.kind == slipstream_protocol::TransferKind::Http)
-            .unwrap_or(&demo.transfers[1]);
-        populate_progress_window(&models, &win, http_transfer, true);
+            .unwrap_or(&demo.transfers[1])
+            .clone();
+        let chunk_size: u64 = 241_131_448;
+        let conn_stats: [(u64, u64); 8] = [
+            (207_618_048, 2_621_440),
+            (182_452_224, 2_411_725),
+            (159_383_552, 2_516_582),
+            (147_849_216, 2_202_010),
+            (144_703_488, 2_411_725),
+            (123_731_968, 2_306_867),
+            (109_051_904, 2_516_582),
+            (98_251_571, 2_306_867),
+        ];
+        let downloaded_total: u64 = conn_stats.iter().map(|(bytes, _)| *bytes).sum();
+        let speed_total: u64 = conn_stats.iter().map(|(_, speed)| *speed).sum();
+        active_http.filename = "SlipStream-SDK-Symbols-v4.2.0.7z".into();
+        active_http.source_url =
+            "https://cdn.example.org/sdk/SlipStream-SDK-Symbols-v4.2.0.7z".into();
+        active_http.status = TransferStatus::Active;
+        active_http.total_bytes = Some(downloaded_total + speed_total * 42);
+        active_http.downloaded_bytes = downloaded_total;
+        active_http.download_speed_bps = speed_total;
+        active_http.eta_seconds = Some(42);
+        active_http.active_connections = 8;
+        active_http.max_connections = 8;
+        active_http.resumable = true;
+        active_http.ui_segments = [
+            1.0, 1.0, 0.92, 0.86, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.41, 0.35, 0.28, 0.22, 0.14,
+            0.06,
+        ];
+        active_http.segments = conn_stats
+            .into_iter()
+            .enumerate()
+            .map(|(i, (downloaded_bytes, speed_bps))| SegmentSnapshot {
+                index: i as u8,
+                start_byte: i as u64 * chunk_size,
+                end_byte: (i as u64 + 1) * chunk_size - 1,
+                downloaded_bytes,
+                speed_bps,
+                state: SegmentState::Active,
+            })
+            .collect();
+        populate_progress_window(&models, &win, &active_http, true);
         let _ = win.show();
         render_to_png(
             &adapter,
@@ -719,7 +776,7 @@ fn main() -> Result<(), String> {
         main.set_add_has_probe(true);
         main.set_add_probe_title("Alpine Stream Engine 4K HDR Showcase".into());
         main.set_add_probe_meta("youtube · 14:22".into());
-        main.set_add_save_dir("C:\\Users\\moham\\Downloads".into());
+        main.set_add_save_dir(SHOWCASE_DOWNLOAD_DIR.into());
         main.set_add_footer_hint("16 HTTP threads".into());
         main.set_add_format_options(ModelRc::from(Rc::new(VecModel::from(vec![
             FormatOptionModel {
@@ -822,10 +879,10 @@ fn main() -> Result<(), String> {
         let adapter = take_adapter()?;
         setup_demo_main(&main, false);
         main.set_settings_open(true);
-        main.set_set_default_download_dir("C:\\Users\\moham\\Downloads".into());
+        main.set_set_default_download_dir(SHOWCASE_DOWNLOAD_DIR.into());
         main.set_set_ytdlp_version("2026.02.21".into());
         main.set_set_ytdlp_path(
-            "C:\\Users\\moham\\AppData\\Local\\SlipStream\\bin\\yt-dlp.exe".into(),
+            "C:\\Users\\Alex\\AppData\\Local\\SlipStream\\bin\\yt-dlp.exe".into(),
         );
         main.set_set_ffmpeg_version("7.1.1".into());
         main.set_set_ffmpeg_path("C:\\Program Files\\SlipStream\\bin\\ffmpeg.exe".into());
@@ -895,7 +952,7 @@ fn main() -> Result<(), String> {
         main.set_set_watch_folders(ModelRc::from(Rc::new(VecModel::from(vec![
             WatchFolderItem {
                 id: "torrents-watch".into(),
-                folder: "C:\\Users\\moham\\Downloads\\TorrentsWatch".into(),
+                folder: format!(r"{SHOWCASE_DOWNLOAD_DIR}\TorrentsWatch").into(),
                 target_save_dir: "".into(),
                 enabled: true,
                 delete_after_add: true,
@@ -919,7 +976,7 @@ fn main() -> Result<(), String> {
     }
 
     let settings = AppSettings {
-        default_download_dir: "C:\\Users\\moham\\Downloads".into(),
+        default_download_dir: SHOWCASE_DOWNLOAD_DIR.into(),
         categories: default_download_categories(),
         ..AppSettings::default()
     };
@@ -937,13 +994,13 @@ fn main() -> Result<(), String> {
             source_domain: "github.com".into(),
             filename: "SlipStream_4.0.0_x64-setup.exe".into(),
             suggested_category_id: "programs".into(),
-            suggested_save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
+            suggested_save_dir: format!(r"{SHOWCASE_DOWNLOAD_DIR}\Programs"),
             expected_size_bytes: Some(24_117_248),
             duplicate: Some(DuplicateMatch {
                 transfer_id: "prev-1".into(),
                 filename: "SlipStream_4.0.0_x64-setup.exe".into(),
                 status: TransferStatus::Completed,
-                save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
+                save_dir: format!(r"{SHOWCASE_DOWNLOAD_DIR}\Programs"),
                 total_bytes: Some(24_117_248),
                 downloaded_bytes: 24_117_248,
             }),
@@ -973,7 +1030,7 @@ fn main() -> Result<(), String> {
             source_domain: "github.com".into(),
             filename: "SlipStream_4.0.0_x64-setup (1).exe".into(),
             suggested_category_id: "programs".into(),
-            suggested_save_dir: "C:\\Users\\moham\\Downloads\\Programs".into(),
+            suggested_save_dir: format!(r"{SHOWCASE_DOWNLOAD_DIR}\Programs"),
             expected_size_bytes: Some(24_117_248),
             duplicate: None,
         };
@@ -996,7 +1053,7 @@ fn main() -> Result<(), String> {
         let theme = win.global::<Theme<'_>>();
         configure_ui_fonts(&theme);
         theme.set_is_light(preview_light(false));
-        let demo = demo_telemetry_batch();
+        let demo = clean_demo_batch();
         let models = ProgressModels::default();
         models.attach(&win);
         populate_progress_window(&models, &win, &demo.transfers[1], true);
@@ -1062,7 +1119,7 @@ fn main() -> Result<(), String> {
         let theme = win.global::<Theme<'_>>();
         configure_ui_fonts(&theme);
         theme.set_is_light(preview_light(false));
-        let demo = demo_telemetry_batch();
+        let demo = clean_demo_batch();
         populate_complete_window(&win, &demo.transfers[3]);
         let _ = win.show();
         render_to_png(&adapter, 460, 256, &out_dir.join("v4_float_complete.png"))?;

@@ -654,6 +654,59 @@ component ResizeGrip inherits TouchArea {
     }
 }
 
+component ToolbarButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <length> icon-size: 13px;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 30px;
+    in property <length> pad-x: 8px;
+    in property <bool> active-highlight: false;
+    callback clicked();
+
+    height: root.btn-height;
+    min-width: row.preferred-width;
+    border-radius: Theme.radius-md;
+    background: root.enabled && ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+    border-width: 1px;
+    border-color: root.active-highlight ? Theme.accent : Theme.border-strong;
+    opacity: !root.enabled ? 0.5 : (ta.pressed ? 0.78 : 1.0);
+    animate background { duration: 120ms; }
+
+    row := HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        spacing: 5px;
+        alignment: center;
+
+        if root.has-icon : Image {
+            source: root.icon;
+            width: root.icon-size;
+            height: root.icon-size;
+            colorize: Theme.text-1;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if root.label != "" : Text {
+            min-width: 0px;
+            overflow: elide;
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            font-weight: 500;
+            color: Theme.text-1;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component MainWindow inherits Window {
     // Theme binding
     in-out property <bool> theme-light: false;
@@ -1713,14 +1766,24 @@ export component MainWindow inherits Window {
                     spacing: 0px;
 
                     top-bar := Rectangle {
-                        property <length> inset: root.width < 1160px ? 10px : 14px;
-                        property <length> gap: root.width < 1160px ? 5px : 7px;
-                        property <bool> two-rows: self.width
-                            < top-navigation.min-width + top-tools.preferred-width
-                                + top-chrome.width + self.inset + 8px + 2 * self.gap;
+                        property <length> inset: root.width < 1140px ? 10px : 12px;
+                        property <length> gap: root.width < 1140px ? 5px : 6px;
+                        property <bool> two-rows: root.width < 1140px
+                            || self.width
+                                < top-navigation.min-width + top-tools.preferred-width
+                                    + top-chrome.width + self.inset + 8px + 2 * self.gap;
 
                         height: self.two-rows ? 86px : 52px;
                         background: Theme.bg-canvas;
+
+                        TouchArea {
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                    root.start-drag();
+                                }
+                            }
+                            double-clicked => { root.toggle-maximize-window(); }
+                        }
 
                         Rectangle {
                             x: 0px;
@@ -1738,15 +1801,16 @@ export component MainWindow inherits Window {
                             spacing: top-bar.gap;
 
                             PrimaryButton {
-                                label: root.width < 1160px ? "Add" : "Add Download";
+                                label: root.width < 1140px ? "Add" : "Add Download";
                                 icon: @image-url("icons/plus.svg");
                                 has-icon: true;
+                                pad-x: 5px;
                                 clicked => { root.open-add-dialog-clicked(); }
                             }
 
                             // Search box
                             Rectangle {
-                                min-width: 92px;
+                                min-width: root.width < 1140px ? 92px : 140px;
                                 preferred-width: 180px;
                                 horizontal-stretch: 1;
                                 height: 30px;
@@ -1799,7 +1863,7 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            GhostButton {
+                            ToolbarButton {
                                 label: root.inspector-collapsed ? "Show Panel" : "Hide Panel";
                                 btn-height: 30px;
                                 pad-x: 8px;
@@ -1812,43 +1876,34 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 height: 30px;
                                 spacing: 2px;
-                                TransferActionButton {
+                                ToolbarButton {
                                     label: "Cards";
+                                    btn-height: 30px;
+                                    pad-x: 7px;
                                     active-highlight: !root.compact-table-view;
                                     clicked => { shortcuts.focus(); root.table-view-changed(false); }
                                 }
-                                TransferActionButton {
+                                ToolbarButton {
                                     label: "Table";
+                                    btn-height: 30px;
+                                    pad-x: 7px;
                                     active-highlight: root.compact-table-view;
                                     clicked => { shortcuts.focus(); root.table-view-changed(true); }
                                 }
                             }
 
-                            GhostButton {
+                            ToolbarButton {
                                 label: "Drop Basket";
                                 btn-height: 30px;
-                                pad-x: 7px;
+                                pad-x: 8px;
                                 active-highlight: root.show-drop-basket;
                                 clicked => { root.toggle-drop-basket(); }
                             }
-                            GhostButton {
+                            ToolbarButton {
                                 label: "Grabber";
                                 btn-height: 30px;
-                                pad-x: 7px;
+                                pad-x: 8px;
                                 clicked => { root.open-grabber-clicked(); }
-                            }
-
-                            // Drag spacer
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                TouchArea {
-                                    pointer-event(event) => {
-                                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                                            root.start-drag();
-                                        }
-                                    }
-                                    double-clicked => { root.toggle-maximize-window(); }
-                                }
                             }
                         }
 
@@ -1871,8 +1926,8 @@ export component MainWindow inherits Window {
                                 tone: root.automation-badge-tone;
                             }
 
-                            GhostButton {
-                                label: root.width < 1180px ? "Snail" : (root.alt-speed-active ? "Snail On" : "Snail");
+                            ToolbarButton {
+                                label: root.width < 1140px ? "Snail" : (root.alt-speed-active ? "Snail On" : "Snail");
                                 icon: @image-url("icons/timer.svg");
                                 has-icon: true;
                                 btn-height: 30px;
@@ -1881,8 +1936,8 @@ export component MainWindow inherits Window {
                                 clicked => { root.toggle-alt-speed-clicked(); }
                             }
 
-                            GhostButton {
-                                label: root.width < 1160px ? "Limit" : root.speed-limit-label;
+                            ToolbarButton {
+                                label: root.width < 1140px ? "Limit" : root.speed-limit-label;
                                 icon: @image-url("icons/gauge.svg");
                                 has-icon: true;
                                 btn-height: 30px;
@@ -1893,17 +1948,17 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            GhostButton {
+                            ToolbarButton {
                                 label: "Stats";
                                 btn-height: 30px;
-                                pad-x: 7px;
+                                pad-x: 8px;
                                 clicked => { root.open-stats-clicked(); }
                             }
 
-                            GhostButton {
+                            ToolbarButton {
                                 label: "Mini";
                                 btn-height: 30px;
-                                pad-x: 7px;
+                                pad-x: 8px;
                                 clicked => { root.toggle-mini-mode-clicked(); }
                             }
 
@@ -1929,10 +1984,10 @@ export component MainWindow inherits Window {
                             y: 11px;
                             height: 30px;
                             spacing: 2px;
-                            padding-left: 6px;
+                            padding-left: 4px;
 
                             Rectangle {
-                                width: 34px;
+                                width: 30px;
                                 height: 30px;
                                 border-radius: 6px;
                                 background: w-min.has-hover ? Theme.bg-hover : transparent;
@@ -1941,7 +1996,7 @@ export component MainWindow inherits Window {
                                     width: 12px;
                                     height: 12px;
                                     colorize: Theme.text-2;
-                                    x: 11px;
+                                    x: 9px;
                                     y: 9px;
                                 }
                                 w-min := TouchArea {
@@ -1951,7 +2006,7 @@ export component MainWindow inherits Window {
                             }
 
                             Rectangle {
-                                width: 34px;
+                                width: 30px;
                                 height: 30px;
                                 border-radius: 6px;
                                 background: w-max.has-hover ? Theme.bg-hover : transparent;
@@ -1960,7 +2015,7 @@ export component MainWindow inherits Window {
                                     width: 11px;
                                     height: 11px;
                                     colorize: Theme.text-2;
-                                    x: 11.5px;
+                                    x: 9.5px;
                                     y: 9.5px;
                                 }
                                 w-max := TouchArea {
@@ -1970,7 +2025,7 @@ export component MainWindow inherits Window {
                             }
 
                             Rectangle {
-                                width: 34px;
+                                width: 30px;
                                 height: 30px;
                                 border-radius: 6px;
                                 background: w-close.has-hover ? Theme.red-hover : transparent;
@@ -1979,7 +2034,7 @@ export component MainWindow inherits Window {
                                     width: 12px;
                                     height: 12px;
                                     colorize: w-close.has-hover ? #FFFFFF : Theme.text-2;
-                                    x: 11px;
+                                    x: 9px;
                                     y: 9px;
                                 }
                                 w-close := TouchArea {
