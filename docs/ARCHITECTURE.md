@@ -6,11 +6,11 @@ SlipStream is a native Windows 10/11 application. Slint renders the desktop inte
 
 | Component | Responsibility |
 | --- | --- |
-| `apps/desktop` | Runs Slint, the Win32 shell and tray integration, and the Tokio daemon. Coordinates transfers, playlists, settings, the DPAPI vault, local services, shutdown, and the signed desktop updater. |
+| `apps/desktop` | Runs Slint, the Win32 shell/tray/`SHOpenFolderAndSelectItems` integration, and the Tokio daemon. Coordinates transfers, playlists, settings, the DPAPI vault, local services, shutdown, and the signed desktop updater. |
 | `crates/protocol` and `packages/ipc-types` | Define Rust wire contracts, validation primitives, and TypeScript mirrors used by the extension. |
-| `crates/engine` | Handles HTTP range downloads, simultaneous multi-mirror striping with head/tail CDN verification, live connection adjustment, site rules and resolvers, resume storage, safe file publication, and remote ZIP preview and extraction. |
-| `crates/media` | Resolves formats and playlists, parses DASH (`.mpd`) manifests natively in Rust, imports validated `cookies.txt` files, downloads eligible HTTP streams directly with sequential head priority for preview readiness, and supervises media helpers, checkpoints, and metered-aware helper updates. |
-| `crates/torrent` | Manages torrents and magnets, per-file/folder priorities, live rename with atomic ownership updates, peer add/ban lists, BEP 19 web seeds, seed-count stop caps, tracker policy, seeding, and telemetry. |
+| `crates/engine` | Handles HTTP range downloads, ETA-weighted tail splitting, shared host 429/503 backoff, aggregate disk-space reservations, simultaneous multi-mirror striping with head/tail CDN verification, live connection adjustment, IDN site rules and resolvers, resume storage, safe file publication, and remote ZIP preview and extraction. |
+| `crates/media` | Resolves formats, playlists, subtitles-only, and thumbnails, parses HLS (`.m3u8`) and DASH (`.mpd`) manifests natively in Rust with segment fault-budget and container validation, imports validated `cookies.txt` files, downloads eligible HTTP streams directly with sequential head priority, and supervises media helpers, checkpoints, self-repairing `ffmpeg`, and metered-aware helper updates. |
+| `crates/torrent` | Manages torrents, raw info-hashes, and magnets, per-file/folder priorities, exclusion globs, event-driven `ReadDirectoryChangesW` watch folders, live rename with atomic ownership updates, peer add/ban lists, BEP 19 web seeds, seed-count stop caps, smoothed telemetry, and cancellable startup. |
 | `crates/services` | Supplies opt-in local control and pairing, Debrid, offline GeoIP, and archive checks. Click'n'Load 2 runs in the desktop daemon. |
 | `extensions/browser` and `crates/native-host` | Connect Chromium and Firefox browser features to the desktop through the per-user native messaging host and named pipes. |
 

@@ -2,38 +2,44 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [4.2.0] - 2026-12-16
+## [4.2.0] - 2026-12-29
 
 ### Added
 
-- **HTTP Engine (`crates/engine`, `crates/protocol`):**
+- **HTTP Engine & Site Rules (`crates/engine`, `crates/protocol`):**
   - Added simultaneous multi-mirror striped downloading with ETag-free head and tail byte-range CDN verification.
   - Added live connection-count adjustment (`1–32`) on active HTTP transfers.
-  - Added an SSRF-safe WeTransfer link resolver and upgraded the MediaFire resolver to use the MediaFire API.
-- **Media & Video (`crates/media`):**
-  - Added a native fast Rust DASH (`.mpd`) manifest reader.
-  - Added validated Netscape `cookies.txt` file import for authenticated media extraction.
-  - Added preview-while-downloading readiness with sequential head priority.
-  - Added Windows metered-connection deferral for automatic background helper updates.
+  - Added aggregate free-disk-space reservation across active and queued downloads sharing a storage volume.
+  - Added ETA-weighted tail-segment splitting and a shared per-host `429`/`503` `Retry-After` backoff gate across sibling workers.
+  - Added IDN punycode domain matching in Per-Site Rules, opt-in same-host `allow_https_to_http_auth`, reusable site-rule header lookup for HLS/DASH streams, UTF-8-first Remote ZIP filename decoding when flag bit 11 is unset, and preserved manually paused transfers when enqueuing new batches or playlists.
+  - Added SSRF-safe **WeTransfer** and **itch.io** expired-link resolvers and upgraded the **MediaFire** resolver to use the MediaFire API.
+- **Media, Video & Subtitles (`crates/media`, `apps/desktop`):**
+  - Added 1-click **Subtitles-only** (single video and batch playlists with pure-Rust YouTube auto-sub SRT/VTT rolling overlap de-duplication) and **Thumbnail-only** downloads alongside the full custom YouTube any-format / any-quality selector.
+  - Added a **Video-in-Playlist** inline prompt (*This video* vs *Whole playlist*, skipping auto-mixes and Watch Later).
+  - Added a native fast Rust DASH (`.mpd`) manifest reader plus HLS/DASH resilience upgrades: bounded 404/410 segment fault budget, `gzip`/`deflate` HLS key decompression, empty/HTML segment retries, trick-play playlist filtering, progress-bounded expired-URL refreshes, container header validation, and automatic cookie-free YouTube reload retry.
+  - Added validated Netscape `cookies.txt` file import, preview-while-downloading readiness with sequential head priority, Windows metered-connection deferral for automatic background helper updates, self-repairing managed `ffmpeg` reinstall on missing/quarantined binary, and stale custom `yt-dlp` CalVer version checks.
 - **BitTorrent (`crates/torrent`, `crates/protocol`):**
-  - Added per-file and per-folder download priorities (`Skip`, `Normal`, `High`, `Maximum`).
-  - Added live file and folder renaming inside running torrents with atomic ownership updates.
-  - Added manual peer management (Add/Ban peers by `IP:port` plus magnet `x.pe` peer hints).
-  - Added a seed-count stop cap (`max_other_seeds`), BEP 19 `url-list` web-seed parsing and verification, and **Save `.torrent` file as**.
-- **Desktop UX & Recovery (`apps/desktop`):**
-  - Changed file deletion to move items to the Windows Recycle Bin by default, with an explicit permanent-delete option.
-  - Added compact always-on-top **Mini Mode** and a persistent **Statistics** dialog backed by SQLite.
-  - Added portable unfinished transfer packages (`.sspart`), full download list backup/restore, and granular settings import.
-  - Added an **Exit when done** 10-second cancelable countdown, `MB/s` ↔ `Mbit/s` speed unit toggle, dimming and cleanup of missing completed files, drag-and-drop `.url` shortcut support, and startup health self-check with network diagnostics.
-- **Browser Extension (`extensions/browser`):**
-  - Added session-scoped **"Pause on this site (until browser closes)"**.
-  - Added a best-quality label on the floating media pill and **Video-only (no audio)** adaptive format entries.
+  - Added raw 40-hex / 32-Base32 info-hash intake, multi-hash magnet acceptance, and explicit-label-only clipboard info-hash detection (never hijacks Git commit SHAs).
+  - Added per-file and per-folder download priorities (`Skip`, `Normal`, `High`, `Maximum`) and ReDoS-safe global excluded filename glob patterns (`*.lnk`, `*.exe`).
+  - Added an event-driven Windows Watch Folder service (`ReadDirectoryChangesW`) with file-copy stability waiting and per-folder save directory, queue, and Keep / `.torrent.added` / Recycle Bin post-add actions.
+  - Added live file and folder renaming inside running torrents with atomic `TorrentOwnershipStore` updates, Add/Ban peers + magnet `x.pe` hints, seed-count stop cap (`max_other_seeds`), BEP 19 `url-list` web-seeds, **Save `.torrent` file as**, rolling byte-level speed smoothing, and clean cancellation while initializing/resolving metadata.
+- **Desktop UX, Win32 Integration & Recovery (`apps/desktop`):**
+  - Changed file deletion to move items to the Windows Recycle Bin by default (strictly honoring `TorrentOwnershipStore` for torrents), with an explicit permanent-delete option.
+  - Upgraded **Open Folder** to reuse existing Windows Explorer windows via Win32 `SHOpenFolderAndSelectItems`.
+  - Added compact always-on-top **Mini Mode**, persistent SQLite **Statistics**, a dedicated **About** overlay (`4.2.0`), remembered floating dialog positions with cascading offsets, optional `No.` and `Seeds` columns, hide-tray-icon toggle, `MB/s` ↔ `Mbit/s` speed unit toggle, 10-second cancelable **Exit when done** countdown, `.sspart` portable unfinished transfer export/import with SQLite segment resume, full download-list backup/restore, granular settings import, missing-file dimming & cleanup (auto-extracted archive aware), drag-and-drop `.url` shortcuts, and startup health diagnostics.
+- **Browser Extension (`extensions/browser`, `packages/ipc-types`):**
+  - Added session-scoped **"Pause on this site (until browser closes)"**, configurable bypass modifier key (`Alt`/`Shift`/`Ctrl`/`Del`) with Shadow DOM support, best-quality pill indicator, **Video-only**, **Subtitles only**, and **Thumbnail** pill actions.
+  - Added inline `WebM`/`FLAC`/`Opus` capture, plain-text and inline SVG selection link extraction, percent-encoded extension matching, grapheme/emoji-safe title truncation, excluded-site clipboard filtering, multi-player per-video pill isolation, and Edge Add-ons store ID support.
+
+### Changed
+
+- **Desktop UI & Typography Polish (`apps/desktop/ui`):** Consolidated the main toolbar into a crisp single row at default `1340px` width, elevated the scrollable YouTube **Video Format** selector front-and-center in **Add Download**, normalized Windows `Segoe UI` font weights (`400`/`500`/`600`/`700`), applied `Consolas` tabular numerals across live speed/size/progress cells, added Light/Dark/Mono-aware graph and shadow tokens, fixed Dark+Monochrome checkbox contrast, added viewport clamping and responsive layouts across dialogs/inspector/action bars, and refreshed all `docs/screenshots/` previews.
 
 ### Fixed
 
 - **Installer & Antivirus Compatibility:** Eliminated runtime PowerShell `Add-Type` / `%TEMP%\*.dll` compilation in installer maintenance and replaced it with native signed Windows CIM/WMI `Win32_Process` lookup, resolving antivirus false positives that blocked setup and uninstall while preserving strict owned-executable and path-safety checks.
-- **Queues:** Fixed stale `incomplete_queues` state suppressing `PostQueueAction` execution when a queue finishes.
-- **Desktop UI:** Allowed submitting direct-HTTP downloads while URL probing is still running, hid media-only options in direct-HTTP mode, and opened the **Download Complete** dialog for completed torrents.
+- **Verification Bug Fixes:** Fixed torrent Recycle Bin removal to enforce `TorrentOwnershipStore` and clean empty SlipStream-created directories, fixed live connection `+`/`-` adjustments to track `max_connections` instead of `active_connections`, fixed missing-file checks for multi-file torrents, multi-file playlists, and auto-extracted archives, fixed `.sspart` import to attach staged bytes directly to SQLite resume progress, fixed download-list backup import to keep Media entries paused, fixed `Escape` closing the Statistics overlay, and unmasked the Mega-Debrid username field.
+- **Queues & Direct HTTP:** Fixed stale `incomplete_queues` state suppressing `PostQueueAction` execution when a queue finishes, allowed submitting direct-HTTP downloads while URL probing is still running, hid media-only options in direct-HTTP mode, and opened the **Download Complete** dialog for completed torrents.
 
 ## [4.1.0] - 2026-12-08
 
