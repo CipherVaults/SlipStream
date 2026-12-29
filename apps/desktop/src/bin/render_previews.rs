@@ -110,12 +110,19 @@ fn render_to_png(
 const SHOWCASE_DOWNLOAD_DIR: &str = r"C:\Users\Alex\Downloads";
 
 fn sanitize_showcase_path(path: &str) -> String {
-    let mut cleaned = path.replace(r"C:\Users\moham\", r"C:\Users\Alex\");
+    let mut cleaned = path.to_owned();
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let trimmed = profile.trim_end_matches(['\\', '/']);
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(r"C:\Users\Alex") {
             cleaned = cleaned.replace(trimmed, r"C:\Users\Alex");
         }
+    }
+    if let Some((_, tail)) = cleaned
+        .strip_prefix(r"C:\Users\")
+        .or_else(|| cleaned.strip_prefix(r"c:\Users\"))
+        .and_then(|rest| rest.split_once('\\'))
+    {
+        cleaned = format!(r"C:\Users\Alex\{tail}");
     }
     cleaned
 }
