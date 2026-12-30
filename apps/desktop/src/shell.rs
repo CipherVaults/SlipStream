@@ -9,10 +9,9 @@ use crate::{
     updater::{self, friendly_updater_error},
     view_model::{
         self, classify_icon_kind, compute_nav_counts, demo_telemetry_batch, display_path,
-        format_bytes, format_duration, format_eta, format_minute_of_day, format_speed,
-        format_speed_with_unit, format_transfer_percent, is_torrent_input,
-        looks_like_direct_file_url, looks_like_http_url, matches_filter,
-        pair_video_with_best_audio, parse_minute_of_day, parse_speed_limit_bps,
+        format_bytes, format_duration, format_eta, format_minute_of_day, format_speed_with_unit,
+        format_transfer_percent, is_torrent_input, looks_like_direct_file_url, looks_like_http_url,
+        matches_filter, pair_video_with_best_audio, parse_minute_of_day, parse_speed_limit_bps,
         parse_speed_limit_slider_mbps, post_action_from_index, post_action_label,
         should_clear_seeded_headers, url_origin, video_format_options, NavFilter,
     },
@@ -31,7 +30,7 @@ use i_slint_backend_winit::{
     EventResult, WinitWindowAccessor,
 };
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use progress_view::connection_detail;
+use progress_view::{connection_detail, populate_progress_window_with_unit};
 pub use progress_view::{populate_complete_window, populate_progress_window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{
@@ -243,7 +242,11 @@ impl UiBridge for NativeUi {
             with_controller(|ctrl| {
                 if ctrl.main.get_grabber_open() {
                     ctrl.refresh_grabber_rows();
-                } else {
+                } else if ctrl
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| !app.grabber_rows().is_empty())
+                {
                     ctrl.show_main_window();
                     ctrl.open_site_grabber();
                 }
@@ -377,7 +380,20 @@ impl ProgressModels {
     }
 
     pub fn update_peers(&self, window: &DownloadProgressWindow, summary: &TorrentPeerSummary) {
-        sync_vec_model_by(&self.peers_model, peer_rows(summary), PartialEq::eq);
+        self.update_peers_with_unit(window, summary, false);
+    }
+
+    pub fn update_peers_with_unit(
+        &self,
+        window: &DownloadProgressWindow,
+        summary: &TorrentPeerSummary,
+        speed_unit_bits: bool,
+    ) {
+        sync_vec_model_by(
+            &self.peers_model,
+            peer_rows(summary, speed_unit_bits),
+            PartialEq::eq,
+        );
         window.set_peers_summary_text(peer_summary_text(summary).into());
     }
 }
@@ -433,9 +449,8 @@ impl TransferDialog {
         cached: Option<TransferStatus>,
         auto_close: bool,
     ) -> bool {
-        self == Self::AutomaticProgress
-            && auto_close
-            && (fresh == TransferStatus::Completed || cached == Some(TransferStatus::Completed))
+        let done = |status| matches!(status, TransferStatus::Completed | TransferStatus::Seeding);
+        self == Self::AutomaticProgress && auto_close && (done(fresh) || cached.is_some_and(done))
     }
 }
 
@@ -613,6 +628,11 @@ struct ControllerState {
     is_light: bool,
     is_mono: bool,
     is_maximized: bool,
+    speed_unit_bits: bool,
+    confirm_cascade_counter: i32,
+    progress_cascade_counter: i32,
+    complete_cascade_counter: i32,
+    position_save_timers: HashMap<&'static str, Timer>,
     last_batch: Option<TelemetryBatch>,
     speed_history: VecDeque<SpeedSample>,
     expanded_playlists: HashSet<String>,
@@ -733,9 +753,18 @@ fn foreground_dialog_at(window: &slint::Window, saved: Option<(i32, i32)>, casca
     window.with_winit_window(|window| window.focus_window());
 }
 
-#[allow(dead_code)]
-fn foreground_dialog(window: &slint::Window, cascade: i32) {
-    foreground_dialog_at(window, None, cascade);
+fn activate_existing_dialog(window: &slint::Window) {
+    apply_native_window_chrome(window);
+    window.with_winit_window(|window| {
+        window.set_minimized(false);
+        window.focus_window();
+    });
+    let hwnd = hwnd_of(window);
+    if win32::bring_dialog_to_front(hwnd) {
+        slint::Timer::single_shot(Duration::from_millis(750), move || {
+            win32::release_dialog_topmost(hwnd);
+        });
+    }
 }
 
 fn drag_slint_window(window: &slint::Window) {
@@ -979,7 +1008,7 @@ fn same_transfer_row(a: &TransferRowModel, b: &TransferRowModel) -> bool {
         && a.seeds_text == b.seeds_text
 }
 
-fn peer_rows(summary: &TorrentPeerSummary) -> Vec<TorrentPeerRowModel> {
+fn peer_rows(summary: &TorrentPeerSummary, speed_unit_bits: bool) -> Vec<TorrentPeerRowModel> {
     summary
         .peers
         .iter()
@@ -992,7 +1021,7 @@ fn peer_rows(summary: &TorrentPeerSummary) -> Vec<TorrentPeerRowModel> {
                 _ => 0,
             },
             downloaded_text: format_bytes(peer.downloaded_bytes).into(),
-            speed_text: format_speed(peer.download_speed_bps).into(),
+            speed_text: format_speed_with_unit(peer.download_speed_bps, speed_unit_bits).into(),
             pieces_text: peer.pieces_downloaded.to_string().into(),
             direction_text: if peer.incoming { "In" } else { "Out" }.into(),
         })
@@ -1008,13 +1037,14 @@ fn peer_summary_text(summary: &TorrentPeerSummary) -> String {
 
 fn wildcard_batch(source: &str) -> Option<Vec<String>> {
     let source = source.trim();
-    if !source.contains('[') || is_torrent_input(source) {
+    if !view_model::looks_like_wildcard_url(source) {
         return None;
     }
-    // The engine accepts [first-last]. An IPv6 host can leave the input unchanged.
-    expand_wildcard_urls(source)
+    let normalized = view_model::normalize_wildcard_pattern(source);
+    // The engine accepts [first-last]. An IPv6 host leaves the input unchanged.
+    expand_wildcard_urls(&normalized)
         .ok()
-        .filter(|urls| urls.first().is_some_and(|url| url != source))
+        .filter(|urls| urls.len() > 1 || urls.first().is_some_and(|url| url != &normalized))
 }
 
 fn should_auto_probe(source: &str) -> bool {
@@ -1101,11 +1131,67 @@ fn transfer_category(transfer: &TransferSnapshot) -> &str {
     transfer.category_id.as_deref().unwrap_or("general")
 }
 
+fn clean_format_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "Mp3_320" => return Some("MP3 320k".into()),
+        "M4aAac" => return Some("M4A AAC".into()),
+        "Opus" => return Some("OPUS".into()),
+        "Flac" => return Some("FLAC".into()),
+        "Wav" => return Some("WAV".into()),
+        "Original" => return Some("Original".into()),
+        _ => {}
+    }
+    // Suppress raw yt-dlp numeric/composite format IDs such as "0", "18", "137+251", "248-1".
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let only_raw_id_chars = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'_'));
+    if has_digit && only_raw_id_chars {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn display_format_pill(t: &TransferSnapshot) -> Option<String> {
+    t.format_tags.iter().find_map(|tag| clean_format_tag(tag))
+}
+
+fn media_extension_pill(filename: &str) -> Option<String> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|ext| ext.to_str())?
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        ext.as_str(),
+        "MP4"
+            | "MKV"
+            | "WEBM"
+            | "MP3"
+            | "M4A"
+            | "OPUS"
+            | "FLAC"
+            | "WAV"
+            | "SRT"
+            | "VTT"
+            | "JPG"
+            | "JPEG"
+            | "PNG"
+            | "WEBP"
+    )
+    .then_some(ext)
+}
+
 fn transfer_to_row(
     t: &TransferSnapshot,
     compact: bool,
     row_number: usize,
     file_missing: bool,
+    speed_unit_bits: bool,
     segments: &mut HashMap<String, Rc<VecModel<f32>>>,
 ) -> TransferRowModel {
     let (percent, progress_label) = format_transfer_percent(t);
@@ -1120,15 +1206,12 @@ fn transfer_to_row(
             | TransferStatus::Seeding
     );
     let is_error = t.status == TransferStatus::Failed || t.error_message.is_some();
-    let tag_text = t
-        .format_tags
-        .first()
-        .cloned()
-        .unwrap_or_else(|| match t.kind {
-            TransferKind::Torrent => format!("{} peers", t.active_peers),
-            TransferKind::Media => "MEDIA".into(),
-            TransferKind::Http => format!("{} conn", t.active_connections.max(1)),
-        });
+    let format_pill = display_format_pill(t);
+    let tag_text = format_pill.clone().unwrap_or_else(|| match t.kind {
+        TransferKind::Torrent => format!("{} peers", t.active_peers),
+        TransferKind::Media => media_extension_pill(&t.filename).unwrap_or_else(|| "MEDIA".into()),
+        TransferKind::Http => format!("{} conn", t.active_connections.max(1)),
+    });
 
     let progress_bytes = match t.total_bytes {
         Some(total) => format!(
@@ -1140,7 +1223,10 @@ fn transfer_to_row(
     };
     let mut parts = vec![progress_bytes];
     if t.download_speed_bps > 0 {
-        parts.push(format_speed(t.download_speed_bps));
+        parts.push(format_speed_with_unit(
+            t.download_speed_bps,
+            speed_unit_bits,
+        ));
     }
     if let Some(eta) = t.eta_seconds {
         parts.push(format!("{} left", format_eta(Some(eta))));
@@ -1169,7 +1255,10 @@ fn transfer_to_row(
     }
     if is_torrent {
         parts.push(format!("{} peers", t.active_peers));
-        parts.push(format!("↑ {}", format_speed(t.upload_speed_bps)));
+        parts.push(format!(
+            "↑ {}",
+            format_speed_with_unit(t.upload_speed_bps, speed_unit_bits)
+        ));
     }
 
     let segment_tone = if is_paused {
@@ -1187,7 +1276,7 @@ fn transfer_to_row(
         category_name: transfer_category(t).into(),
         tags_summary: t.tags.join(", ").into(),
         size_text: format_bytes(t.total_bytes.unwrap_or(t.downloaded_bytes)).into(),
-        speed_text: format_speed(t.download_speed_bps).into(),
+        speed_text: format_speed_with_unit(t.download_speed_bps, speed_unit_bits).into(),
         eta_text: format_eta(t.eta_seconds).into(),
         added_text: t
             .created_at
@@ -1230,11 +1319,14 @@ fn transfer_to_row(
             .map(|i| i.to_string())
             .unwrap_or_default()
             .into(),
-        format_summary: t.format_tags.first().cloned().unwrap_or_default().into(),
+        format_summary: format_pill.unwrap_or_default().into(),
         file_missing,
         row_number_text: row_number.to_string().into(),
         seeds_text: if is_torrent {
-            t.active_peers.to_string().into()
+            t.seed_count
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "—".into())
+                .into()
         } else {
             "—".into()
         },
@@ -1248,8 +1340,18 @@ impl DesktopModels {
         selected: Option<&TransferSnapshot>,
         peers: Option<&TorrentPeerSummary>,
     ) {
+        self.update_inspector_with_unit(main, selected, peers, false);
+    }
+
+    pub(crate) fn update_inspector_with_unit(
+        &self,
+        main: &MainWindow,
+        selected: Option<&TransferSnapshot>,
+        peers: Option<&TorrentPeerSummary>,
+        speed_unit_bits: bool,
+    ) {
         let previous = main.get_inspector();
-        let inspector = self.build_inspector(selected, peers);
+        let inspector = self.build_inspector(selected, peers, speed_unit_bits);
         if previous.id != inspector.id {
             main.set_context_menu_open(false);
         }
@@ -1265,6 +1367,7 @@ impl DesktopModels {
         &self,
         selected: Option<&TransferSnapshot>,
         peers: Option<&TorrentPeerSummary>,
+        speed_unit_bits: bool,
     ) -> InspectorModel {
         let inspector = InspectorModel {
             segments: self.inspector_segments_model.clone().into(),
@@ -1358,6 +1461,7 @@ impl DesktopModels {
             protocol_label: t.protocol_label.clone().into(),
             status_label: status_label.into(),
             status_tone,
+            status: format!("{:?}", t.status).to_ascii_lowercase().into(),
             kind: match t.kind {
                 TransferKind::Http => "http",
                 TransferKind::Media => "media",
@@ -1385,7 +1489,7 @@ impl DesktopModels {
                 && t.status != TransferStatus::Canceled,
             connections_count: i32::from(effective_connections_count(t)),
             speed_text: if t.download_speed_bps > 0 {
-                format_speed(t.download_speed_bps)
+                format_speed_with_unit(t.download_speed_bps, speed_unit_bits)
             } else {
                 "--".into()
             }
@@ -1398,7 +1502,7 @@ impl DesktopModels {
                 format!("{} conn", t.active_connections)
             }
             .into(),
-            upload_speed_text: format_speed(t.upload_speed_bps).into(),
+            upload_speed_text: format_speed_with_unit(t.upload_speed_bps, speed_unit_bits).into(),
             ratio_text: format!("{ratio:.2}").into(),
             pieces_text: peers
                 .map(|p| format!("{}/{}", p.completed_pieces, p.total_pieces))
@@ -1428,18 +1532,47 @@ impl DesktopModels {
         files: &[TorrentFileEntry],
         file_selection: Option<&HashSet<usize>>,
     ) {
+        self.update_inspector_files_with_priorities(files, file_selection, None);
+    }
+
+    pub(crate) fn update_inspector_files_with_priorities(
+        &self,
+        files: &[TorrentFileEntry],
+        file_selection: Option<&HashSet<usize>>,
+        priorities: Option<&HashMap<usize, slipstream_torrent::FilePriority>>,
+    ) {
         let torrent_rows = view_model::grouped_torrent_files(files)
             .into_iter()
-            .map(|(f, folder, name)| TorrentFileRowModel {
-                index: f.index as i32,
-                relative_path: f.relative_path.clone().into(),
-                folder_label: folder.into(),
-                display_name: name.into(),
-                size_text: format_bytes(f.size_bytes).into(),
-                downloaded_text: format_bytes(f.downloaded_bytes).into(),
-                selected: file_selection.map_or(f.selected, |indices| indices.contains(&f.index)),
-                priority_code: if f.selected { 1 } else { 0 },
-                priority_label: if f.selected { "Normal" } else { "Skip" }.into(),
+            .map(|(f, folder, name)| {
+                let selected =
+                    file_selection.map_or(f.selected, |indices| indices.contains(&f.index));
+                let priority = if !selected {
+                    slipstream_torrent::FilePriority::Skip
+                } else {
+                    match priorities.and_then(|map| map.get(&f.index).copied()) {
+                        Some(slipstream_torrent::FilePriority::Skip) | None => {
+                            slipstream_torrent::FilePriority::Normal
+                        }
+                        Some(other) => other,
+                    }
+                };
+                let (priority_code, priority_label) = match priority {
+                    slipstream_torrent::FilePriority::Skip => (0, "Skip"),
+                    slipstream_torrent::FilePriority::Normal => (1, "Normal"),
+                    slipstream_torrent::FilePriority::High => (2, "High"),
+                    slipstream_torrent::FilePriority::Maximum => (3, "Max"),
+                };
+                TorrentFileRowModel {
+                    index: f.index as i32,
+                    relative_path: f.relative_path.clone().into(),
+                    folder_label: folder.into(),
+                    display_name: name.into(),
+                    size_text: format_bytes(f.size_bytes).into(),
+                    downloaded_text: format_bytes(f.downloaded_bytes).into(),
+                    selected,
+                    priority_code,
+                    priority_label: priority_label.into(),
+                }
             })
             .collect();
 
@@ -1447,9 +1580,19 @@ impl DesktopModels {
     }
 
     pub fn update_inspector_peers(&self, peers: Option<&TorrentPeerSummary>) {
+        self.update_inspector_peers_with_unit(peers, false);
+    }
+
+    pub(crate) fn update_inspector_peers_with_unit(
+        &self,
+        peers: Option<&TorrentPeerSummary>,
+        speed_unit_bits: bool,
+    ) {
         sync_vec_model_by(
             &self.inspector_peers_model,
-            peers.map(peer_rows).unwrap_or_default(),
+            peers
+                .map(|summary| peer_rows(summary, speed_unit_bits))
+                .unwrap_or_default(),
             PartialEq::eq,
         );
     }
@@ -1471,6 +1614,7 @@ impl DesktopModels {
             selection,
             categories,
             None,
+            false,
         );
     }
 
@@ -1484,6 +1628,7 @@ impl DesktopModels {
         selection: &mut TransferSelection,
         categories: &[DownloadCategory],
         app: Option<&AppState>,
+        speed_unit_bits: bool,
     ) {
         let counts = compute_nav_counts(&batch.transfers);
         main.set_count_all(counts.all);
@@ -1493,11 +1638,12 @@ impl DesktopModels {
         main.set_count_torrents(counts.torrents);
         main.set_count_paused(counts.paused);
 
-        let speed_bits = main.get_set_speed_unit_bits();
         main.set_speed_down_text(
-            format_speed_with_unit(batch.aggregate_down_bps, speed_bits).into(),
+            format_speed_with_unit(batch.aggregate_down_bps, speed_unit_bits).into(),
         );
-        main.set_speed_up_text(format_speed_with_unit(batch.aggregate_up_bps, speed_bits).into());
+        main.set_speed_up_text(
+            format_speed_with_unit(batch.aggregate_up_bps, speed_unit_bits).into(),
+        );
         let is_missing = |t: &TransferSnapshot| {
             app.map_or_else(
                 || AppState::is_completed_file_missing(t),
@@ -1521,7 +1667,7 @@ impl DesktopModels {
         main.set_spark_fill_cmd(fill_cmd.into());
 
         if let Some(limit) = batch.speed_limit_bps {
-            main.set_speed_limit_label(format!("{}/s", format_bytes(limit)).into());
+            main.set_speed_limit_label(format_speed_with_unit(limit, speed_unit_bits).into());
             main.set_speed_limit_active(true);
         } else {
             main.set_speed_limit_label("Unlimited".into());
@@ -1630,6 +1776,7 @@ impl DesktopModels {
                 compact,
                 row_number,
                 is_missing(transfer),
+                speed_unit_bits,
                 &mut self.row_segment_models,
             );
             row.category_name = category_names
@@ -1695,7 +1842,7 @@ impl DesktopModels {
                     summary_parts.push(format!("{active_cnt} active"));
                 }
                 if speed_sum > 0 {
-                    summary_parts.push(format_speed(speed_sum));
+                    summary_parts.push(format_speed_with_unit(speed_sum, speed_unit_bits));
                 }
                 let row_models = items
                     .iter()
@@ -1916,11 +2063,20 @@ fn sparkline_samples(history: &VecDeque<SpeedSample>) -> Vec<u64> {
 }
 
 pub fn populate_speed_graph(main: &MainWindow, samples: &VecDeque<SpeedSample>) {
-    let chart = view_model::build_dual_speed_chart(
+    populate_speed_graph_with_unit(main, samples, false);
+}
+
+pub(crate) fn populate_speed_graph_with_unit(
+    main: &MainWindow,
+    samples: &VecDeque<SpeedSample>,
+    speed_unit_bits: bool,
+) {
+    let chart = view_model::build_dual_speed_chart_with_unit(
         samples,
         main.get_graph_window_seconds() as u64,
         320.0,
         120.0,
+        speed_unit_bits,
     );
     main.set_speed_graph(SpeedGraphModel {
         down_line: chart.down_line_cmd.into(),
@@ -1935,9 +2091,9 @@ pub fn populate_speed_graph(main: &MainWindow, samples: &VecDeque<SpeedSample>) 
     });
 }
 
-fn update_basket(basket: &DropBasketWindow, batch: &TelemetryBatch) {
-    basket.set_down_speed(format_speed(batch.aggregate_down_bps).into());
-    basket.set_up_speed(format_speed(batch.aggregate_up_bps).into());
+fn update_basket(basket: &DropBasketWindow, batch: &TelemetryBatch, speed_unit_bits: bool) {
+    basket.set_down_speed(format_speed_with_unit(batch.aggregate_down_bps, speed_unit_bits).into());
+    basket.set_up_speed(format_speed_with_unit(batch.aggregate_up_bps, speed_unit_bits).into());
     basket.set_active_count(batch.active_count as i32);
 }
 
@@ -1953,6 +2109,58 @@ fn wire_file_drop(window: &slint::Window) {
             EventResult::Propagate
         }
     });
+}
+
+fn wire_remember_moved_position<W: ComponentHandle + 'static>(
+    window: &W,
+    kind: &'static str,
+    cascade: i32,
+    drag_armed: Arc<AtomicBool>,
+    handle_file_drop: bool,
+) {
+    let weak = window.as_weak();
+    window
+        .window()
+        .on_winit_window_event(move |_, event| match event {
+            WindowEvent::DroppedFile(path) if handle_file_drop => {
+                let path = path.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| ctrl.handle_dropped_file(path));
+                });
+                EventResult::PreventDefault
+            }
+            WindowEvent::Moved(_) if drag_armed.load(Ordering::Relaxed) => {
+                let weak_save = weak.clone();
+                let drag_flag = drag_armed.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        let timer = ctrl.position_save_timers.entry(kind).or_default();
+                        let weak_inner = weak_save.clone();
+                        let flag_inner = drag_flag.clone();
+                        timer.start(
+                            TimerMode::SingleShot,
+                            Duration::from_millis(350),
+                            move || {
+                                flag_inner.store(false, Ordering::Relaxed);
+                                with_controller(|ctrl| {
+                                    if let Some(w) = weak_inner.upgrade() {
+                                        if w.window().is_visible() {
+                                            ctrl.remember_dialog_position(
+                                                kind,
+                                                w.window(),
+                                                cascade,
+                                            );
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                    });
+                });
+                EventResult::Propagate
+            }
+            _ => EventResult::Propagate,
+        });
 }
 
 fn batch_url_count(text: &str) -> usize {
@@ -1987,10 +2195,31 @@ fn batch_url_count(text: &str) -> usize {
         if line.chars().any(char::is_control) {
             continue;
         }
+        if slipstream_torrent::is_magnet_or_info_hash_source(line) {
+            if let Ok(normalized) = slipstream_torrent::normalize_torrent_source(line) {
+                if let Ok(mut url) = url::Url::parse(&normalized) {
+                    url.set_fragment(None);
+                    seen.insert(url);
+                }
+            }
+            continue;
+        }
+        if view_model::looks_like_wildcard_url(line) {
+            let normalized = view_model::normalize_wildcard_pattern(line);
+            if let Ok(expanded) = expand_wildcard_urls(&normalized) {
+                for candidate in expanded {
+                    if let Ok(mut url) = url::Url::parse(&candidate) {
+                        if matches!(url.scheme(), "http" | "https") && url.has_host() {
+                            url.set_fragment(None);
+                            seen.insert(url);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if let Ok(mut url) = url::Url::parse(line) {
-            if (matches!(url.scheme(), "http" | "https") && url.has_host())
-                || (url.scheme() == "magnet" && parse_magnet_uri(line).is_ok())
-            {
+            if matches!(url.scheme(), "http" | "https") && url.has_host() {
                 url.set_fragment(None);
                 seen.insert(url);
             }
@@ -2008,7 +2237,12 @@ async fn bulk_operation(
         BulkAction::Pause => Ok(app.bulk_pause(ids).await),
         BulkAction::Resume => Ok(app.bulk_resume(ids).await),
         BulkAction::Stop => Ok(app.bulk_stop(ids).await),
-        BulkAction::Remove(delete_files) => Ok(app.bulk_remove(ids, delete_files).await),
+        BulkAction::Remove {
+            delete_files,
+            permanent,
+        } => Ok(app
+            .bulk_remove_with_policy(ids, delete_files, permanent)
+            .await),
         BulkAction::Category(category) => app.set_transfers_category(ids, category).await,
         BulkAction::Queue(queue_id) => app.set_transfers_queue(ids, &queue_id).await,
         BulkAction::Limit(limit) => app.bulk_set_speed_limit(ids, limit).await,
@@ -2019,7 +2253,7 @@ enum BulkAction {
     Pause,
     Resume,
     Stop,
-    Remove(bool),
+    Remove { delete_files: bool, permanent: bool },
     Category(Option<String>),
     Queue(String),
     Limit(Option<u64>),
@@ -2027,6 +2261,12 @@ enum BulkAction {
 
 impl ControllerState {
     fn show_main_window(&mut self) {
+        if let Some(mini) = self.mini_mode.as_ref().map(|m| m.clone_strong()) {
+            if mini.window().is_visible() {
+                self.remember_dialog_position("mini", mini.window(), 0);
+                let _ = mini.hide();
+            }
+        }
         let _ = self.main.show();
         self.main
             .window()
@@ -2051,8 +2291,9 @@ impl ControllerState {
             self.main.set_automation_badge(badge.into());
             self.main.set_automation_badge_tone(tone);
             if let Some(limit) = st.effective_speed_limit_bps {
-                self.main
-                    .set_speed_limit_label(format!("{}/s", format_bytes(limit)).into());
+                self.main.set_speed_limit_label(
+                    format_speed_with_unit(limit, self.speed_unit_bits).into(),
+                );
                 self.main.set_speed_limit_active(true);
             } else {
                 self.main.set_speed_limit_label("Unlimited".into());
@@ -2177,6 +2418,9 @@ impl ControllerState {
         if let Some(basket) = &self.drop_basket {
             set_win_theme!(basket, is_light, is_mono);
         }
+        if let Some(mini) = &self.mini_mode {
+            set_win_theme!(mini, is_light, is_mono);
+        }
         if let Some(banner) = &self.completion_banner {
             set_win_theme!(banner, is_light, is_mono);
         }
@@ -2235,6 +2479,12 @@ impl ControllerState {
     }
 
     fn load_preferences(&mut self, settings: &AppSettings) {
+        let next_speed_bits = settings.speed_unit == "bits";
+        let speed_unit_changed = self.speed_unit_bits != next_speed_bits;
+        self.speed_unit_bits = next_speed_bits;
+        if !self.main.get_settings_open() {
+            self.main.set_set_speed_unit_bits(next_speed_bits);
+        }
         let table_changed = self.main.get_compact_table_view() != settings.compact_table_view
             || self.main.get_sort_column().as_str() != settings.sort_column
             || self.main.get_sort_ascending() != settings.sort_ascending
@@ -2249,8 +2499,38 @@ impl ControllerState {
         self.main.set_sort_ascending(settings.sort_ascending);
         self.sync_tray_icon(settings.hide_tray_icon);
         self.set_basket_visible(settings.show_drop_basket);
-        if table_changed {
+        if table_changed || speed_unit_changed {
             self.refresh_views();
+        }
+        if speed_unit_changed {
+            self.refresh_speed_graph();
+            self.sync_mini_mode();
+            self.sync_automation_status();
+            if let (Some(basket), Some(batch)) = (&self.drop_basket, &self.last_batch) {
+                update_basket(basket, batch, self.speed_unit_bits);
+            }
+            for (id, entry) in &self.progress_windows {
+                populate_progress_window_with_unit(
+                    &entry.models,
+                    &entry.window,
+                    &entry.snapshot,
+                    false,
+                    self.speed_unit_bits,
+                );
+                if let Some(summary) = self.torrent_peers.get(id) {
+                    entry.models.update_peers_with_unit(
+                        &entry.window,
+                        summary,
+                        self.speed_unit_bits,
+                    );
+                }
+            }
+            if let Some(id) = self.selection.selected_id.as_deref() {
+                self.models.update_inspector_peers_with_unit(
+                    self.torrent_peers.get(id),
+                    self.speed_unit_bits,
+                );
+            }
         }
     }
 
@@ -2338,17 +2618,12 @@ impl ControllerState {
             match DropBasketWindow::new() {
                 Ok(basket) => {
                     let weak = basket.as_weak();
+                    let drag_armed = Arc::new(AtomicBool::new(false));
+                    let drag_armed_cb = drag_armed.clone();
                     basket.on_start_drag(move || {
                         if let Some(basket) = weak.upgrade() {
+                            drag_armed_cb.store(true, Ordering::Relaxed);
                             drag_slint_window(basket.window());
-                            let w2 = basket.as_weak();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                with_controller(|ctrl| {
-                                    if let Some(b) = w2.upgrade() {
-                                        ctrl.remember_dialog_position("drop_basket", b.window(), 0);
-                                    }
-                                });
-                            });
                         }
                     });
                     basket.on_show_main(|| with_controller(ControllerState::show_main_window));
@@ -2372,10 +2647,10 @@ impl ControllerState {
                         });
                         slint::CloseRequestResponse::HideWindow
                     });
-                    wire_file_drop(basket.window());
+                    wire_remember_moved_position(&basket, "drop_basket", 0, drag_armed, true);
                     set_win_theme!(&basket, self.is_light, self.is_mono);
                     if let Some(batch) = &self.last_batch {
-                        update_basket(&basket, batch);
+                        update_basket(&basket, batch, self.speed_unit_bits);
                     }
                     self.drop_basket = Some(basket);
                 }
@@ -2454,7 +2729,7 @@ impl ControllerState {
 
     fn refresh_speed_graph(&self) {
         if self.main.get_studio_mode() == 1 && !self.main.get_inspector_collapsed() {
-            populate_speed_graph(&self.main, &self.speed_history);
+            populate_speed_graph_with_unit(&self.main, &self.speed_history, self.speed_unit_bits);
         }
     }
 
@@ -2581,6 +2856,7 @@ impl ControllerState {
             &mut self.selection,
             &self.categories,
             self.app.as_deref(),
+            self.speed_unit_bits,
         );
         self.models.sync_queues(&batch.transfers, &self.queues);
         self.sync_automation_status();
@@ -2596,16 +2872,36 @@ impl ControllerState {
         }
     }
 
-    fn refresh_inspector(&self) {
-        let id = self.selection.selected_id.as_deref().unwrap_or_default();
-        let peers = self.torrent_peers.get(id);
+    fn refresh_inspector(&mut self) {
+        let id = self
+            .selection
+            .selected_id
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
         let previous = self.main.get_inspector();
-        if previous.id != id {
+        let switched = previous.id.as_str() != id.as_str();
+        if switched {
+            self.torrent_file_filter.clear();
+            self.main.set_torrent_file_filter("".into());
+            self.main.set_torrent_max_seeds_input("".into());
+            self.main.set_torrent_rename_old("".into());
+            self.main.set_torrent_rename_new("".into());
+            self.main.set_torrent_add_peer_input("".into());
+            self.main.set_torrent_ban_peer_input("".into());
             self.refresh_inspector_files();
-            self.models.update_inspector_peers(peers);
+            self.models.update_inspector_peers_with_unit(
+                self.torrent_peers.get(&id),
+                self.speed_unit_bits,
+            );
         }
-        self.models
-            .update_inspector(&self.main, self.transfer(id), peers);
+        let peers = self.torrent_peers.get(&id);
+        self.models.update_inspector_with_unit(
+            &self.main,
+            self.transfer(&id),
+            peers,
+            self.speed_unit_bits,
+        );
         let updated = self.main.get_inspector();
         if previous.id != updated.id || previous.category_id != updated.category_id {
             let index = self
@@ -2623,15 +2919,33 @@ impl ControllerState {
             self.main.set_torrent_upload_limit_input("".into());
             self.main.set_torrent_upload_limit_loaded(false);
             self.main
-                .set_torrent_action_pending(self.torrent_actions_pending.contains(id));
+                .set_torrent_action_pending(self.torrent_actions_pending.contains(&id));
         }
     }
 
     fn refresh_inspector_files(&self) {
         let id = self.selection.selected_id.as_deref().unwrap_or_default();
         let files = self.torrent_files.get(id).map_or(&[][..], Vec::as_slice);
-        self.models
-            .update_inspector_files(files, self.torrent_file_selections.get(id));
+        let filtered: Vec<TorrentFileEntry>;
+        let visible = if self.torrent_file_filter.is_empty() {
+            files
+        } else {
+            filtered = files
+                .iter()
+                .filter(|f| {
+                    f.relative_path
+                        .to_ascii_lowercase()
+                        .contains(&self.torrent_file_filter)
+                })
+                .cloned()
+                .collect();
+            &filtered
+        };
+        self.models.update_inspector_files_with_priorities(
+            visible,
+            self.torrent_file_selections.get(id),
+            self.torrent_file_priorities.get(id),
+        );
         self.main
             .set_torrent_files_applying(self.torrent_file_apply_pending.contains(id));
     }
@@ -2644,8 +2958,26 @@ impl ControllerState {
         {
             return;
         }
+        if self.main.get_exit_countdown_active()
+            && (batch.active_count > 0
+                || batch.transfers.iter().any(|t| {
+                    matches!(
+                        t.status,
+                        TransferStatus::Active
+                            | TransferStatus::Queued
+                            | TransferStatus::Probing
+                            | TransferStatus::Remuxing
+                            | TransferStatus::Seeding
+                    )
+                }))
+        {
+            self.exit_countdown_timer.stop();
+            self.exit_countdown_remaining = 0;
+            self.main.set_exit_countdown_active(false);
+            self.show_toast("Automatic exit canceled — active work detected", false);
+        }
         if let Some(basket) = &self.drop_basket {
-            update_basket(basket, &batch);
+            update_basket(basket, &batch, self.speed_unit_bits);
         }
         if self.main.get_studio_mode() == 2 {
             self.refresh_logs();
@@ -2677,17 +3009,22 @@ impl ControllerState {
 
         for transfer in &batch.transfers {
             if let Some(entry) = self.progress_windows.get_mut(&transfer.id) {
-                populate_progress_window(
+                populate_progress_window_with_unit(
                     &entry.models,
                     &entry.window,
                     transfer,
                     !entry.speed_dirty,
+                    self.speed_unit_bits,
                 );
                 if transfer.kind == TransferKind::Torrent && !entry.window.get_show_details() {
                     entry
                         .window
                         .set_peers_summary_text(format!("Live: {}", transfer.active_peers).into());
                 }
+                entry.snapshot = transfer.clone();
+            }
+            if let Some(entry) = self.complete_windows.get_mut(&transfer.id) {
+                populate_complete_window(&entry.window, transfer);
                 entry.snapshot = transfer.clone();
             }
         }
@@ -2700,6 +3037,8 @@ impl ControllerState {
         self.torrent_files
             .retain(|id, _| visible_ids.contains(id.as_str()));
         self.torrent_file_selections
+            .retain(|id, _| visible_ids.contains(id.as_str()));
+        self.torrent_file_priorities
             .retain(|id, _| visible_ids.contains(id.as_str()));
         self.torrent_padding_files
             .retain(|id, _| visible_ids.contains(id.as_str()));
@@ -2730,7 +3069,7 @@ impl ControllerState {
         let requested_at = Instant::now();
         self.torrent_files_pending.insert(id.clone(), requested_at);
         self.runtime.spawn(async move {
-            let result = app.list_torrent_files(&id).await;
+            let result = app.list_torrent_file_snapshots(&id).await;
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|ctrl| {
                     if ctrl.torrent_files_pending.get(&id) != Some(&requested_at) {
@@ -2742,10 +3081,24 @@ impl ControllerState {
                     }
                     // A failed poll while metadata is resolving preserves the last successful list.
                     match result {
-                        Ok(mut files) => {
-                            if let Some(padding) = ctrl.torrent_padding_files.get(&id) {
-                                files.retain(|file| !padding.contains(&file.index));
+                        Ok(snapshots) => {
+                            let padding = ctrl.torrent_padding_files.get(&id);
+                            let mut files = Vec::with_capacity(snapshots.len());
+                            let mut priorities = HashMap::with_capacity(snapshots.len());
+                            for snap in snapshots {
+                                if padding.is_some_and(|set| set.contains(&snap.index)) {
+                                    continue;
+                                }
+                                priorities.insert(snap.index, snap.priority);
+                                files.push(TorrentFileEntry {
+                                    index: snap.index,
+                                    relative_path: snap.relative_path,
+                                    size_bytes: snap.size_bytes,
+                                    downloaded_bytes: snap.downloaded_bytes,
+                                    selected: snap.selected,
+                                });
                             }
+                            ctrl.torrent_file_priorities.insert(id.clone(), priorities);
                             ctrl.torrent_files.insert(id.clone(), files);
                             if ctrl.selection.selected_id.as_deref() == Some(&id) {
                                 ctrl.refresh_inspector_files();
@@ -2799,13 +3152,19 @@ impl ControllerState {
                         ctrl.torrent_peers_pending.remove(&id);
                         if let Ok(summary) = result {
                             if let Some(entry) = ctrl.progress_windows.get(&id) {
-                                entry.models.update_peers(&entry.window, &summary);
+                                entry.models.update_peers_with_unit(
+                                    &entry.window,
+                                    &summary,
+                                    ctrl.speed_unit_bits,
+                                );
                             }
                             if ctrl.transfer(&id).is_some() {
                                 ctrl.torrent_peers.insert(id.clone(), summary);
                                 if ctrl.selection.selected_id.as_deref() == Some(&id) {
-                                    ctrl.models
-                                        .update_inspector_peers(ctrl.torrent_peers.get(&id));
+                                    ctrl.models.update_inspector_peers_with_unit(
+                                        ctrl.torrent_peers.get(&id),
+                                        ctrl.speed_unit_bits,
+                                    );
                                     ctrl.refresh_inspector();
                                 }
                             }
@@ -2904,11 +3263,11 @@ impl ControllerState {
         }
         self.grabber_session_id = self.grabber_session_id.wrapping_add(1);
         self.main.set_grabber_target_url("".into());
-        self.main.set_grabber_depth_index(3);
+        self.main.set_grabber_depth_index(1);
         self.main.set_grabber_hide_pages(true);
         self.main.set_grabber_hide_images(false);
         self.grabber_scanned.clear();
-        self.main.set_grabber_same_origin_only(false);
+        self.main.set_grabber_same_origin_only(true);
         self.main.set_grabber_extensions("".into());
         self.main.set_grabber_include_pattern("".into());
         self.main.set_grabber_exclude_pattern("".into());
@@ -2920,6 +3279,20 @@ impl ControllerState {
         self.main
             .set_grabber_items(self.grabber_items_model.clone().into());
         self.main.set_grabber_open(true);
+        self.refresh_grabber_rows();
+    }
+
+    fn clear_site_grabber(&mut self) {
+        if self.main.get_grabber_scanning() || self.main.get_grabber_enqueuing() {
+            return;
+        }
+        self.grabber_scanned.clear();
+        self.grabber_visible.clear();
+        self.main.set_grabber_scanned_count_text("".into());
+        self.main.set_grabber_error_text("".into());
+        if let Some(app) = &self.app {
+            app.clear_grabber_inbox();
+        }
         self.refresh_grabber_rows();
     }
 
@@ -3047,9 +3420,8 @@ impl ControllerState {
             .into_iter()
             .chain(self.grabber_scanned.iter().cloned())
             .collect::<Vec<_>>();
-        let mut existing = app
-            .engine
-            .existing_download_urls(rows.iter().map(|item| item.url.as_str()));
+        let row_urls: Vec<String> = rows.iter().map(|item| item.url.clone()).collect();
+        let mut existing = app.existing_grabber_urls(&row_urls);
         if let Some(batch) = &self.last_batch {
             existing.extend(batch.transfers.iter().map(|item| item.source_url.clone()));
         }
@@ -3115,14 +3487,17 @@ impl ControllerState {
         let session = self.grabber_session_id;
         self.runtime.spawn(async move {
             let mut queued = Vec::new();
-            let mut failure = None;
+            let mut failed_count = 0usize;
+            let mut first_error: Option<String> = None;
             for item in selected {
                 let url = item.url.clone();
                 match app.queue_grabber_item(item).await {
                     Ok(_) => queued.push(url),
                     Err(error) => {
-                        failure = Some(error);
-                        break;
+                        failed_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
                     }
                 }
             }
@@ -3132,17 +3507,27 @@ impl ControllerState {
                         return;
                     }
                     ctrl.main.set_grabber_enqueuing(false);
-                    if let Some(error) = failure {
+                    if failed_count > 0 {
+                        let detail = first_error.unwrap_or_else(|| "Unknown error".into());
                         ctrl.main.set_grabber_error_text(
-                            format!("Queued {} files before an error: {error}", queued.len())
-                                .into(),
+                            format!(
+                                "Queued {} {}, {} failed: {detail}",
+                                queued.len(),
+                                if queued.len() == 1 { "file" } else { "files" },
+                                failed_count,
+                            )
+                            .into(),
                         );
                         ctrl.grabber_scanned
                             .retain(|item| !queued.contains(&item.url));
                         ctrl.refresh_grabber_rows();
                     } else {
                         ctrl.show_toast(
-                            format!("Queued {} files from Site Grabber.", queued.len()),
+                            format!(
+                                "Queued {} {} from Link Grabber.",
+                                queued.len(),
+                                if queued.len() == 1 { "file" } else { "files" },
+                            ),
                             false,
                         );
                         ctrl.close_site_grabber();
@@ -3444,6 +3829,8 @@ impl ControllerState {
         self.main.set_add_probing(false);
         self.main.set_add_error_text("".into());
         self.main.set_add_has_probe(false);
+        self.main.set_add_has_probe_thumbnail(false);
+        self.main.set_add_probe_thumbnail(slint::Image::default());
         self.main.set_add_is_playlist(false);
         self.main.set_add_playlist_quality_index(0);
         self.main.set_add_playlist_filter("".into());
@@ -3500,6 +3887,8 @@ impl ControllerState {
             "BitTorrent engine"
         } else if batch_n > 0 {
             "Wildcard parallel batch"
+        } else if direct {
+            "Direct HTTP · 16 threads"
         } else {
             "16 HTTP threads"
         };
@@ -3535,16 +3924,24 @@ impl ControllerState {
         if let Some(existing) = self.confirm_windows.get(pending_id) {
             let win = existing.window.clone_strong();
             let cascade = existing.cascade;
-            let saved = self.saved_dialog_position("confirm");
-            let _ = win.show();
-            foreground_dialog_at(win.window(), saved, cascade);
+            if win.window().is_visible() {
+                activate_existing_dialog(win.window());
+            } else {
+                let saved = self.saved_dialog_position("confirm");
+                let _ = win.show();
+                foreground_dialog_at(win.window(), saved, cascade);
+            }
             return;
         }
         let Ok(win) = DownloadConfirmWindow::new() else {
             return;
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
-        let cascade = self.confirm_windows.len() as i32;
+        if self.confirm_windows.is_empty() {
+            self.confirm_cascade_counter = 0;
+        }
+        let cascade = self.confirm_cascade_counter;
+        self.confirm_cascade_counter = self.confirm_cascade_counter.wrapping_add(1);
 
         let cat_idx = settings
             .categories
@@ -3558,8 +3955,10 @@ impl ControllerState {
             .unwrap_or_else(|| "general".into());
         let save_dir = preview.suggested_save_dir.clone();
         let filename = preview.filename.clone();
-        win.set_can_preview_zip(view_model::is_remote_zip(&preview.url));
-        let zip_url = preview.url.clone();
+        let zip_url = app
+            .get_pending_download_url(pending_id)
+            .unwrap_or_else(|_| preview.url.clone());
+        win.set_can_preview_zip(view_model::is_remote_zip(&zip_url));
         win.on_preview_zip_clicked(move || {
             with_controller(|ctrl| ctrl.preview_remote_zip(zip_url.clone()));
         });
@@ -3567,19 +3966,15 @@ impl ControllerState {
 
         let pid = pending_id.to_owned();
         let w_weak = win.as_weak();
+        let drag_armed = Arc::new(AtomicBool::new(false));
+        let drag_armed_cb = drag_armed.clone();
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
+                drag_armed_cb.store(true, Ordering::Relaxed);
                 drag_slint_window(w.window());
-                let w2 = w.as_weak();
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_controller(|ctrl| {
-                        if let Some(w) = w2.upgrade() {
-                            ctrl.remember_dialog_position("confirm", w.window(), cascade);
-                        }
-                    });
-                });
             }
         });
+        wire_remember_moved_position(&win, "confirm", cascade, drag_armed, false);
 
         let w_weak = win.as_weak();
         win.on_minimize_window(move || {
@@ -3736,6 +4131,7 @@ impl ControllerState {
             _ => {
                 // Resume or show complete dialog
                 let Some(app) = &self.app else { return };
+                entry.submitting = true;
                 entry.window.set_submitting(true);
                 entry.window.set_error_text("".into());
                 let app_c = app.clone();
@@ -3744,9 +4140,15 @@ impl ControllerState {
                     let res = app_c.resolve_duplicate_existing(&pid).await;
                     let _ = slint::invoke_from_event_loop(move || {
                         with_controller(|ctrl| match res {
-                            Ok(_) => ctrl.close_confirm_dialog(&pid),
+                            Ok(_) => {
+                                if let Some(e) = ctrl.confirm_windows.get_mut(&pid) {
+                                    e.submitting = false;
+                                }
+                                ctrl.close_confirm_dialog(&pid);
+                            }
                             Err(err) => {
-                                if let Some(e) = ctrl.confirm_windows.get(&pid) {
+                                if let Some(e) = ctrl.confirm_windows.get_mut(&pid) {
+                                    e.submitting = false;
                                     e.window.set_submitting(false);
                                     e.window.set_error_text(err.into());
                                 }
@@ -3890,20 +4292,20 @@ impl ControllerState {
             TransferDialog::Progress => {
                 if let Some(entry) = self.progress_windows.get(transfer_id) {
                     let _ = entry.window.show();
-                    foreground_dialog(entry.window.window(), entry.cascade);
+                    activate_existing_dialog(entry.window.window());
                     return;
                 }
             }
             TransferDialog::Complete => {
                 if let Some(entry) = self.complete_windows.get(transfer_id) {
                     let _ = entry.window.show();
-                    foreground_dialog(entry.window.window(), entry.cascade);
+                    activate_existing_dialog(entry.window.window());
                     return;
                 }
             }
             TransferDialog::AutomaticProgress => {}
         }
-        if dialog != TransferDialog::AutomaticProgress {
+        if dialog == TransferDialog::Progress {
             if let Some(transfer) = self
                 .last_batch
                 .as_ref()
@@ -3941,13 +4343,8 @@ impl ControllerState {
                                 ) {
                                     return;
                                 }
-                                ctrl.show_transfer_dialog(dialog, snapshot);
-                            } else {
-                                ctrl.show_transfer_dialog(
-                                    dialog,
-                                    cached.cloned().unwrap_or(snapshot),
-                                );
                             }
+                            ctrl.show_transfer_dialog(dialog, snapshot);
                         }
                         Err(error) => {
                             ctrl.show_toast(format!("Could not load transfer: {error}"), true)
@@ -3974,44 +4371,54 @@ impl ControllerState {
     fn show_progress_dialog(&mut self, transfer: TransferSnapshot) {
         let transfer_id = transfer.id.as_str();
         if let Some(entry) = self.progress_windows.get_mut(transfer_id) {
-            populate_progress_window(&entry.models, &entry.window, &transfer, !entry.speed_dirty);
+            populate_progress_window_with_unit(
+                &entry.models,
+                &entry.window,
+                &transfer,
+                !entry.speed_dirty,
+                self.speed_unit_bits,
+            );
             entry.snapshot = transfer;
             let win = entry.window.clone_strong();
             let cascade = entry.cascade;
-            let saved = self.saved_dialog_position("progress");
-            let _ = win.show();
-            foreground_dialog_at(win.window(), saved, cascade);
+            if win.window().is_visible() {
+                activate_existing_dialog(win.window());
+            } else {
+                let saved = self.saved_dialog_position("progress");
+                let _ = win.show();
+                foreground_dialog_at(win.window(), saved, cascade);
+            }
             return;
         }
         let Ok(win) = DownloadProgressWindow::new() else {
             return;
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
-        let cascade = self.progress_windows.len() as i32;
+        if self.progress_windows.is_empty() {
+            self.progress_cascade_counter = 0;
+        }
+        let cascade = self.progress_cascade_counter;
+        self.progress_cascade_counter = self.progress_cascade_counter.wrapping_add(1);
 
         let models = ProgressModels::default();
         models.attach(&win);
-        populate_progress_window(&models, &win, &transfer, true);
+        populate_progress_window_with_unit(&models, &win, &transfer, true, self.speed_unit_bits);
         win.set_peers_summary_text(format!("Live: {}", transfer.active_peers).into());
         if let Some(summary) = self.torrent_peers.get(transfer_id) {
-            models.update_peers(&win, summary);
+            models.update_peers_with_unit(&win, summary, self.speed_unit_bits);
         }
 
         let tid = transfer_id.to_owned();
         let w_weak = win.as_weak();
+        let drag_armed = Arc::new(AtomicBool::new(false));
+        let drag_armed_cb = drag_armed.clone();
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
+                drag_armed_cb.store(true, Ordering::Relaxed);
                 drag_slint_window(w.window());
-                let w2 = w.as_weak();
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_controller(|ctrl| {
-                        if let Some(w) = w2.upgrade() {
-                            ctrl.remember_dialog_position("progress", w.window(), cascade);
-                        }
-                    });
-                });
             }
         });
+        wire_remember_moved_position(&win, "progress", cascade, drag_armed, false);
         let w_weak = win.as_weak();
         win.on_minimize_window(move || {
             if let Some(w) = w_weak.upgrade() {
@@ -4043,7 +4450,7 @@ impl ControllerState {
         });
         let tid_stop = tid.clone();
         win.on_stop_transfer_clicked(move || {
-            with_controller(|ctrl| ctrl.toggle_transfer_pause(&tid_stop, false));
+            with_controller(|ctrl| ctrl.stop_transfer(&tid_stop));
         });
         let tid_keep = tid.clone();
         win.on_keep_stream_clicked(move || {
@@ -4210,9 +4617,13 @@ impl ControllerState {
             entry.snapshot = transfer;
             let win = entry.window.clone_strong();
             let cascade = entry.cascade;
-            let saved = self.saved_dialog_position("complete");
-            let _ = win.show();
-            foreground_dialog_at(win.window(), saved, cascade);
+            if win.window().is_visible() {
+                activate_existing_dialog(win.window());
+            } else {
+                let saved = self.saved_dialog_position("complete");
+                let _ = win.show();
+                foreground_dialog_at(win.window(), saved, cascade);
+            }
             return;
         }
         let Ok(win) = DownloadCompleteWindow::new() else {
@@ -4220,23 +4631,23 @@ impl ControllerState {
         };
         set_win_theme!(&win, self.is_light, self.is_mono);
         populate_complete_window(&win, &transfer);
-        let cascade = self.complete_windows.len() as i32;
+        if self.complete_windows.is_empty() {
+            self.complete_cascade_counter = 0;
+        }
+        let cascade = self.complete_cascade_counter;
+        self.complete_cascade_counter = self.complete_cascade_counter.wrapping_add(1);
 
         let tid = transfer_id.to_owned();
         let w_weak = win.as_weak();
+        let drag_armed = Arc::new(AtomicBool::new(false));
+        let drag_armed_cb = drag_armed.clone();
         win.on_start_drag(move || {
             if let Some(w) = w_weak.upgrade() {
+                drag_armed_cb.store(true, Ordering::Relaxed);
                 drag_slint_window(w.window());
-                let w2 = w.as_weak();
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_controller(|ctrl| {
-                        if let Some(w) = w2.upgrade() {
-                            ctrl.remember_dialog_position("complete", w.window(), cascade);
-                        }
-                    });
-                });
             }
         });
+        wire_remember_moved_position(&win, "complete", cascade, drag_armed, false);
         let tid_open = tid.clone();
         win.on_open_clicked(move || {
             with_controller(|ctrl| ctrl.open_completed_file(&tid_open));
@@ -4438,6 +4849,14 @@ impl ControllerState {
         });
     }
 
+    fn stop_transfer(&mut self, id: &str) {
+        let Some(app) = self.app.clone() else { return };
+        let id = id.to_owned();
+        self.dispatch_transfer_action("stop transfer", true, async move {
+            app.stop_transfer(&id).await
+        });
+    }
+
     fn export_selected_urls(&self) {
         let Some(app) = self.app.clone() else { return };
         let ids = self.selection.ordered_ids();
@@ -4470,7 +4889,7 @@ impl ControllerState {
         let runtime = self.runtime.clone();
         self.runtime.spawn_blocking(move || {
             // Batch 1's bulk futures use borrowing async closures. Drive them on this worker.
-            let removing = matches!(action, BulkAction::Remove(_));
+            let removing = matches!(action, BulkAction::Remove { .. });
             let (result, batch) = runtime.block_on(async {
                 let result = bulk_operation(&app, &ids, action).await;
                 (result, app.snapshot().await)
@@ -4521,6 +4940,11 @@ impl ControllerState {
                 self.main.set_remove_confirm_id("".into());
                 self.main.set_remove_confirm_filename(
                     format!("{} selected transfers", ids.len()).into(),
+                );
+                self.main.set_remove_confirm_permanent(
+                    self.app
+                        .as_ref()
+                        .is_some_and(|app| !app.settings().delete_to_recycle_bin),
                 );
                 self.pending_bulk_remove = ids;
                 self.main.set_remove_confirm_open(true);
@@ -4624,7 +5048,13 @@ impl ControllerState {
             self.main.set_remove_confirm_open(false);
             let ids = std::mem::take(&mut self.pending_bulk_remove);
             if !ids.is_empty() {
-                self.dispatch_bulk_action(ids, BulkAction::Remove(delete_files));
+                self.dispatch_bulk_action(
+                    ids,
+                    BulkAction::Remove {
+                        delete_files,
+                        permanent,
+                    },
+                );
             }
             return;
         }
@@ -4880,6 +5310,9 @@ impl ControllerState {
             self.add_state.seeded_origin = None;
         }
         let expected_gen = self.add_state.generation;
+        let check_direct_http = self.main.get_add_tab() == 0
+            && playlist != Some(true)
+            && !self.main.get_add_force_direct_http();
         self.add_state.video_in_playlist_urls = None;
         self.main.set_add_video_in_playlist_prompt(false);
         self.main.set_add_probing(true);
@@ -4890,6 +5323,19 @@ impl ControllerState {
         let cancel = CancellationToken::new();
         self.add_state.media_probe_cancel = Some(cancel.clone());
         self.runtime.spawn(async move {
+            if check_direct_http {
+                let is_direct = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    direct = app_c.should_route_as_direct_http(&trimmed, &headers) => direct,
+                };
+                if is_direct {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_controller(|ctrl| ctrl.apply_direct_http_detected(expected_gen));
+                    });
+                    return;
+                }
+            }
             let res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -4906,17 +5352,38 @@ impl ControllerState {
         });
     }
 
+    fn apply_direct_http_detected(&mut self, expected_gen: u64) {
+        if expected_gen != self.add_state.generation || !self.main.get_add_open() {
+            return;
+        }
+        self.add_state.media_probe_cancel = None;
+        self.main.set_add_probing(false);
+        self.main.set_add_has_probe(false);
+        self.main.set_add_has_probe_thumbnail(false);
+        self.main.set_add_probe_thumbnail(slint::Image::default());
+        self.main.set_add_error_text("".into());
+        self.main.set_add_is_direct_http(true);
+        self.main
+            .set_add_footer_hint("Direct HTTP file detected · Multi-connection".into());
+    }
+
     fn apply_probe_result(&mut self, expected_gen: u64, res: Result<MediaProbeResult, String>) {
         if expected_gen != self.add_state.generation || !self.main.get_add_open() {
             return;
         }
         self.add_state.media_probe_cancel = None;
         self.main.set_add_probing(false);
+        self.main.set_add_has_probe_thumbnail(false);
+        self.main.set_add_probe_thumbnail(slint::Image::default());
         if self.main.get_add_tab() == 0 && self.main.get_add_force_direct_http() {
             return;
         }
         match res {
             Ok(probe) => {
+                let thumb_url = probe
+                    .thumbnail_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty());
                 let audio_languages = view_model::audio_languages(&probe);
                 let labels = std::iter::once(SharedString::from("Default audio"))
                     .chain(
@@ -4975,6 +5442,33 @@ impl ControllerState {
                     .set_add_subtitles(ModelRc::from(Rc::new(VecModel::from(sub_models))));
                 self.add_state.probe = Some(probe);
                 self.refresh_playlist_items_ui();
+
+                if let (Some(app), Some(thumb_url)) = (self.app.clone(), thumb_url) {
+                    self.runtime.spawn(async move {
+                        let Some((width, height, rgba)) =
+                            fetch_probe_thumbnail_rgba(&app, &thumb_url).await
+                        else {
+                            return;
+                        };
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_controller(|ctrl| {
+                                if expected_gen != ctrl.add_state.generation
+                                    || !ctrl.main.get_add_open()
+                                    || !ctrl.main.get_add_has_probe()
+                                {
+                                    return;
+                                }
+                                let buffer =
+                                    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                        &rgba, width, height,
+                                    );
+                                ctrl.main
+                                    .set_add_probe_thumbnail(slint::Image::from_rgba8(buffer));
+                                ctrl.main.set_add_has_probe_thumbnail(true);
+                            });
+                        });
+                    });
+                }
             }
             Err(err) => {
                 self.main
@@ -5343,6 +5837,22 @@ impl ControllerState {
                 (!folder.trim().is_empty()).then_some(folder)
             });
 
+            let check_direct_on_submit = tab == 0 && self.add_state.probe.is_none();
+            let http_fallback_req = check_direct_on_submit.then(|| AddHttpDownloadRequest {
+                url: source.clone(),
+                filename: filename.clone(),
+                save_dir: save_dir.clone(),
+                max_connections: Some(max_conn),
+                queue_id: selected_queue_id.clone(),
+                headers: headers.clone(),
+                referrer: None,
+                expected_sha256: sha.clone(),
+                expected_size_bytes: None,
+                start_paused: false,
+                overwrite_existing: false,
+                mirror_urls: Vec::new(),
+                ..AddHttpDownloadRequest::default()
+            });
             let req = AddMediaDownloadRequest {
                 url: source,
                 format_id,
@@ -5380,7 +5890,18 @@ impl ControllerState {
                 ..Default::default()
             };
             self.runtime.spawn(async move {
-                let res = app_c.add_media_download(req).await;
+                let res = if let Some(http_req) = http_fallback_req {
+                    if app_c
+                        .should_route_as_direct_http(&http_req.url, &http_req.headers)
+                        .await
+                    {
+                        app_c.add_http_download(http_req).await
+                    } else {
+                        app_c.add_media_download(req).await
+                    }
+                } else {
+                    app_c.add_media_download(req).await
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     with_controller(|ctrl| {
                         ctrl.finish_add_submission(expected_gen, res.map(|_| ()))
@@ -5503,11 +6024,13 @@ impl ControllerState {
 
     fn close_settings_dialog(&self) {
         self.main.set_settings_open(false);
+        self.main.set_set_speed_unit_bits(self.speed_unit_bits);
         self.main.set_set_proxy_password("".into());
         self.main.set_set_debrid_user("".into());
         self.main.set_set_debrid_secret("".into());
         self.main.set_set_pair_code("".into());
         self.main.set_set_site_login_password("".into());
+        self.main.invoke_focus_shortcuts();
     }
 
     fn sync_network_secrets(&self, settings: &AppSettings) {
@@ -5849,7 +6372,8 @@ impl ControllerState {
                     .filter(|&seeds| seeds <= 10_000)
                     .ok_or("Enter a whole seed count up to 10000.")
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|&seeds| seeds != 0);
         seeding.stop_seeding_on_limit = self.main.get_set_bt_stop_seeding_on_limit();
         settings.torrent_excluded_patterns =
             slipstream_torrent::ExcludedFilePatterns::from_multiline(
@@ -6100,156 +6624,160 @@ impl ControllerState {
         });
     }
 
+    fn populate_settings_dialog_fields(&mut self, s: AppSettings) {
+        self.load_bittorrent_settings(&s);
+        self.load_power_settings(&s);
+        self.load_network_settings(&s);
+        self.main.set_set_theme_index(match s.theme {
+            ThemeMode::System => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::Light => 2,
+        });
+        self.main.set_set_accent_index(match s.accent {
+            AccentMode::Blue => 0,
+            AccentMode::Mono => 1,
+        });
+        self.main
+            .set_set_default_download_dir(display_path(&s.default_download_dir).into());
+        self.main
+            .set_set_default_connections(s.default_connections.to_string().into());
+        self.main
+            .set_set_max_concurrent(s.max_concurrent_downloads.to_string().into());
+        self.main.set_set_speed_limit_mbps(
+            s.global_speed_limit_bps
+                .map(|bps| {
+                    format!("{:.2}", bps as f64 / 1_048_576.0)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned()
+                })
+                .unwrap_or_default()
+                .into(),
+        );
+        self.main.set_set_close_to_tray(s.close_to_tray_hibernate);
+        self.main.set_set_hide_tray_icon(s.hide_tray_icon);
+        self.main.set_set_show_row_numbers(s.show_row_numbers);
+        self.main.set_set_show_seeds_column(s.show_seeds_column);
+        self.main.set_set_auto_defender_scan(s.auto_defender_scan);
+        self.main.set_set_monitor_clipboard(s.monitor_clipboard);
+        self.main
+            .set_set_click_n_load_enabled(s.click_n_load_active());
+        self.main.set_set_launch_on_startup(s.launch_on_startup);
+        self.main.set_set_launch_minimized(s.launch_minimized);
+        self.main.set_set_notify_on_complete(s.notify_on_complete);
+        self.main.set_set_sound_on_complete(s.sound_on_complete);
+        self.main.set_set_show_drop_basket(s.show_drop_basket);
+        self.main
+            .set_set_show_download_dialog(s.show_download_dialog);
+        self.main
+            .set_set_show_progress_dialog(s.show_progress_dialog);
+        self.main
+            .set_set_auto_close_progress_dialog(s.auto_close_progress_dialog);
+        self.main
+            .set_set_show_complete_dialog(s.show_complete_dialog);
+        self.main.set_set_update_mode_index(match s.update_mode {
+            UpdateMode::Auto => 0,
+            UpdateMode::Manual => 1,
+        });
+        self.main
+            .set_set_ytdlp_override(s.ytdlp_path.unwrap_or_default().into());
+        self.main
+            .set_set_ffmpeg_override(s.ffmpeg_path.unwrap_or_default().into());
+
+        // Automation tab fields
+        self.main.set_set_alt_speed_enabled(s.alt_speed_enabled);
+        self.main.set_set_alt_speed_kbps(
+            (s.alt_speed_limit_bps.unwrap_or(512 * 1024) / 1024)
+                .max(16)
+                .to_string()
+                .into(),
+        );
+        self.main
+            .set_set_schedule_mode_index(match s.schedule.mode {
+                ScheduleMode::Disabled => 0,
+                ScheduleMode::OffPeakWindow => 1,
+                ScheduleMode::SnailWindow => 2,
+            });
+        self.main
+            .set_set_schedule_start(format_minute_of_day(s.schedule.start_minute_of_day).into());
+        self.main
+            .set_set_schedule_end(format_minute_of_day(s.schedule.end_minute_of_day).into());
+        self.main
+            .set_set_schedule_weekdays(s.schedule.weekdays_only);
+        self.main.set_set_schedule_limit_kbps(
+            (s.schedule.window_speed_limit_bps.unwrap_or(512 * 1024) / 1024)
+                .max(16)
+                .to_string()
+                .into(),
+        );
+        self.main
+            .set_set_schedule_pause_outside(s.schedule.post_window_pause);
+        self.main
+            .set_set_schedule_stop_torrents(s.schedule.stop_torrents_at_end);
+        self.main.set_set_guard_enabled(s.bandwidth_guard.enabled);
+        self.main
+            .set_set_guard_fullscreen(s.bandwidth_guard.throttle_on_fullscreen);
+        self.main
+            .set_set_guard_pause(s.bandwidth_guard.pause_instead_of_throttle);
+        self.main.set_set_guard_limit_kbps(
+            (s.bandwidth_guard.guard_speed_limit_bps / 1024)
+                .max(16)
+                .to_string()
+                .into(),
+        );
+        self.main
+            .set_set_guard_processes(s.bandwidth_guard.watched_processes.join(", ").into());
+        self.settings_initial_alt_speed = s.alt_speed_enabled;
+        self.draft_queues = s.queues;
+        self.draft_watch_folders = s.watch_folders;
+        self.sync_settings_automation_models();
+        self.main.set_set_new_queue_name("".into());
+        self.main.set_set_new_queue_concurrent("2".into());
+        self.main.set_set_new_queue_post_action(0);
+        self.main.set_set_watch_delete_after_add(false);
+        self.main
+            .set_set_watch_post_action_index(match s.torrent_watch_post_action.as_str() {
+                "rename" => 1,
+                "recycle" => 2,
+                _ => 0,
+            });
+        self.main.set_set_watch_save_dir(
+            s.torrent_watch_save_dir
+                .as_deref()
+                .map(display_path)
+                .unwrap_or_default()
+                .into(),
+        );
+        let watch_queue_idx = s
+            .torrent_watch_queue
+            .as_deref()
+            .and_then(|qid| self.draft_queues.iter().position(|q| q.id == qid))
+            .map_or(0, |idx| idx as i32 + 1);
+        self.main.set_set_watch_queue_index(watch_queue_idx);
+        self.main
+            .set_set_auto_extract_enabled(s.auto_extract.enabled);
+        self.main
+            .set_set_auto_extract_subfolder(s.auto_extract.create_subfolder);
+        self.main
+            .set_set_auto_extract_overwrite(s.auto_extract.overwrite_existing);
+        self.main
+            .set_set_auto_extract_delete(s.auto_extract.delete_archive_after_extract);
+    }
+
     fn open_settings_dialog(&mut self) {
         if let Some(app) = &self.app {
             let s = app.settings();
-            self.load_bittorrent_settings(&s);
-            self.load_power_settings(&s);
-            self.load_network_settings(&s);
-            self.main.set_set_theme_index(match s.theme {
-                ThemeMode::System => 0,
-                ThemeMode::Dark => 1,
-                ThemeMode::Light => 2,
-            });
-            self.main.set_set_accent_index(match s.accent {
-                AccentMode::Blue => 0,
-                AccentMode::Mono => 1,
-            });
-            self.main
-                .set_set_default_download_dir(display_path(&s.default_download_dir).into());
-            self.main
-                .set_set_default_connections(s.default_connections.to_string().into());
-            self.main
-                .set_set_max_concurrent(s.max_concurrent_downloads.to_string().into());
-            self.main.set_set_speed_limit_mbps(
-                s.global_speed_limit_bps
-                    .map(|bps| {
-                        format!("{:.2}", bps as f64 / 1_048_576.0)
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_owned()
-                    })
-                    .unwrap_or_default()
-                    .into(),
-            );
-            self.main.set_set_close_to_tray(s.close_to_tray_hibernate);
-            self.main.set_set_hide_tray_icon(s.hide_tray_icon);
-            self.main.set_set_show_row_numbers(s.show_row_numbers);
-            self.main.set_set_show_seeds_column(s.show_seeds_column);
-            self.main.set_set_auto_defender_scan(s.auto_defender_scan);
-            self.main.set_set_monitor_clipboard(s.monitor_clipboard);
-            self.main
-                .set_set_click_n_load_enabled(s.click_n_load_active());
-            self.main.set_set_launch_on_startup(s.launch_on_startup);
-            self.main.set_set_launch_minimized(s.launch_minimized);
-            self.main.set_set_notify_on_complete(s.notify_on_complete);
-            self.main.set_set_sound_on_complete(s.sound_on_complete);
+            self.populate_settings_dialog_fields(s);
             self.main
                 .set_set_show_drop_basket(self.main.get_show_drop_basket());
-            self.main
-                .set_set_show_download_dialog(s.show_download_dialog);
-            self.main
-                .set_set_show_progress_dialog(s.show_progress_dialog);
-            self.main
-                .set_set_auto_close_progress_dialog(s.auto_close_progress_dialog);
-            self.main
-                .set_set_show_complete_dialog(s.show_complete_dialog);
-            self.main.set_set_update_mode_index(match s.update_mode {
-                UpdateMode::Auto => 0,
-                UpdateMode::Manual => 1,
-            });
-            self.main
-                .set_set_ytdlp_override(s.ytdlp_path.unwrap_or_default().into());
-            self.main
-                .set_set_ffmpeg_override(s.ffmpeg_path.unwrap_or_default().into());
-
-            // Automation tab fields
-            self.main.set_set_alt_speed_enabled(s.alt_speed_enabled);
-            self.main.set_set_alt_speed_kbps(
-                (s.alt_speed_limit_bps.unwrap_or(512 * 1024) / 1024)
-                    .max(16)
-                    .to_string()
-                    .into(),
-            );
-            self.main
-                .set_set_schedule_mode_index(match s.schedule.mode {
-                    ScheduleMode::Disabled => 0,
-                    ScheduleMode::OffPeakWindow => 1,
-                    ScheduleMode::SnailWindow => 2,
-                });
-            self.main.set_set_schedule_start(
-                format_minute_of_day(s.schedule.start_minute_of_day).into(),
-            );
-            self.main
-                .set_set_schedule_end(format_minute_of_day(s.schedule.end_minute_of_day).into());
-            self.main
-                .set_set_schedule_weekdays(s.schedule.weekdays_only);
-            self.main.set_set_schedule_limit_kbps(
-                (s.schedule.window_speed_limit_bps.unwrap_or(512 * 1024) / 1024)
-                    .max(16)
-                    .to_string()
-                    .into(),
-            );
-            self.main
-                .set_set_schedule_pause_outside(s.schedule.post_window_pause);
-            self.main
-                .set_set_schedule_stop_torrents(s.schedule.stop_torrents_at_end);
-            self.main.set_set_guard_enabled(s.bandwidth_guard.enabled);
-            self.main
-                .set_set_guard_fullscreen(s.bandwidth_guard.throttle_on_fullscreen);
-            self.main
-                .set_set_guard_pause(s.bandwidth_guard.pause_instead_of_throttle);
-            self.main.set_set_guard_limit_kbps(
-                (s.bandwidth_guard.guard_speed_limit_bps / 1024)
-                    .max(16)
-                    .to_string()
-                    .into(),
-            );
-            self.main
-                .set_set_guard_processes(s.bandwidth_guard.watched_processes.join(", ").into());
             self.settings_session_id = self.settings_session_id.wrapping_add(1);
             self.main.set_set_saving(false);
-            self.settings_initial_alt_speed = s.alt_speed_enabled;
-            self.draft_queues = s.queues;
-            self.draft_watch_folders = s.watch_folders;
-            self.sync_settings_automation_models();
-            self.main.set_set_new_queue_name("".into());
-            self.main.set_set_new_queue_concurrent("2".into());
-            self.main.set_set_new_queue_post_action(0);
-            self.main.set_set_watch_delete_after_add(false);
-            self.main
-                .set_set_watch_post_action_index(match s.torrent_watch_post_action.as_str() {
-                    "rename" => 1,
-                    "recycle" => 2,
-                    _ => 0,
-                });
-            self.main.set_set_watch_save_dir(
-                s.torrent_watch_save_dir
-                    .as_deref()
-                    .map(display_path)
-                    .unwrap_or_default()
-                    .into(),
-            );
-            let watch_queue_idx = s
-                .torrent_watch_queue
-                .as_deref()
-                .and_then(|qid| self.draft_queues.iter().position(|q| q.id == qid))
-                .map_or(0, |idx| idx as i32 + 1);
-            self.main.set_set_watch_queue_index(watch_queue_idx);
-            self.main
-                .set_set_auto_extract_enabled(s.auto_extract.enabled);
-            self.main
-                .set_set_auto_extract_subfolder(s.auto_extract.create_subfolder);
-            self.main
-                .set_set_auto_extract_overwrite(s.auto_extract.overwrite_existing);
-            self.main
-                .set_set_auto_extract_delete(s.auto_extract.delete_archive_after_extract);
             self.main.set_set_backup_notice("".into());
-
             self.main.set_set_error_text("".into());
             self.refresh_toolchain_and_browsers();
         }
         self.main.set_settings_open(true);
+        self.main.invoke_focus_settings();
         self.refresh_media_helpers();
         self.refresh_vpn_adapters();
     }
@@ -6737,8 +7265,29 @@ impl ControllerState {
                     ctrl.exit_countdown_remaining -= 1;
                     if ctrl.exit_countdown_remaining <= 0 {
                         ctrl.exit_countdown_timer.stop();
+                        ctrl.exit_countdown_remaining = 0;
                         ctrl.main.set_exit_countdown_active(false);
-                        let _ = slint::quit_event_loop();
+                        if let Some(app) = ctrl.app.clone() {
+                            ctrl.runtime.spawn(async move {
+                                if app.has_active_work().await {
+                                    let _ = slint::invoke_from_event_loop(|| {
+                                        with_controller(|ctrl| {
+                                            ctrl.show_toast(
+                                                "Automatic exit canceled — active work in progress",
+                                                false,
+                                            );
+                                        });
+                                    });
+                                } else {
+                                    app.quit().await;
+                                    let _ = slint::invoke_from_event_loop(|| {
+                                        let _ = slint::quit_event_loop();
+                                    });
+                                }
+                            });
+                        } else {
+                            let _ = slint::quit_event_loop();
+                        }
                     } else {
                         ctrl.main
                             .set_exit_countdown_seconds(ctrl.exit_countdown_remaining);
@@ -6767,18 +7316,25 @@ impl ControllerState {
                 return;
             };
             let weak = mini.as_weak();
+            let drag_armed = Arc::new(AtomicBool::new(false));
+            let drag_armed_cb = drag_armed.clone();
             mini.on_start_drag(move || {
                 if let Some(win) = weak.upgrade() {
+                    drag_armed_cb.store(true, Ordering::Relaxed);
                     drag_slint_window(win.window());
-                    let w2 = win.as_weak();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_controller(|ctrl| {
-                            if let Some(w) = w2.upgrade() {
-                                ctrl.remember_dialog_position("mini", w.window(), 0);
-                            }
-                        });
-                    });
                 }
+            });
+            wire_remember_moved_position(&mini, "mini", 0, drag_armed, false);
+            mini.window().on_close_requested(|| {
+                with_controller(|ctrl| {
+                    if let Some(m) = ctrl.mini_mode.as_ref().map(|m| m.clone_strong()) {
+                        ctrl.remember_dialog_position("mini", m.window(), 0);
+                    }
+                });
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_controller(ControllerState::show_main_window);
+                });
+                slint::CloseRequestResponse::HideWindow
             });
             mini.on_restore_clicked(|| {
                 with_controller(|ctrl| {
@@ -6807,7 +7363,6 @@ impl ControllerState {
             mini.set_items(self.mini_mode_items_model.clone().into());
             self.mini_mode = Some(mini);
         }
-        self.sync_mini_mode();
         let saved = self.saved_dialog_position("mini");
         if let Some(mini) = &self.mini_mode {
             set_win_theme!(mini, self.is_light, self.is_mono);
@@ -6816,6 +7371,7 @@ impl ControllerState {
             win32::position_window_at(hwnd_of(mini.window()), saved, 0);
             let _ = self.main.hide();
         }
+        self.sync_mini_mode();
     }
 
     fn sync_mini_mode(&mut self) {
@@ -6826,7 +7382,7 @@ impl ControllerState {
         let Some(batch) = &self.last_batch else {
             return;
         };
-        let speed_bits = self.main.get_set_speed_unit_bits();
+        let speed_bits = self.speed_unit_bits;
         mini.set_speed_text(format_speed_with_unit(batch.aggregate_down_bps, speed_bits).into());
         mini.set_active_count(batch.active_count as i32);
 
@@ -6910,15 +7466,30 @@ impl ControllerState {
     }
 
     fn stats_toggle_enabled(&mut self, enabled: bool) {
-        let Some(app) = self.app.clone() else { return };
+        if self.app.is_none() {
+            return;
+        }
+        self.main.set_stats_enabled(enabled);
         self.main.set_set_stats_enabled(enabled);
-        self.runtime.spawn(async move {
-            let _ = app
-                .update_settings(|s| {
-                    s.stats_enabled = enabled;
-                })
-                .await;
-        });
+        self.queue_settings_save(
+            move |settings| {
+                settings.stats_enabled = enabled;
+            },
+            move |ctrl, result| {
+                if let Err(error) = result {
+                    let actual = ctrl
+                        .app
+                        .as_ref()
+                        .map_or(!enabled, |app| app.settings().stats_enabled);
+                    ctrl.main.set_stats_enabled(actual);
+                    ctrl.main.set_set_stats_enabled(actual);
+                    ctrl.show_toast(
+                        format!("Could not update statistics setting: {error}"),
+                        true,
+                    );
+                }
+            },
+        );
     }
 
     fn stats_reset(&mut self) {
@@ -6951,27 +7522,50 @@ impl ControllerState {
 
     fn change_transfer_connections(&mut self, id: &str, delta: i32) {
         let Some(app) = self.app.clone() else { return };
+        if let Some(t) = self.transfer(id) {
+            if t.kind != TransferKind::Http
+                || matches!(
+                    t.status,
+                    TransferStatus::Completed | TransferStatus::Canceled
+                )
+            {
+                return;
+            }
+        }
         let target = self
             .transfer(id)
             .map(|t| compute_next_connections(t, delta))
             .unwrap_or_else(|| (1 + delta).clamp(1, 32) as u8);
-        match app.set_transfer_connections(id, target) {
-            Ok(applied) => {
-                if let Some(batch) = self.last_batch.as_mut() {
-                    if let Some(t) = batch.transfers.iter_mut().find(|t| t.id == id) {
-                        t.max_connections = applied;
+        let id = id.to_owned();
+        self.runtime.spawn(async move {
+            let id_for_call = id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                app.set_transfer_connections(&id_for_call, target)
+            })
+            .await
+            .map_err(|err| format!("Connection update task failed: {err}"))
+            .and_then(|inner| inner);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| match res {
+                    Ok(applied) => {
+                        if let Some(batch) = ctrl.last_batch.as_mut() {
+                            if let Some(t) = batch.transfers.iter_mut().find(|t| t.id == id) {
+                                t.max_connections = applied;
+                            }
+                        }
+                        if let Some(entry) = ctrl.progress_windows.get_mut(&id) {
+                            entry.snapshot.max_connections = applied;
+                            entry.window.set_connections_count(i32::from(applied));
+                        }
+                        ctrl.refresh_views();
+                        ctrl.show_toast(format!("Connections adjusted to {applied}"), false);
                     }
-                }
-                if let Some(entry) = self.progress_windows.get_mut(id) {
-                    entry.snapshot.max_connections = applied;
-                }
-                self.refresh_views();
-                self.show_toast(format!("Connections adjusted to {applied}"), false);
-            }
-            Err(err) => {
-                self.show_toast(format!("Could not adjust connections: {err}"), true);
-            }
-        }
+                    Err(err) => {
+                        ctrl.show_toast(format!("Could not adjust connections: {err}"), true);
+                    }
+                });
+            });
+        });
     }
 
     fn preview_transfer(&mut self, id: &str) {
@@ -7150,16 +7744,44 @@ impl ControllerState {
             .ok()
             .flatten();
             let Some(path) = picked else { return };
-            let res = app.import_download_list_backup(Path::new(&path)).await;
+            let res = app
+                .import_download_list_backup_detailed(Path::new(&path))
+                .await;
             let batch = app.snapshot().await;
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|ctrl| {
                     ctrl.apply_telemetry(batch);
                     match res {
-                        Ok(count) => ctrl.show_toast(
-                            format!("Imported {count} downloads from backup (paused)"),
-                            false,
-                        ),
+                        Ok(summary) if summary.added > 0 && summary.skipped > 0 => {
+                            ctrl.show_toast(
+                                format!(
+                                    "Imported {} downloads (paused), skipped {}",
+                                    summary.added, summary.skipped
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(summary) if summary.added > 0 => {
+                            ctrl.show_toast(
+                                format!(
+                                    "Imported {} downloads from backup (paused)",
+                                    summary.added
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(summary) if summary.skipped > 0 => {
+                            let reason = summary
+                                .errors
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "All backup entries were skipped.".into());
+                            ctrl.show_toast(
+                                format!("Skipped {} backup entries: {reason}", summary.skipped),
+                                true,
+                            );
+                        }
+                        Ok(_) => ctrl.show_toast("No downloads found in backup", false),
                         Err(e) => ctrl.show_toast(format!("Import failed: {e}"), true),
                     }
                 });
@@ -7196,6 +7818,9 @@ impl ControllerState {
 
     fn apply_granular_settings(&mut self) {
         let Some(app) = self.app.clone() else { return };
+        if self.main.get_set_saving() {
+            return;
+        }
         let path = self.main.get_set_granular_backup_path().to_string();
         if path.is_empty() {
             return;
@@ -7226,15 +7851,24 @@ impl ControllerState {
         if self.main.get_set_import_sec_queues() {
             sections.push(SettingsSection::Queues);
         }
+        let session = self.settings_session_id;
+        let current_tab = self.main.get_set_settings_tab();
         self.runtime.spawn(async move {
             let res = app
                 .import_settings_sections(Path::new(&path), &sections)
                 .await;
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|ctrl| match res {
-                    Ok(_) => {
-                        ctrl.main.set_set_granular_backup_path("".into());
-                        ctrl.main.set_set_granular_backup_summary("".into());
+                    Ok(updated) => {
+                        ctrl.load_preferences(&updated);
+                        ctrl.refresh_theme_from_settings();
+                        if ctrl.settings_session_is_open(session) {
+                            ctrl.populate_settings_dialog_fields(updated);
+                            ctrl.main.set_set_settings_tab(current_tab);
+                            ctrl.main.set_set_granular_backup_path("".into());
+                            ctrl.main.set_set_granular_backup_summary("".into());
+                            ctrl.main.invoke_focus_settings();
+                        }
                         ctrl.show_toast("Imported selected settings sections", false);
                     }
                     Err(e) => ctrl.show_toast(format!("Granular import failed: {e}"), true),
@@ -7245,26 +7879,7 @@ impl ControllerState {
 
     fn torrent_file_filter_changed(&mut self, filter: String) {
         self.torrent_file_filter = filter.trim().to_ascii_lowercase();
-        let Some(selected_id) = self.selection.selected_id.clone() else {
-            return;
-        };
-        if let Some(files) = self.torrent_files.get(&selected_id) {
-            let filtered: Vec<TorrentFileEntry> = if self.torrent_file_filter.is_empty() {
-                files.clone()
-            } else {
-                files
-                    .iter()
-                    .filter(|f| {
-                        f.relative_path
-                            .to_ascii_lowercase()
-                            .contains(&self.torrent_file_filter)
-                    })
-                    .cloned()
-                    .collect()
-            };
-            let selection = self.torrent_file_selections.get(&selected_id);
-            self.models.update_inspector_files(&filtered, selection);
-        }
+        self.refresh_inspector_files();
     }
 
     fn torrent_cycle_file_priority(&mut self, id: &str, index: i32, current: i32) {
@@ -7288,6 +7903,22 @@ impl ControllerState {
                             .entry(id.clone())
                             .or_default()
                             .insert(file_index, next);
+                        let selected = next != slipstream_torrent::FilePriority::Skip;
+                        if let Some(files) = ctrl.torrent_files.get_mut(&id) {
+                            if let Some(file) = files.iter_mut().find(|f| f.index == file_index) {
+                                file.selected = selected;
+                            }
+                        }
+                        if let Some(selection) = ctrl.torrent_file_selections.get_mut(&id) {
+                            if selected {
+                                selection.insert(file_index);
+                            } else {
+                                selection.remove(&file_index);
+                            }
+                        }
+                        if ctrl.selection.selected_id.as_deref() == Some(&id) {
+                            ctrl.refresh_inspector_files();
+                        }
                         ctrl.poll_torrent_files(id);
                         ctrl.show_toast(format!("File priority set to {next:?}"), false);
                     }
@@ -7358,10 +7989,18 @@ impl ControllerState {
         let id = id.to_owned();
         let default_name = self
             .transfer(&id)
-            .map(|t| format!("{}.torrent", t.filename))
+            .map(|t| sanitize_torrent_export_filename(&t.filename))
             .unwrap_or_else(|| "export.torrent".into());
         let owner = hwnd_of(self.main.window());
         self.runtime.spawn(async move {
+            if let Err(err) = app.can_export_torrent_file(&id).await {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| {
+                        ctrl.show_toast(format!("Could not save .torrent: {err}"), true);
+                    });
+                });
+                return;
+            }
             let picked = tokio::task::spawn_blocking(move || {
                 win32::pick_save_torrent_file(owner, &default_name)
             })
@@ -7386,8 +8025,12 @@ impl ControllerState {
         } else {
             text.trim()
                 .parse::<u32>()
-                .map(Some)
-                .map_err(|_| "Enter a whole seed count or leave blank for global".to_owned())
+                .ok()
+                .filter(|&seeds| seeds <= 10_000)
+                .map(|seeds| (seeds != 0).then_some(seeds))
+                .ok_or_else(|| {
+                    "Enter a whole seed count up to 10000, or 0 / blank for global".to_owned()
+                })
         };
         let value = match parsed {
             Ok(v) => v,
@@ -7407,6 +8050,135 @@ impl ControllerState {
             });
         });
     }
+}
+
+fn sanitize_torrent_export_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let without_ext =
+        if trimmed.len() >= 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(".torrent") {
+            &trimmed[..trimmed.len() - 8]
+        } else {
+            trimmed
+        };
+    let mut sanitized = String::with_capacity(without_ext.len());
+    for ch in without_ext.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    let stem = sanitized.trim().trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        "export.torrent".into()
+    } else {
+        format!("{stem}.torrent")
+    }
+}
+
+async fn fetch_probe_thumbnail_rgba(app: &AppState, raw_url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    const MAX_THUMBNAIL_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_REDIRECTS: usize = 3;
+
+    let mut candidates = vec![raw_url.trim().to_owned()];
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let lower_host = host.to_ascii_lowercase();
+            let path = parsed.path();
+            if (lower_host == "i.ytimg.com" || lower_host.ends_with(".ytimg.com"))
+                && path.contains("/vi_webp/")
+                && path.to_ascii_lowercase().ends_with(".webp")
+            {
+                let mut jpg_url = parsed.clone();
+                let replaced = path.replacen("/vi_webp/", "/vi/", 1);
+                let jpg_path = format!("{}.jpg", &replaced[..replaced.len() - 5]);
+                jpg_url.set_path(&jpg_path);
+                candidates.push(jpg_url.into());
+            }
+        }
+    }
+
+    let proxy = app.http_proxy_config().ok();
+    let client = slipstream_engine::listing_client_with_proxy(proxy.as_ref(), false).ok()?;
+
+    for candidate in candidates {
+        let mut current = match slipstream_protocol::validate_http_url(&candidate) {
+            Ok(url) if url.username().is_empty() && url.password().is_none() => url,
+            _ => continue,
+        };
+        let mut body: Option<Vec<u8>> = None;
+        for _hop in 0..=MAX_REDIRECTS {
+            if crate::rss::check_http_host(&current, false).await.is_err() {
+                break;
+            }
+            let Ok(mut resp) = client
+                .get(current.clone())
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            else {
+                break;
+            };
+            if resp.status().is_redirection() {
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    break;
+                };
+                let Ok(joined) = current.join(loc) else {
+                    break;
+                };
+                let Ok(next) = slipstream_protocol::validate_http_url(joined.as_str()) else {
+                    break;
+                };
+                if !next.username().is_empty() || next.password().is_some() {
+                    break;
+                }
+                current = next;
+                continue;
+            }
+            if !resp.status().is_success() {
+                break;
+            }
+            if resp
+                .content_length()
+                .is_some_and(|len| len > MAX_THUMBNAIL_BYTES as u64)
+            {
+                break;
+            }
+            let mut buf = Vec::new();
+            let mut ok = true;
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if buf.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_BYTES {
+                    ok = false;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            if ok && !buf.is_empty() {
+                body = Some(buf);
+            }
+            break;
+        }
+        let Some(bytes) = body else {
+            continue;
+        };
+        let decoded = tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&bytes).ok()?;
+            let resized = img.thumbnail(192, 104).into_rgba8();
+            let (w, h) = resized.dimensions();
+            (w > 0 && h > 0).then(|| (w, h, resized.into_raw()))
+        })
+        .await
+        .ok()
+        .flatten();
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    None
 }
 
 fn wire_main_callbacks(main: &MainWindow) {
@@ -7669,6 +8441,7 @@ fn wire_main_callbacks(main: &MainWindow) {
             ctrl.update_grabber_selection_count();
         });
     });
+    main.on_grabber_clear_inbox_clicked(|| with_controller(ControllerState::clear_site_grabber));
     main.on_grabber_toggle_item_clicked(|index| {
         with_controller(|ctrl| {
             let Ok(index) = usize::try_from(index) else {
@@ -7741,7 +8514,7 @@ fn wire_main_callbacks(main: &MainWindow) {
     });
 
     main.on_stop_transfer(|id| {
-        with_controller(|ctrl| ctrl.toggle_transfer_pause(&id, false));
+        with_controller(|ctrl| ctrl.stop_transfer(&id));
     });
 
     main.on_request_remove_transfer(|id| {
@@ -9019,6 +9792,13 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
         is_light,
         is_mono,
         is_maximized: false,
+        speed_unit_bits: app
+            .as_ref()
+            .is_some_and(|app| app.settings().speed_unit == "bits"),
+        confirm_cascade_counter: 0,
+        progress_cascade_counter: 0,
+        complete_cascade_counter: 0,
+        position_save_timers: HashMap::new(),
         last_batch: None,
         speed_history: VecDeque::with_capacity(MAX_SPEED_SAMPLES),
         expanded_playlists: HashSet::new(),
@@ -9216,6 +9996,16 @@ pub fn run_app_with_options(demo_mode: bool, mut options: DaemonOptions) -> Resu
                     Some("resume_all") => with_controller(|ctrl| ctrl.set_all_paused(false)),
                     Some("drop_basket") => with_controller(ControllerState::toggle_drop_basket),
                     Some("quit") => with_controller(|ctrl| {
+                        if let Some(basket) = ctrl.drop_basket.as_ref().map(|b| b.clone_strong()) {
+                            if basket.window().is_visible() {
+                                ctrl.remember_dialog_position("drop_basket", basket.window(), 0);
+                            }
+                        }
+                        if let Some(mini) = ctrl.mini_mode.as_ref().map(|m| m.clone_strong()) {
+                            if mini.window().is_visible() {
+                                ctrl.remember_dialog_position("mini", mini.window(), 0);
+                            }
+                        }
                         if let Some(a) = &ctrl.app {
                             let ac = a.clone();
                             ctrl.runtime.spawn(async move { ac.quit().await });
@@ -9319,15 +10109,19 @@ mod tests {
 
     #[test]
     fn fast_downloads_skip_only_automatic_progress_with_auto_close() {
-        use TransferStatus::{Active, Completed, Failed};
+        use TransferStatus::{Active, Completed, Failed, Seeding};
 
         let automatic = TransferDialog::AutomaticProgress;
         assert!(automatic.skip_completed(Completed, Some(Active), true));
         assert!(automatic.skip_completed(Active, Some(Completed), true));
+        assert!(automatic.skip_completed(Seeding, Some(Active), true));
+        assert!(automatic.skip_completed(Active, Some(Seeding), true));
+        assert!(!automatic.skip_completed(Seeding, None, false));
         assert!(!automatic.skip_completed(Active, None, true));
         assert!(!automatic.skip_completed(Completed, None, false));
         assert!(!automatic.skip_completed(Failed, None, true));
         assert!(!TransferDialog::Progress.skip_completed(Completed, None, true));
+        assert!(!TransferDialog::Progress.skip_completed(Seeding, None, true));
     }
 
     #[tokio::test]
@@ -9506,6 +10300,7 @@ mod tests {
 
         main.set_add_open(false);
         main.set_settings_open(true);
+        let mut expected_viewport: Option<f32> = None;
         for tab in [0, 1, 2, 3, 4] {
             main.set_set_settings_tab(tab);
             let (width, viewport, content) = widest_scroll(main.window());
@@ -9513,8 +10308,16 @@ mod tests {
                 width > 550.0 && viewport > 0.0 && content >= viewport,
                 "Settings tab {tab}: {width}, {viewport}, {content}"
             );
+            if let Some(prev) = expected_viewport {
+                assert!(
+                    (viewport - prev).abs() < 1.0,
+                    "Settings tab {tab} viewport height jumped: {viewport} vs {prev}"
+                );
+            } else {
+                expected_viewport = Some(viewport);
+            }
             if tab == 0 {
-                assert!(content > viewport, "Network settings should overflow");
+                assert!(content > viewport, "General settings should overflow");
             }
         }
     }
@@ -9719,13 +10522,14 @@ mod tests {
     fn transfer_rows_keep_the_same_segment_model_when_only_a_segment_changes() {
         let mut transfer = demo_telemetry_batch().transfers.remove(0);
         let mut segment_models = HashMap::new();
-        let before = transfer_to_row(&transfer, false, 1, false, &mut segment_models);
+        let before = transfer_to_row(&transfer, false, 1, false, false, &mut segment_models);
         let rows = VecModel::from(vec![before.clone()]);
         transfer.ui_segments[15] = 0.5;
-        let after = transfer_to_row(&transfer, false, 1, false, &mut segment_models);
+        let after = transfer_to_row(&transfer, false, 1, false, false, &mut segment_models);
 
         assert!(same_transfer_row(&before, &after));
         assert_eq!(before.row_number_text.as_str(), "1");
+        assert_eq!(before.seeds_text.as_str(), "18");
         assert_eq!(before.segments, after.segments);
         reconcile_vec_model_by_key(&rows, vec![after], |row| row.id.as_str(), same_transfer_row);
         assert_eq!(rows.row_data(0).unwrap().segments.row_count(), 16);
@@ -9758,6 +10562,19 @@ mod tests {
     fn batch_hint_counts_unique_urls_and_supports_ef2_blocks() {
         let text = "\u{feff}# List\n<\nhttps://example.org/file.zip#one\nReferer: https://example.net\nhttps://ignored.example/test\n>\nhttps://example.org/file.zip#two\nnot a URL\nhttps://example.org/other.zip";
         assert_eq!(batch_url_count(text), 2);
+
+        assert_eq!(
+            batch_url_count("https://example.org/part-[001..004].bin"),
+            4
+        );
+        assert_eq!(batch_url_count("https://example.org/part-[001-004].bin"), 4);
+        let hex40 = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(batch_url_count(&format!("btih:{hex40}")), 1);
+        assert_eq!(batch_url_count(&format!("urn:btih:{hex40}")), 1);
+        assert_eq!(
+            wildcard_batch("https://example.org/part-[001..004].bin").map(|urls| urls.len()),
+            Some(4)
+        );
     }
 
     #[test]
@@ -9765,11 +10582,60 @@ mod tests {
         assert!(should_auto_probe(" https://www.youtube.com/watch?v=demo "));
         assert!(!should_auto_probe("https://example.org/installer.exe"));
         assert!(!should_auto_probe("https://example.org/watch[07-09]"));
+        assert!(!should_auto_probe(
+            "https://example.org/part-[001..004].bin"
+        ));
         assert!(!should_auto_probe("https://example.org/content.torrent"));
         assert!(!should_auto_probe("file:///C:/downloads/movie.mp4"));
         assert!(!should_auto_probe(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
         ));
+    }
+
+    #[test]
+    fn format_pills_sanitize_raw_media_tags_and_torrent_export_filenames() {
+        assert_eq!(clean_format_tag("Mp3_320").as_deref(), Some("MP3 320k"));
+        assert_eq!(clean_format_tag("M4aAac").as_deref(), Some("M4A AAC"));
+        assert_eq!(clean_format_tag("Opus").as_deref(), Some("OPUS"));
+        assert_eq!(clean_format_tag("0"), None);
+        assert_eq!(clean_format_tag("18"), None);
+        assert_eq!(clean_format_tag("137+251"), None);
+        assert_eq!(clean_format_tag("2160p").as_deref(), Some("2160p"));
+
+        let mut media = demo_telemetry_batch().transfers.remove(1);
+        media.format_tags = vec!["0".into()];
+        media.filename = "Apollo_15.webm".into();
+        let mut segs = HashMap::new();
+        let row = transfer_to_row(&media, false, 1, false, true, &mut segs);
+        assert_eq!(row.format_summary.as_str(), "");
+        assert_eq!(row.tag_text.as_str(), "WEBM");
+        assert!(row.speed_text.contains("Mbit/s"), "{}", row.speed_text);
+
+        assert_eq!(
+            sanitize_torrent_export_filename("ubuntu.iso.torrent"),
+            "ubuntu.iso.torrent"
+        );
+        assert_eq!(
+            sanitize_torrent_export_filename("Movie: Part 1? * /test... "),
+            "Movie_ Part 1_ _ _test.torrent"
+        );
+        assert_eq!(sanitize_torrent_export_filename("   "), "export.torrent");
+    }
+
+    #[test]
+    fn progress_window_with_unit_hides_media_speed_tab_and_formats_bits() {
+        use_headless_slint();
+        let mut media = demo_telemetry_batch().transfers.remove(1);
+        media.download_speed_bps = 12_500_000;
+        let win = DownloadProgressWindow::new().unwrap();
+        let models = ProgressModels::default();
+        models.attach(&win);
+        win.set_active_tab(1);
+        populate_progress_window_with_unit(&models, &win, &media, true, true);
+        assert_eq!(win.get_kind().as_str(), "media");
+        assert_eq!(win.get_status().as_str(), "active");
+        assert_eq!(win.get_active_tab(), 0);
+        assert_eq!(win.get_speed_text().as_str(), "100.0 Mbit/s");
     }
 
     #[test]

@@ -610,6 +610,7 @@ export component StyledSelect inherits Rectangle {
                                 root.selected(idx, opt);
                                 root.popup-open = false;
                                 popup.close();
+                                select-fs.focus();
                             }
                         }
                     }
@@ -709,16 +710,30 @@ export component TransferTableRow inherits Rectangle {
 
         if root.show-seeds-column : Rectangle {
             width: 58px;
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.heading ? "Seeds" : root.item.seeds-text;
-                font-family: root.heading ? Theme.font-sans : Theme.font-mono;
-                font-size: 11px;
-                font-weight: root.heading ? Theme.semibold : 400;
-                vertical-alignment: center;
-                overflow: elide;
-                color: Theme.text-2;
+            HorizontalLayout {
+                spacing: 2px;
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.heading ? "Seeds" : root.item.seeds-text;
+                    font-family: root.heading ? Theme.font-sans : Theme.font-mono;
+                    font-size: 11px;
+                    font-weight: root.heading ? Theme.semibold : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    color: root.heading && root.sort-column == "seeds" ? Theme.accent : Theme.text-2;
+                }
+                if root.heading && root.sort-column == "seeds" : Image {
+                    width: 10px;
+                    height: 10px;
+                    y: (parent.height - self.height) / 2;
+                    source: root.sort-ascending ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+                    colorize: Theme.accent;
+                }
+            }
+            if root.heading : TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.sort("seeds"); }
             }
         }
 

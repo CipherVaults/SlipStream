@@ -740,6 +740,8 @@ export component DownloadProgressWindow inherits Window {
     in property <string> playlist-position: "";
     in property <bool> is-paused: false;
     in property <bool> is-completed: false;
+    in property <string> kind: "http";
+    in property <string> status: "";
     in property <bool> can-pause-resume: true;
     in-out property <bool> can-stop: true;
     in property <[float]> segments: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
@@ -854,36 +856,90 @@ export component DownloadProgressWindow inherits Window {
                     spacing: 4px;
                     alignment: start;
 
-                    for tab-spec in [
-                        { idx: 0, label: "Status" },
-                        { idx: 1, label: "Speed limit" },
-                        { idx: 2, label: "On completion" },
-                    ] : Rectangle {
+                    Rectangle {
                         y: 4px;
                         height: 27px;
-                        min-width: tab-txt.preferred-width + 20px;
+                        min-width: tab-status-txt.preferred-width + 20px;
                         border-top-left-radius: 6px;
                         border-top-right-radius: 6px;
-                        background: root.active-tab == tab-spec.idx
+                        background: root.active-tab == 0
                             ? Theme.bg-canvas
-                            : (t-ta.has-hover ? Theme.bg-hover : transparent);
-                        border-width: root.active-tab == tab-spec.idx ? 1px : 0px;
+                            : (tab-status-ta.has-hover ? Theme.bg-hover : transparent);
+                        border-width: root.active-tab == 0 ? 1px : 0px;
                         border-color: Theme.border;
 
-                        tab-txt := Text {
+                        tab-status-txt := Text {
                             min-width: 0px;
                             overflow: elide;
-                            text: tab-spec.label;
+                            text: "Status";
                             font-size: 12px;
-                            font-weight: root.active-tab == tab-spec.idx ? 600 : 500;
-                            color: root.active-tab == tab-spec.idx ? Theme.text-1 : Theme.text-2;
+                            font-weight: root.active-tab == 0 ? 600 : 500;
+                            color: root.active-tab == 0 ? Theme.text-1 : Theme.text-2;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
 
-                        t-ta := TouchArea {
+                        tab-status-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.active-tab = tab-spec.idx; }
+                            clicked => { root.active-tab = 0; }
+                        }
+                    }
+
+                    if root.kind != "media" : Rectangle {
+                        y: 4px;
+                        height: 27px;
+                        min-width: tab-speed-txt.preferred-width + 20px;
+                        border-top-left-radius: 6px;
+                        border-top-right-radius: 6px;
+                        background: root.active-tab == 1
+                            ? Theme.bg-canvas
+                            : (tab-speed-ta.has-hover ? Theme.bg-hover : transparent);
+                        border-width: root.active-tab == 1 ? 1px : 0px;
+                        border-color: Theme.border;
+
+                        tab-speed-txt := Text {
+                            min-width: 0px;
+                            overflow: elide;
+                            text: "Speed limit";
+                            font-size: 12px;
+                            font-weight: root.active-tab == 1 ? 600 : 500;
+                            color: root.active-tab == 1 ? Theme.text-1 : Theme.text-2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        tab-speed-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.active-tab = 1; }
+                        }
+                    }
+
+                    Rectangle {
+                        y: 4px;
+                        height: 27px;
+                        min-width: tab-complete-txt.preferred-width + 20px;
+                        border-top-left-radius: 6px;
+                        border-top-right-radius: 6px;
+                        background: root.active-tab == 2
+                            ? Theme.bg-canvas
+                            : (tab-complete-ta.has-hover ? Theme.bg-hover : transparent);
+                        border-width: root.active-tab == 2 ? 1px : 0px;
+                        border-color: Theme.border;
+
+                        tab-complete-txt := Text {
+                            min-width: 0px;
+                            overflow: elide;
+                            text: "On completion";
+                            font-size: 12px;
+                            font-weight: root.active-tab == 2 ? 600 : 500;
+                            color: root.active-tab == 2 ? Theme.text-1 : Theme.text-2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        tab-complete-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.active-tab = 2; }
                         }
                     }
                 }
@@ -950,10 +1006,10 @@ export component DownloadProgressWindow inherits Window {
                             tone: root.segment-tone;
                         }
 
-                        if !root.is-torrent && !root.is-completed : HorizontalLayout {
+                        if (root.kind == "http" && !root.is-completed && root.status != "canceled") || root.can-preview : HorizontalLayout {
                             spacing: 8px;
                             alignment: space-between;
-                            HorizontalLayout {
+                            if root.kind == "http" && !root.is-completed && root.status != "canceled" : HorizontalLayout {
                                 spacing: 5px;
                                 alignment: start;
                                 Text {
@@ -977,6 +1033,9 @@ export component DownloadProgressWindow inherits Window {
                                     enabled: root.connections-count < 32;
                                     clicked => { root.change-connections(1); }
                                 }
+                            }
+                            if !(root.kind == "http" && !root.is-completed && root.status != "canceled") : Rectangle {
+                                horizontal-stretch: 1;
                             }
                             if root.can-preview : GhostButton {
                                 label: "Preview";
@@ -1109,7 +1168,7 @@ export component DownloadProgressWindow inherits Window {
                 }
             }
 
-            if root.active-tab == 1 : VerticalLayout {
+            if root.active-tab == 1 && root.kind != "media" : VerticalLayout {
                 vertical-stretch: 1;
                 padding: 16px;
                 spacing: 12px;

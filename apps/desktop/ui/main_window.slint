@@ -879,6 +879,8 @@ export component MainWindow inherits Window {
     in property <bool> add-is-direct-http: false;
     in property <string> add-probe-title: "";
     in property <string> add-probe-meta: "";
+    in property <image> add-probe-thumbnail;
+    in property <bool> add-has-probe-thumbnail: false;
     in property <bool> add-is-playlist: false;
     in property <bool> add-can-load-playlist: false;
     in property <bool> add-video-in-playlist-prompt: false;
@@ -1106,10 +1108,10 @@ export component MainWindow inherits Window {
 
     in-out property <bool> grabber-open: false;
     in-out property <string> grabber-target-url: "";
-    in-out property <int> grabber-depth-index: 3;
+    in-out property <int> grabber-depth-index: 1;
     in-out property <bool> grabber-hide-pages: true;
     in-out property <bool> grabber-hide-images: false;
-    in-out property <bool> grabber-same-origin-only: false;
+    in-out property <bool> grabber-same-origin-only: true;
     in-out property <string> grabber-extensions: "";
     in-out property <string> grabber-include-pattern: "";
     in-out property <string> grabber-exclude-pattern: "";
@@ -1269,6 +1271,7 @@ export component MainWindow inherits Window {
     callback grabber-import-clicked();
     callback grabber-filters-changed();
     callback grabber-select-all-clicked(bool);
+    callback grabber-clear-inbox-clicked();
     callback grabber-toggle-item-clicked(int);
     callback grabber-enqueue-selected-clicked();
     callback grabber-close-requested();
@@ -1335,9 +1338,36 @@ export component MainWindow inherits Window {
     changed remove-confirm-open => {
         if (!root.remove-confirm-open) { shortcuts.focus(); }
     }
+    changed settings-open => {
+        if (root.settings-open) {
+            settings-overlay.focus-settings();
+        } else {
+            shortcuts.focus();
+        }
+    }
+    changed add-open => {
+        if (!root.add-open) { shortcuts.focus(); }
+    }
+    changed grabber-open => {
+        if (!root.grabber-open) { shortcuts.focus(); }
+    }
+    changed stats-open => {
+        shortcuts.focus();
+    }
+    changed about-open => {
+        shortcuts.focus();
+    }
 
     public function focus-remove-confirm() {
         remove-confirm-focus.focus();
+    }
+
+    public function focus-settings() {
+        settings-overlay.focus-settings();
+    }
+
+    public function focus-shortcuts() {
+        shortcuts.focus();
     }
 
     shortcuts := FocusScope {
@@ -2612,9 +2642,9 @@ export component MainWindow inherits Window {
                                                         value: root.inspector.ratio-text + " • " + root.inspector.pieces-text;
                                                     }
                                                 }
-                                                if !root.inspector.is-torrent && !root.inspector.is-completed && root.inspector.connections-count > 0 : VerticalLayout {
+                                                if (root.inspector.kind == "http" && !root.inspector.is-completed && root.inspector.status != "canceled" && root.inspector.connections-count > 0) || root.inspector.can-preview || root.inspector.can-export-sspart : VerticalLayout {
                                                     spacing: 6px;
-                                                    HorizontalLayout {
+                                                    if root.inspector.kind == "http" && !root.inspector.is-completed && root.inspector.status != "canceled" && root.inspector.connections-count > 0 : HorizontalLayout {
                                                         spacing: 6px;
                                                         GhostButton {
                                                             horizontal-stretch: 1;
@@ -3211,7 +3241,7 @@ export component MainWindow inherits Window {
             }
 
             // Overlays
-            SettingsOverlay {
+            settings-overlay := SettingsOverlay {
                 open <=> root.settings-open;
                 proxy-mode-index <=> root.set-proxy-mode-index;
                 proxy-url <=> root.set-proxy-url;
@@ -3456,6 +3486,7 @@ export component MainWindow inherits Window {
                 import-clicked => { root.grabber-import-clicked(); }
                 filters-changed => { root.grabber-filters-changed(); }
                 select-all-clicked(selected) => { root.grabber-select-all-clicked(selected); }
+                clear-inbox-clicked => { root.grabber-clear-inbox-clicked(); }
                 toggle-item-clicked(index) => { root.grabber-toggle-item-clicked(index); }
                 enqueue-selected-clicked => { root.grabber-enqueue-selected-clicked(); }
                 close-requested => { root.grabber-close-requested(); }
@@ -3499,6 +3530,8 @@ export component MainWindow inherits Window {
                 is-direct-http: root.add-tab == 0 && (root.add-is-direct-http || root.add-force-direct-http);
                 probe-title: root.add-probe-title;
                 probe-meta: root.add-probe-meta;
+                probe-thumbnail: root.add-probe-thumbnail;
+                has-probe-thumbnail: root.add-has-probe-thumbnail;
                 is-playlist: root.add-is-playlist;
                 can-load-playlist: root.add-can-load-playlist;
                 video-in-playlist-prompt: root.add-video-in-playlist-prompt;
