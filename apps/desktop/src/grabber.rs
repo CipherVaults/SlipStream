@@ -1,6 +1,7 @@
 use crate::{
     checksum_discovery::url_filename,
     rss::{self, FeedHttpClient},
+    view_model::{is_known_video_page, is_known_video_page_url, looks_like_direct_file_url},
 };
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -8,12 +9,13 @@ use base64::{
 };
 use futures_util::{stream, StreamExt};
 use quick_xml::events::BytesStart;
-use reqwest::header::CONTENT_TYPE;
-use slipstream_engine::{folder, hub};
+use reqwest::header::{HeaderMap, CONTENT_DISPOSITION, CONTENT_TYPE};
+use slipstream_engine::{folder, hub, EngineProxyConfig};
 use slipstream_protocol::{
-    safe_join_under, sanitize_filename, validate_safe_filename_component, AddHttpDownloadRequest,
-    AddMediaDownloadRequest, BrowserHandoff, BrowserLink, ScopedCookie, SiteGrabItem,
-    SiteGrabRequest, SiteGrabResult,
+    safe_join_under, sanitize_filename, sanitize_title_to_filename,
+    validate_safe_filename_component, AddHttpDownloadRequest, AddMediaDownloadRequest,
+    BrowserHandoff, BrowserLink, MediaProbeResult, ScopedCookie, SiteGrabItem, SiteGrabRequest,
+    SiteGrabResult,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -79,6 +81,90 @@ fn query_download_filename(url: &Url) -> Option<String> {
     None
 }
 
+fn percent_decode_utf8(raw: &str) -> Option<String> {
+    let mut bytes = raw.as_bytes().iter().copied();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let digits = [bytes.next()?, bytes.next()?];
+            let mut out = [0u8; 1];
+            hex::decode_to_slice(digits, &mut out).ok()?;
+            decoded.push(out[0]);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+pub(crate) fn content_disposition_filename(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(CONTENT_DISPOSITION)?.to_str().ok()?;
+    let mut fallback_name: Option<String> = None;
+    for part in raw.split(';').skip(1) {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if key == "filename*" {
+            let encoded = val.trim_matches('"');
+            let payload = encoded
+                .split_once("''")
+                .map(|(_, rest)| rest)
+                .unwrap_or(encoded);
+            if let Some(decoded) = percent_decode_utf8(payload) {
+                let leaf = decoded.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+                if let Ok(clean) = sanitize_filename(leaf) {
+                    return Some(clean);
+                }
+            }
+        } else if key == "filename" && fallback_name.is_none() {
+            let unquoted = val.trim_matches('"').trim();
+            let leaf = unquoted
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if let Ok(clean) = sanitize_filename(leaf) {
+                fallback_name = Some(clean);
+            }
+        }
+    }
+    fallback_name
+}
+
+pub(crate) fn has_attachment_disposition(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let head = raw.split(';').next().unwrap_or_default().trim();
+    head.eq_ignore_ascii_case("attachment") || content_disposition_filename(headers).is_some()
+}
+
+fn last_nonempty_path_segment(url: &Url) -> Option<String> {
+    let segment = url
+        .path_segments()?
+        .rev()
+        .find(|part| !part.is_empty())?;
+    let decoded = percent_decode_utf8(segment).unwrap_or_else(|| segment.to_owned());
+    sanitize_filename(decoded.trim()).ok()
+}
+
+fn query_fallback_label(url: &Url) -> Option<String> {
+    for (key, value) in url.query_pairs() {
+        let key = key.trim().to_ascii_lowercase();
+        if matches!(key.as_str(), "v" | "id" | "video" | "list" | "clip") {
+            if let Ok(clean) = sanitize_filename(value.trim()) {
+                return Some(clean);
+            }
+        }
+    }
+    url.query()
+        .filter(|q| !q.trim().is_empty())
+        .and_then(|_| url.host_str())
+        .and_then(|host| sanitize_filename(host).ok())
+}
+
 fn resolve_item_filename(
     url: &Url,
     explicit_download: bool,
@@ -101,7 +187,25 @@ fn resolve_item_filename(
     if path_name.is_some() {
         return path_name;
     }
-    explicit_download.then(|| "download".to_owned())
+    if let Some(segment) = last_nonempty_path_segment(url) {
+        return Some(segment);
+    }
+    if let Some(label) = query_fallback_label(url) {
+        return Some(label);
+    }
+    if explicit_download {
+        return Some("download".to_owned());
+    }
+    if is_stream_manifest(url, None) {
+        return Some("stream".to_owned());
+    }
+    if is_known_video_page(url) {
+        return url
+            .host_str()
+            .and_then(|host| sanitize_filename(host).ok())
+            .or_else(|| Some("video".to_owned()));
+    }
+    None
 }
 
 pub async fn grab_site(
@@ -109,25 +213,269 @@ pub async fn grab_site(
     req: &SiteGrabRequest,
     allow_loopback: bool,
 ) -> Result<SiteGrabResult, String> {
+    grab_site_with_proxy(client, req, allow_loopback, None).await
+}
+
+pub async fn grab_site_with_proxy(
+    client: &FeedHttpClient,
+    req: &SiteGrabRequest,
+    allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<SiteGrabResult, String> {
+    grab_site_with_proxy_and_names(client, req, allow_loopback, proxy)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub(crate) async fn grab_site_with_proxy_and_names(
+    client: &FeedHttpClient,
+    req: &SiteGrabRequest,
+    allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<(SiteGrabResult, HashMap<String, String>), String> {
     let deadline = Instant::now() + Duration::from_secs(45);
     let hf_token = std::env::var("HF_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    if let Some(package) = timeout_at(deadline, hub::resolve(&req.url, hf_token.as_deref()))
-        .await
-        .map_err(|_| "Page scan timed out".to_owned())??
+    if let Some(package) = timeout_at(
+        deadline,
+        hub::resolve_with_proxy(&req.url, hf_token.as_deref(), proxy),
+    )
+    .await
+    .map_err(|_| "Page scan timed out".to_owned())??
     {
-        return Ok(package_result(package, req));
+        return Ok((package_result(package, req), HashMap::new()));
     }
-    crawl(client, req, allow_loopback, deadline).await
+    crawl(client, req, allow_loopback, proxy, deadline).await
+}
+
+pub(crate) async fn grab_site_crawl_only(
+    client: &FeedHttpClient,
+    req: &SiteGrabRequest,
+    allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<(SiteGrabResult, HashMap<String, String>), String> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    crawl(client, req, allow_loopback, proxy, deadline).await
+}
+
+pub(crate) fn probe_to_site_grab_result(
+    probe: &MediaProbeResult,
+    req: &SiteGrabRequest,
+) -> SiteGrabResult {
+    let matches_pattern = |pattern: &str, name: &str, url: &str| {
+        rss::wildcard_matches(pattern, name) || rss::wildcard_matches(pattern, url)
+    };
+    let extensions: HashSet<_> = req
+        .extensions
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let keep = |filename: &str, url: &str| {
+        (extensions.is_empty()
+            || file_extension(filename).is_some_and(|ext| extensions.contains(&ext)))
+            && (req.include_pattern.trim().is_empty()
+                || matches_pattern(&req.include_pattern, filename, url))
+            && (req.exclude_pattern.trim().is_empty()
+                || !matches_pattern(&req.exclude_pattern, filename, url))
+    };
+
+    let mut items = Vec::new();
+    let playlist_len = probe.playlist_items.len().max(probe.playlist_entries.len());
+    if !probe.playlist_items.is_empty() {
+        let package = probe.title.clone();
+        for entry in probe.playlist_items.iter().take(MAX_ITEMS) {
+            let Some(entry_url) = entry
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            else {
+                continue;
+            };
+            let filename = sanitize_title_to_filename(&entry.title, "mp4")
+                .unwrap_or_else(|_| format!("video-{}.mp4", entry.index));
+            if !keep(&filename, entry_url) {
+                continue;
+            }
+            items.push(SiteGrabItem {
+                url: entry_url.to_owned(),
+                filename,
+                kind: "video".into(),
+                source_page: req.url.clone(),
+                package: package.clone(),
+                ..Default::default()
+            });
+        }
+    } else {
+        let best_ext = probe
+            .formats
+            .iter()
+            .find(|f| f.has_video)
+            .or_else(|| probe.formats.first())
+            .map(|f| f.container.as_str())
+            .filter(|ext| !ext.trim().is_empty())
+            .unwrap_or("mp4");
+        let size_bytes = probe
+            .formats
+            .iter()
+            .find(|f| f.has_video)
+            .or_else(|| probe.formats.first())
+            .and_then(|f| f.filesize_bytes);
+        let target_url = if probe.source_url.trim().is_empty() {
+            req.url.clone()
+        } else {
+            probe.source_url.clone()
+        };
+        let filename = sanitize_title_to_filename(&probe.title, best_ext)
+            .unwrap_or_else(|_| format!("video.{best_ext}"));
+        if keep(&filename, &target_url) {
+            items.push(SiteGrabItem {
+                url: target_url,
+                filename,
+                kind: "video".into(),
+                source_page: req.url.clone(),
+                package: probe.title.clone(),
+                size_bytes,
+                ..Default::default()
+            });
+        }
+    }
+    assign_packages(&mut items);
+    SiteGrabResult {
+        scanned_pages: 1,
+        truncated: playlist_len > MAX_ITEMS,
+        items,
+    }
+}
+
+fn sniff_missing_content_type(prefix: &[u8]) -> &'static str {
+    if prefix.is_empty() {
+        return "html";
+    }
+    if prefix.contains(&0) {
+        return "binary";
+    }
+    let starts = |magic: &[u8]| prefix.starts_with(magic);
+    if starts(b"PK\x03\x04")
+        || starts(b"PK\x05\x06")
+        || starts(b"%PDF-")
+        || starts(b"\x89PNG\r\n\x1a\n")
+        || starts(b"\xFF\xD8\xFF")
+        || starts(b"GIF87a")
+        || starts(b"GIF89a")
+        || starts(b"\x1F\x8B")
+        || starts(b"7z\xBC\xAF\x27\x1C")
+        || starts(b"Rar!\x1A\x07")
+        || starts(b"\x1A\x45\xDF\xA3")
+        || starts(b"\x7FELF")
+        || starts(b"MZ")
+        || starts(b"OggS")
+        || starts(b"fLaC")
+        || (prefix.len() >= 8 && &prefix[4..8] == b"ftyp")
+    {
+        return "binary";
+    }
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return "binary";
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("#EXTM3U") || trimmed.contains("<MPD") || trimmed.contains("<mpd") {
+        return "stream";
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "<!doctype",
+        "<html",
+        "<head",
+        "<body",
+        "<title",
+        "<meta",
+        "<script",
+        "<div",
+        "<a ",
+        "<a\t",
+        "<a\n",
+        "<img",
+        "<video",
+        "<audio",
+        "<iframe",
+        "<source",
+        "<ul",
+        "<table",
+        "<p",
+        "<h1",
+        "<h2",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        "html"
+    } else {
+        "binary"
+    }
+}
+
+async fn read_or_sniff_missing_mime_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Result<Vec<u8>, &'static str>, String> {
+    const SNIFF_LIMIT: usize = 4096;
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        // Oversized responses with missing Content-Type are almost certainly binary payloads.
+        return Ok(Err("binary"));
+    }
+    let mut body = Vec::new();
+    let mut sniffed = false;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| error.without_url().to_string())?
+    {
+        if !sniffed {
+            let take = chunk.len().min(SNIFF_LIMIT.saturating_sub(body.len()));
+            body.extend_from_slice(&chunk[..take]);
+            if body.len() >= SNIFF_LIMIT || take < chunk.len() {
+                match sniff_missing_content_type(&body) {
+                    "html" => {
+                        sniffed = true;
+                        let remaining = &chunk[take..];
+                        if body.len().saturating_add(remaining.len()) > max_bytes {
+                            return Err(format!("Response exceeds {max_bytes} bytes"));
+                        }
+                        body.extend_from_slice(remaining);
+                    }
+                    kind => return Ok(Err(kind)),
+                }
+            }
+            continue;
+        }
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response exceeds {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if !sniffed {
+        match sniff_missing_content_type(&body) {
+            "html" => Ok(Ok(body)),
+            kind => Ok(Err(kind)),
+        }
+    } else {
+        Ok(Ok(body))
+    }
 }
 
 async fn crawl(
     client: &FeedHttpClient,
     req: &SiteGrabRequest,
     allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
     deadline: Instant,
-) -> Result<SiteGrabResult, String> {
+) -> Result<(SiteGrabResult, HashMap<String, String>), String> {
     let mut root = rss::checked_url(&req.url, allow_loopback)?;
     root.set_fragment(None);
     let root_for_origin = root.clone();
@@ -142,6 +490,7 @@ async fn crawl(
     let mut queued = HashSet::from([root.clone()]);
     let mut visited = HashSet::new();
     let mut items_seen = HashSet::new();
+    let mut explicit_names = HashMap::new();
     let mut pages = VecDeque::from([(root, 0)]);
     let mut page_limit_reached = false;
     let mut result = SiteGrabResult {
@@ -194,6 +543,8 @@ async fn crawl(
         };
         let mut base = response.url().clone();
         base.set_fragment(None);
+        let disposition_name = content_disposition_filename(response.headers());
+        let has_attachment = has_attachment_disposition(response.headers());
         let mime = response
             .headers()
             .get(CONTENT_TYPE)
@@ -204,14 +555,24 @@ async fn crawl(
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase()
-            });
-        if mime
+            })
+            .filter(|m| !m.is_empty());
+        let content_length = response.content_length();
+        let non_html_direct = mime
             .as_deref()
             .is_some_and(|mime| !matches!(mime, "text/html" | "application/xhtml+xml"))
-        {
-            let filename =
-                resolve_item_filename(&base, true, None).unwrap_or_else(|| "download".into());
+            || has_attachment
+            || (mime.is_none()
+                && (looks_like_direct_file_url(base.as_str()) || is_stream_manifest(&base, None)));
+        if non_html_direct {
+            let filename = disposition_name
+                .clone()
+                .or_else(|| resolve_item_filename(&base, true, None))
+                .unwrap_or_else(|| "download".into());
             if passes_filters(&base, &filename) && items_seen.insert(base.clone()) {
+                if let Some(explicit) = disposition_name {
+                    explicit_names.insert(base.to_string(), explicit);
+                }
                 result.items.push(SiteGrabItem {
                     kind: if is_stream_manifest(&base, mime.as_deref()) {
                         "stream"
@@ -222,7 +583,7 @@ async fn crawl(
                     url: base.into(),
                     filename,
                     source_page: url.into(),
-                    size_bytes: response.content_length(),
+                    size_bytes: content_length,
                     ..Default::default()
                 });
                 if result.items.len() == MAX_ITEMS {
@@ -232,14 +593,63 @@ async fn crawl(
             }
             continue;
         }
-        let html = match timeout_at(deadline, rss::read_response(response, MAX_PAGE_BYTES)).await {
-            Ok(Ok(html)) => html,
-            Ok(Err(error)) if depth == 0 => return Err(error),
-            Ok(Err(_)) => continue,
-            Err(_) if depth == 0 => return Err("Page scan timed out".into()),
-            Err(_) => {
-                result.truncated = true;
-                break;
+        let html = if mime.is_none() {
+            match timeout_at(
+                deadline,
+                read_or_sniff_missing_mime_body(response, MAX_PAGE_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(Ok(html))) => html,
+                Ok(Ok(Err(detected_kind))) => {
+                    let filename = disposition_name
+                        .clone()
+                        .or_else(|| resolve_item_filename(&base, true, None))
+                        .unwrap_or_else(|| "download".into());
+                    if passes_filters(&base, &filename) && items_seen.insert(base.clone()) {
+                        if let Some(explicit) = disposition_name {
+                            explicit_names.insert(base.to_string(), explicit);
+                        }
+                        result.items.push(SiteGrabItem {
+                            kind: if detected_kind == "stream"
+                                || is_stream_manifest(&base, None)
+                            {
+                                "stream"
+                            } else {
+                                "file"
+                            }
+                            .into(),
+                            url: base.into(),
+                            filename,
+                            source_page: url.into(),
+                            size_bytes: content_length,
+                            ..Default::default()
+                        });
+                        if result.items.len() == MAX_ITEMS {
+                            result.truncated = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Ok(Err(error)) if depth == 0 => return Err(error),
+                Ok(Err(_)) => continue,
+                Err(_) if depth == 0 => return Err("Page scan timed out".into()),
+                Err(_) => {
+                    result.truncated = true;
+                    break;
+                }
+            }
+        } else {
+            match timeout_at(deadline, rss::read_response(response, MAX_PAGE_BYTES)).await {
+                Ok(Ok(html)) => html,
+                Ok(Err(error)) if depth == 0 => return Err(error),
+                Ok(Err(_)) => continue,
+                Err(_) if depth == 0 => return Err("Page scan timed out".into()),
+                Err(_) => {
+                    result.truncated = true;
+                    break;
+                }
             }
         };
         if depth == 0 {
@@ -250,11 +660,13 @@ async fn crawl(
             };
             match timeout_at(
                 deadline,
-                folder::crawl_from_page(&base, &html, &options, allow_loopback),
+                folder::crawl_from_page_with_proxy(&base, &html, &options, allow_loopback, proxy),
             )
             .await
             {
-                Ok(Ok(Some(package))) => return Ok(package_result(package, req)),
+                Ok(Ok(Some(package))) => {
+                    return Ok((package_result(package, req), HashMap::new()));
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => result.truncated = true,
                 Ok(Ok(None)) => {}
@@ -288,17 +700,21 @@ async fn crawl(
             {
                 continue;
             }
+            let explicit_download_name = (base.origin() == url.origin())
+                .then_some(extracted.download_name.as_deref())
+                .flatten();
             let filename = resolve_item_filename(
                 &url,
                 extracted.explicit_download,
-                (base.origin() == url.origin())
-                    .then_some(extracted.download_name.as_deref())
-                    .flatten(),
+                explicit_download_name,
             );
             let ext = filename.as_deref().and_then(file_extension);
-            let stream = is_stream_manifest(&url, None);
+            let stream = is_stream_manifest(&url, None) || extracted.kind == "stream";
+            let video_page = !stream && is_known_video_page(&url);
             let page_link = !extracted.explicit_download
                 && !stream
+                && !video_page
+                && extracted.kind != "video"
                 && (extracted.kind == "frame"
                     || (extracted.kind == "link"
                         && ext.as_deref().is_none_or(|ext| {
@@ -318,22 +734,26 @@ async fn crawl(
             if !passes_filters(&url, &filename) || !items_seen.insert(url.clone()) {
                 continue;
             }
-            candidates.push((
-                url,
-                filename,
-                if page_link {
-                    "web page"
-                } else if stream {
-                    "stream"
-                } else {
-                    extracted.kind
-                }
-                .to_owned(),
-            ));
+            if explicit_download_name.is_some() {
+                explicit_names.insert(url.to_string(), filename.clone());
+            }
+            let item_kind = if stream {
+                "stream"
+            } else if video_page || extracted.kind == "video" {
+                "video"
+            } else if page_link {
+                "web page"
+            } else {
+                extracted.kind
+            };
+            candidates.push((url, filename, item_kind.to_owned()));
         }
+        let uses_proxy = client.uses_proxy();
         let checked = stream::iter(candidates)
             .map(|(url, filename, kind)| async move {
-                rss::check_http_host(&url, allow_loopback).await.ok()?;
+                if !uses_proxy {
+                    rss::check_http_host(&url, allow_loopback).await.ok()?;
+                }
                 Some((url, filename, kind))
             })
             .buffered(16)
@@ -366,10 +786,10 @@ async fn crawl(
     }
     result.truncated |= page_limit_reached;
     assign_packages(&mut result.items);
-    Ok(result)
+    Ok((result, explicit_names))
 }
 
-fn is_stream_manifest(url: &Url, mime: Option<&str>) -> bool {
+pub(crate) fn is_stream_manifest(url: &Url, mime: Option<&str>) -> bool {
     matches!(file_extension(url.path()).as_deref(), Some("mpd" | "m3u8"))
         || matches!(
             mime,
@@ -469,6 +889,129 @@ fn parse_srcset_urls(raw: &str) -> Vec<String> {
     urls
 }
 
+static INLINE_MANIFEST_ABS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)https?://[^\s"'<>\\`)\]}]+\.(?:m3u8|mpd)(?:[?#][^\s"'<>\\`)\]}]*)?"#)
+        .expect("valid absolute manifest regex")
+});
+
+static INLINE_MANIFEST_QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)["']([^"'\s<>\\`]+\.(?:m3u8|mpd)(?:\?[^"'\s<>\\`]*)?)["']"#)
+        .expect("valid quoted manifest regex")
+});
+
+fn looks_like_manifest_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let lower = without_query.to_ascii_lowercase();
+    lower.ends_with(".m3u8") || lower.ends_with(".mpd")
+}
+
+fn extract_json_ld_media(value: &serde_json::Value, out: &mut Vec<ExtractedLink>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                extract_json_ld_media(item, out, limit);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if out.len() >= limit {
+                    break;
+                }
+                if key.eq_ignore_ascii_case("contentUrl") || key.eq_ignore_ascii_case("embedUrl") {
+                    match val {
+                        serde_json::Value::String(raw) if !raw.trim().is_empty() => {
+                            out.push(ExtractedLink {
+                                raw: raw.trim().to_owned(),
+                                kind: if looks_like_manifest_path(raw) {
+                                    "stream"
+                                } else {
+                                    "video"
+                                },
+                                explicit_download: false,
+                                download_name: None,
+                            });
+                        }
+                        serde_json::Value::Array(arr) => {
+                            for entry in arr {
+                                if out.len() >= limit {
+                                    break;
+                                }
+                                if let serde_json::Value::String(raw) = entry {
+                                    if !raw.trim().is_empty() {
+                                        out.push(ExtractedLink {
+                                            raw: raw.trim().to_owned(),
+                                            kind: if looks_like_manifest_path(raw) {
+                                                "stream"
+                                            } else {
+                                                "video"
+                                            },
+                                            explicit_download: false,
+                                            download_name: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    extract_json_ld_media(val, out, limit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_script_manifests(script_body: &str, out: &mut Vec<ExtractedLink>, limit: usize) {
+    if out.len() >= limit || script_body.is_empty() {
+        return;
+    }
+    let normalized = if script_body.contains(r"\/") {
+        std::borrow::Cow::Owned(script_body.replace(r"\/", "/"))
+    } else {
+        std::borrow::Cow::Borrowed(script_body)
+    };
+    let mut seen_local = HashSet::new();
+    for m in INLINE_MANIFEST_ABS.find_iter(&normalized) {
+        if out.len() >= limit {
+            return;
+        }
+        let candidate = m.as_str().trim();
+        if !candidate.is_empty() && seen_local.insert(candidate.to_owned()) {
+            out.push(ExtractedLink {
+                raw: candidate.to_owned(),
+                kind: "stream",
+                explicit_download: false,
+                download_name: None,
+            });
+        }
+    }
+    for cap in INLINE_MANIFEST_QUOTED.captures_iter(&normalized) {
+        if out.len() >= limit {
+            return;
+        }
+        if let Some(m) = cap.get(1) {
+            let candidate = m.as_str().trim();
+            if !candidate.is_empty() && seen_local.insert(candidate.to_owned()) {
+                out.push(ExtractedLink {
+                    raw: candidate.to_owned(),
+                    kind: "stream",
+                    explicit_download: false,
+                    download_name: None,
+                });
+            }
+        }
+    }
+}
+
 fn links(mut html: &str) -> Vec<ExtractedLink> {
     let mut result = Vec::new();
     while result.len() < MAX_LINKS_PER_PAGE {
@@ -502,12 +1045,79 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
         }) else {
             break;
         };
-        let tag = &rest[..end];
+        let tag_raw = &rest[..end];
         html = &rest[end + 1..];
-        let name_len = tag
+        let name_len = tag_raw
             .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
-            .unwrap_or(tag.len());
-        let name = tag[..name_len].to_ascii_lowercase();
+            .unwrap_or(tag_raw.len());
+        let name = tag_raw[..name_len].to_ascii_lowercase();
+        if matches!(name.as_str(), "script" | "style" | "textarea" | "title") {
+            let closing = format!("</{name}");
+            let Some(close_pos) = html
+                .as_bytes()
+                .windows(closing.len())
+                .position(|candidate| candidate.eq_ignore_ascii_case(closing.as_bytes()))
+            else {
+                break;
+            };
+            let body = &html[..close_pos];
+            html = &html[close_pos + 1..];
+            if name == "script" {
+                let tag = BytesStart::from_content(tag_raw, name_len);
+                let is_json_ld = tag.html_attributes().flatten().any(|attr| {
+                    attr.key.as_ref().eq_ignore_ascii_case(b"type")
+                        && unescape_attr(&attr.value).is_some_and(|val| {
+                            val.split(';')
+                                .next()
+                                .unwrap_or_default()
+                                .trim()
+                                .eq_ignore_ascii_case("application/ld+json")
+                        })
+                });
+                if is_json_ld {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+                        extract_json_ld_media(&parsed, &mut result, MAX_LINKS_PER_PAGE);
+                    }
+                }
+                extract_script_manifests(body, &mut result, MAX_LINKS_PER_PAGE);
+            }
+            continue;
+        }
+        if name == "meta" {
+            let tag = BytesStart::from_content(tag_raw, name_len);
+            let attrs: Vec<_> = tag.html_attributes().flatten().collect();
+            let mut key_value = None;
+            let mut content_value = None;
+            for attr in &attrs {
+                let key = attr.key.as_ref();
+                if key.eq_ignore_ascii_case(b"property") || key.eq_ignore_ascii_case(b"name") {
+                    key_value = unescape_attr(&attr.value).map(|v| v.trim().to_ascii_lowercase());
+                } else if key.eq_ignore_ascii_case(b"content") {
+                    content_value = unescape_attr(&attr.value);
+                }
+            }
+            if let (Some(prop), Some(content)) = (key_value, content_value) {
+                let is_video_meta = matches!(
+                    prop.as_str(),
+                    "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream"
+                );
+                if is_video_meta && !content.trim().is_empty() && result.len() < MAX_LINKS_PER_PAGE
+                {
+                    let kind = if looks_like_manifest_path(&content) {
+                        "stream"
+                    } else {
+                        "video"
+                    };
+                    result.push(ExtractedLink {
+                        raw: content,
+                        kind,
+                        explicit_download: false,
+                        download_name: None,
+                    });
+                }
+            }
+            continue;
+        }
         let (url_attrs, srcset_attrs, kind): (&[&[u8]], &[&[u8]], &'static str) =
             match name.as_str() {
                 "a" => (&[b"href", b"data-href", b"data-url"], &[], "link"),
@@ -517,26 +1127,38 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
                     "image",
                 ),
                 "source" => (&[b"src", b"data-src"], &[b"srcset"], "source"),
-                "video" => (&[b"src", b"data-src", b"poster"], &[], "video"),
+                "video" => (&[b"src", b"data-src"], &[], "video"),
                 "audio" => (&[b"src", b"data-src"], &[], "audio"),
                 "iframe" => (&[b"src", b"data-src"], &[], "frame"),
                 "embed" => (&[b"src"], &[], "embed"),
                 "object" => (&[b"data"], &[], "object"),
-                "script" | "style" | "textarea" | "title" => {
-                    let closing = format!("</{name}");
-                    let Some(end) = html
-                        .as_bytes()
-                        .windows(closing.len())
-                        .position(|candidate| candidate.eq_ignore_ascii_case(closing.as_bytes()))
-                    else {
-                        break;
-                    };
-                    html = &html[end + 1..];
+                _ => {
+                    // Any tag can still expose `data-hls` or `data-mpd` stream URLs.
+                    let tag = BytesStart::from_content(tag_raw, name_len);
+                    for attr in tag.html_attributes().flatten() {
+                        if result.len() >= MAX_LINKS_PER_PAGE {
+                            break;
+                        }
+                        let key = attr.key.as_ref();
+                        if key.eq_ignore_ascii_case(b"data-hls")
+                            || key.eq_ignore_ascii_case(b"data-mpd")
+                        {
+                            if let Some(value) = unescape_attr(&attr.value) {
+                                if !value.trim().is_empty() {
+                                    result.push(ExtractedLink {
+                                        raw: value,
+                                        kind: "stream",
+                                        explicit_download: false,
+                                        download_name: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                _ => continue,
             };
-        let tag = BytesStart::from_content(tag, name_len);
+        let tag = BytesStart::from_content(tag_raw, name_len);
         let attrs: Vec<_> = tag.html_attributes().flatten().collect();
         let mut explicit_download = false;
         let mut download_name = None;
@@ -559,6 +1181,32 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
                 break;
             }
             let key = attr.key.as_ref();
+            if key.eq_ignore_ascii_case(b"data-hls") || key.eq_ignore_ascii_case(b"data-mpd") {
+                if let Some(value) = unescape_attr(&attr.value) {
+                    if !value.trim().is_empty() {
+                        result.push(ExtractedLink {
+                            raw: value,
+                            kind: "stream",
+                            explicit_download: false,
+                            download_name: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            if name == "video" && key.eq_ignore_ascii_case(b"poster") {
+                if let Some(value) = unescape_attr(&attr.value) {
+                    if !value.trim().is_empty() {
+                        result.push(ExtractedLink {
+                            raw: value,
+                            kind: "image",
+                            explicit_download: false,
+                            download_name: None,
+                        });
+                    }
+                }
+                continue;
+            }
             if url_attrs
                 .iter()
                 .any(|target| key.eq_ignore_ascii_case(target))
@@ -596,7 +1244,7 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
     result
 }
 
-fn package_result(package: folder::FilePackage, req: &SiteGrabRequest) -> SiteGrabResult {
+pub(crate) fn package_result(package: folder::FilePackage, req: &SiteGrabRequest) -> SiteGrabResult {
     let matches = |pattern: &str, name: &str, url: &str| {
         rss::wildcard_matches(pattern, name) || rss::wildcard_matches(pattern, url)
     };
@@ -719,6 +1367,7 @@ fn canonical(raw: &str, allow_loopback: bool) -> Option<Url> {
 pub(crate) struct GrabLink {
     pub item: SiteGrabItem,
     pub browser: BrowserHandoff,
+    pub explicit_filename: bool,
 }
 
 impl GrabLink {
@@ -736,6 +1385,7 @@ impl GrabLink {
                 ..Default::default()
             },
             browser: BrowserHandoff::default(),
+            explicit_filename: false,
         })
     }
 }
@@ -753,31 +1403,38 @@ pub(crate) fn browser_links(
             let mut entry = GrabLink::new(&link.url, link.referrer.as_deref(), allow_loopback)
                 .ok_or("Invalid browser link")?;
             entry.browser = link.browser;
-            if !entry.browser.private_window {
-                let name = &entry.item.filename;
-                entry.item.kind =
-                    if file_extension(name).is_none_or(|ext| is_script_or_page_ext(&ext)) {
-                        "Not looked up".into()
-                    } else if file_extension(name).is_some_and(|ext| {
-                        matches!(
-                            ext.as_str(),
-                            "jpg"
-                                | "jpeg"
-                                | "png"
-                                | "gif"
-                                | "webp"
-                                | "avif"
-                                | "svg"
-                                | "bmp"
-                                | "ico"
-                                | "tiff"
-                        )
-                    }) {
-                        "image".into()
-                    } else {
-                        "file".into()
-                    };
-            }
+            let parsed = Url::parse(&entry.item.url).ok();
+            let name = &entry.item.filename;
+            entry.item.kind = if parsed
+                .as_ref()
+                .is_some_and(|url| is_stream_manifest(url, None))
+            {
+                "stream".into()
+            } else if parsed.as_ref().is_some_and(is_known_video_page) {
+                "video".into()
+            } else if file_extension(name).is_some_and(|ext| {
+                matches!(
+                    ext.as_str(),
+                    "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "gif"
+                        | "webp"
+                        | "avif"
+                        | "svg"
+                        | "bmp"
+                        | "ico"
+                        | "tiff"
+                )
+            }) {
+                "image".into()
+            } else if looks_like_direct_file_url(&entry.item.url) {
+                "file".into()
+            } else if file_extension(name).is_none_or(|ext| is_script_or_page_ext(&ext)) {
+                "web page".into()
+            } else {
+                "file".into()
+            };
             Ok(entry)
         })
         .collect()
@@ -816,6 +1473,7 @@ pub(crate) fn import_links(text: &str, allow_loopback: bool) -> Vec<GrabLink> {
             .filter(|name| validate_safe_filename_component(name).is_ok())
         {
             link.item.filename = name.into();
+            link.explicit_filename = true;
         }
         if let Some(cookie) = block.cookie.filter(|value| {
             value.len() <= 8192
@@ -1034,6 +1692,67 @@ pub(crate) fn hf_authorization(url: &Url) -> Option<reqwest::header::HeaderValue
     Some(value)
 }
 
+fn write_scoped_cookies_for_media(
+    data_dir: &Path,
+    target: &Url,
+    browser: &BrowserHandoff,
+) -> Option<String> {
+    if browser.cookies.is_empty() || browser.private_window {
+        return None;
+    }
+    let host = target.host_str()?.trim_end_matches('.');
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return None;
+    }
+    let secure = target.scheme().eq_ignore_ascii_case("https");
+    let mut lines = vec!["# Netscape HTTP Cookie File".to_owned()];
+    for scoped in &browser.cookies {
+        let Ok(cookie_url) = Url::parse(&scoped.url) else {
+            continue;
+        };
+        if cookie_url.origin() != target.origin() {
+            continue;
+        }
+        if cookie_url.scheme().eq_ignore_ascii_case("https") && !secure {
+            continue;
+        }
+        for pair in scoped.value.split(';') {
+            let Some((raw_name, raw_val)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            let val = raw_val.trim();
+            if name.is_empty()
+                || name.bytes().any(|b| b.is_ascii_control() || b == b'\t')
+                || val.bytes().any(|b| b.is_ascii_control() || b == b'\t')
+            {
+                continue;
+            }
+            lines.push(format!(
+                "{host}\tFALSE\t/\t{}\t0\t{name}\t{val}",
+                if secure { "TRUE" } else { "FALSE" }
+            ));
+        }
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    let text = format!("{}\n", lines.join("\n"));
+    if slipstream_media::validate_netscape_cookie_text(&text).is_err() {
+        return None;
+    }
+    let dir = crate::paths::ensure_safe_directory(&data_dir.join("grabber-cookies")).ok()?;
+    let path = dir.join(format!("cookies-{}.txt", uuid::Uuid::new_v4().simple()));
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .ok()?;
+    let clean = crate::paths::local_drive_path(&path).ok()?;
+    clean.into_os_string().into_string().ok()
+}
+
 impl crate::AppState {
     pub(crate) fn receive_grabber_links(&self, links: Vec<GrabLink>) {
         if links.is_empty() {
@@ -1047,55 +1766,106 @@ impl crate::AppState {
         self.grabber_inbox.lock().unwrap().rows()
     }
 
+    pub fn clear_grabber_inbox(&self) {
+        let mut inbox = self.grabber_inbox.lock().unwrap();
+        inbox.links.clear();
+        inbox.order.clear();
+        drop(inbox);
+        self.ui.emit_grabber_changed();
+    }
+
+    pub fn existing_grabber_urls(&self, urls: &[String]) -> HashSet<String> {
+        let mut existing = self
+            .engine
+            .existing_download_urls(urls.iter().map(String::as_str));
+        let requested: HashSet<&str> = urls.iter().map(String::as_str).collect();
+        for job in self.media.read().unwrap().values() {
+            let source_url = job.snapshot().source_url;
+            if requested.contains(source_url.as_str()) {
+                existing.insert(source_url);
+            }
+        }
+        existing
+    }
+
     pub(crate) async fn queue_grabber_item(&self, item: SiteGrabItem) -> Result<String, String> {
         if !self
             .engine
             .existing_download_urls([item.url.as_str()])
             .is_empty()
+            || self
+                .media
+                .read()
+                .unwrap()
+                .values()
+                .any(|job| job.snapshot().source_url == item.url)
         {
             return Err("Already in list.".into());
         }
-        let browser = self
+        let (browser, inbox_explicit_name) = self
             .grabber_inbox
             .lock()
             .unwrap()
             .links
             .get(&item.url)
-            .map(|link| link.browser.clone())
+            .map(|link| (link.browser.clone(), link.explicit_filename))
             .unwrap_or_default();
-        let file_path = if item.relative_path.is_empty() {
-            &item.filename
-        } else {
-            &item.relative_path
-        };
         let base = self.settings().default_download_dir;
-        let relative =
-            safe_join_under(Path::new(&base), file_path).map_err(|err| err.to_string())?;
-        let save_dir = relative.parent().and_then(Path::to_str).map(str::to_owned);
+        let save_dir = if item.relative_path.is_empty() {
+            Some(base)
+        } else {
+            let relative = safe_join_under(Path::new(&base), &item.relative_path)
+                .map_err(|err| err.to_string())?;
+            relative.parent().and_then(Path::to_str).map(str::to_owned)
+        };
         let referrer = (!item.source_page.is_empty() && item.url != item.source_page)
             .then_some(item.source_page);
         let url = item.url;
-        if item.kind == "stream" || Url::parse(&url).is_ok_and(|url| is_stream_manifest(&url, None))
-        {
+        let parsed_url = Url::parse(&url).ok();
+        let route_to_media = item.kind == "stream"
+            || parsed_url.as_ref().is_some_and(|parsed| {
+                is_stream_manifest(parsed, None) || crate::daemon::is_pure_playlist_url(parsed)
+            })
+            || ((item.kind == "video" || is_known_video_page_url(&url))
+                && !looks_like_direct_file_url(&url));
+        if route_to_media {
+            let mut raw_headers = HashMap::new();
+            if let Some(ref_url) = referrer.as_deref() {
+                raw_headers.insert("Referer".into(), ref_url.to_owned());
+                if let Ok(parsed_ref) = Url::parse(ref_url) {
+                    let origin = parsed_ref.origin().ascii_serialization();
+                    if origin != "null" {
+                        raw_headers.insert("Origin".into(), origin);
+                    }
+                }
+            }
+            let headers = crate::daemon::filter_media_headers(&raw_headers);
+            let cookies_file = parsed_url.as_ref().and_then(|parsed| {
+                write_scoped_cookies_for_media(self.data_dir(), parsed, &browser)
+            });
             let id = self
                 .add_media_download(AddMediaDownloadRequest {
                     url: url.clone(),
                     save_dir,
-                    headers: referrer
-                        .into_iter()
-                        .map(|source| ("Referer".into(), source))
-                        .collect(),
+                    headers,
+                    cookies_file,
                     ..Default::default()
                 })
                 .await?;
             self.grabber_inbox.lock().unwrap().remove(&url);
             return Ok(id);
         }
+        let scan_explicit_name = self.take_grabber_explicit_name(&url);
+        let use_explicit_filename = !item.relative_path.is_empty()
+            || inbox_explicit_name
+            || scan_explicit_name
+                .as_deref()
+                .is_some_and(|expected| expected == item.filename);
         let id = self
             .add_http_download(AddHttpDownloadRequest {
                 url: url.clone(),
                 browser,
-                filename: Some(item.filename),
+                filename: use_explicit_filename.then_some(item.filename),
                 save_dir,
                 referrer,
                 expected_size_bytes: item.size_bytes,
@@ -1519,5 +2289,132 @@ mod tests {
             raw_req.contains("Accept-Language: en-US,en;q=0.9"),
             "{raw_req}"
         );
+    }
+
+    #[tokio::test]
+    async fn extracts_og_video_json_ld_data_hls_inline_scripts_video_embeds_and_poster_as_image() {
+        let (base, _server) = serve_routes(|path| match path {
+            "/" => html(
+                r#"
+                <html><head>
+                  <meta property="og:video:url" content="https://player.vimeo.com/video/76979871">
+                  <meta name="twitter:player:stream" content="/streams/twitter.m3u8">
+                  <script type="application/ld+json">
+                    {"@type":"VideoObject","contentUrl":"/media/ld-clip.mp4","embedUrl":"https://www.youtube.com/embed/dQw4w9WgXcQ"}
+                  </script>
+                  <script>
+                    var cfg = { hls: "\/cdn\/live\/master.m3u8?tok=1", dash: "/cdn/dash/manifest.mpd" };
+                  </script>
+                </head><body>
+                  <div data-hls="/hls/player.m3u8" data-mpd="/dash/player.mpd"></div>
+                  <video src="/clip.mp4" poster="/thumb.jpg"></video>
+                  <a href="https://vimeo.com/12345/">Vimeo Trailing Slash</a>
+                  <a href="/?v=9876">Query Only</a>
+                </body></html>
+                "#,
+            ),
+            "/bin-no-ct" => ("200 OK", String::new(), b"PK\x03\x04\x00\x00binaryzip".to_vec()),
+            "/cd-file" => (
+                "200 OK",
+                "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"release-v2.zip\"\r\n".into(),
+                b"zipbytes".to_vec(),
+            ),
+            _ => ("404 Not Found", String::new(), Vec::new()),
+        })
+        .await;
+        let client = rss::feed_http_client(true).unwrap();
+        let scan = |url, same_origin_only| SiteGrabRequest {
+            url,
+            max_depth: 0,
+            same_origin_only,
+            extensions: Vec::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+        };
+
+        let result = grab_site(&client, &scan(base.clone(), true), true)
+            .await
+            .unwrap();
+        let find = |needle: &str| result.items.iter().find(|i| i.url.contains(needle));
+        assert_eq!(find("twitter.m3u8").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(find("master.m3u8").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(find("manifest.mpd").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(find("player.m3u8").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(find("player.mpd").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(find("ld-clip.mp4").map(|i| i.kind.as_str()), Some("video"));
+        // Poster on <video> must be classified as "image", not "video".
+        assert_eq!(find("thumb.jpg").map(|i| i.kind.as_str()), Some("image"));
+        // Query-only URL must not be dropped.
+        assert!(find("?v=9876").is_some());
+
+        // Missing Content-Type binary response must be detected as "file" without reading as HTML.
+        let bin = grab_site(&client, &scan(format!("{base}/bin-no-ct"), true), true)
+            .await
+            .unwrap();
+        assert_eq!(bin.items.len(), 1);
+        assert_eq!(bin.items[0].kind, "file");
+
+        // Content-Disposition filename must be read on direct responses.
+        let cd = grab_site(&client, &scan(format!("{base}/cd-file"), true), true)
+            .await
+            .unwrap();
+        assert_eq!(cd.items.len(), 1);
+        assert_eq!(cd.items[0].filename, "release-v2.zip");
+    }
+
+    #[test]
+    fn browser_links_classifies_streams_video_pages_images_and_web_pages() {
+        let links = vec![
+            BrowserLink {
+                url: "https://cdn.example.org/master.m3u8".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://vimeo.com/76979871/".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://example.org/about".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://example.org/index.php".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://example.org/pic.png".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+            BrowserLink {
+                url: "https://example.org/archive.zip".into(),
+                referrer: None,
+                browser: BrowserHandoff::default(),
+            },
+        ];
+        let parsed = browser_links(links, false).unwrap();
+        let kinds: Vec<_> = parsed.iter().map(|l| l.item.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "stream",
+                "video",
+                "video",
+                "web page",
+                "web page",
+                "image",
+                "file"
+            ]
+        );
+        assert_eq!(parsed[2].item.filename, "76979871");
     }
 }

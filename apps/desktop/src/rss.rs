@@ -682,16 +682,41 @@ impl Resolve for FeedResolver {
     }
 }
 
-/// A direct client with checked DNS and caller-managed redirects.
+/// A direct or proxied HTTP client with checked DNS and caller-managed redirects.
 pub struct FeedHttpClient {
     client: Client,
     allow_loopback: bool,
+    uses_proxy: bool,
+}
+
+impl FeedHttpClient {
+    pub(crate) fn uses_proxy(&self) -> bool {
+        self.uses_proxy
+    }
 }
 
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub fn feed_http_client(allow_loopback: bool) -> Result<FeedHttpClient, String> {
+    feed_http_client_with_proxy(None, allow_loopback)
+}
+
+pub fn feed_http_client_with_proxy(
+    proxy: Option<&slipstream_engine::EngineProxyConfig>,
+    allow_loopback: bool,
+) -> Result<FeedHttpClient, String> {
+    let uses_proxy = proxy.is_some_and(|config| !matches!(config, slipstream_engine::EngineProxyConfig::Direct));
+    if uses_proxy {
+        let client = slipstream_engine::listing_client_with_proxy(proxy, allow_loopback)
+            .map_err(|error| error.to_string())?;
+        return Ok(FeedHttpClient {
+            client,
+            allow_loopback,
+            uses_proxy: true,
+        });
+    }
+
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
     headers.insert(
@@ -713,6 +738,7 @@ pub fn feed_http_client(allow_loopback: bool) -> Result<FeedHttpClient, String> 
         .map(|client| FeedHttpClient {
             client,
             allow_loopback,
+            uses_proxy: false,
         })
         .map_err(|error| error.to_string())
 }
@@ -781,17 +807,28 @@ pub(crate) async fn open_response_with_policy(
         if !origin_allowed(&url) {
             return Err("cross-origin HTTP target rejected".into());
         }
-        check_http_host(&url, allow_loopback).await?;
-        let response = client
-            .client
-            .get(url.clone())
+        if !client.uses_proxy {
+            check_http_host(&url, allow_loopback).await?;
+        }
+        let mut request = client.client.get(url.clone());
+        if client.uses_proxy {
+            request = request
+                .header(USER_AGENT, BROWSER_USER_AGENT)
+                .header(
+                    ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| error.without_url().to_string())?;
         if response.url() != &url
-            || response
-                .remote_addr()
-                .is_some_and(|addr| !permitted_ip(addr.ip(), allow_loopback))
+            || (!client.uses_proxy
+                && response
+                    .remote_addr()
+                    .is_some_and(|addr| !permitted_ip(addr.ip(), allow_loopback)))
         {
             return Err("RSS client followed a redirect or connected to a blocked address".into());
         }
@@ -1212,5 +1249,40 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(error.contains("exceeds 2097152 bytes"), "{error}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn feed_http_client_with_proxy_routes_through_configured_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let body = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Ubuntu</title><link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link></item></channel></rss>"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let proxy = slipstream_engine::EngineProxyConfig::Manual {
+            url: format!("http://{proxy_addr}"),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        };
+        let client = feed_http_client_with_proxy(Some(&proxy), false).unwrap();
+        assert!(client.uses_proxy());
+        let items = fetch_feed_items(&client, "http://feeds.example.invalid/rss.xml", false)
+            .await
+            .unwrap();
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("GET http://feeds.example.invalid/rss.xml "));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Ubuntu");
     }
 }

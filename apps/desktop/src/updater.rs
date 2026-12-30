@@ -1,9 +1,10 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use minisign_verify::{PublicKey, Signature};
-use reqwest::{redirect::Policy, Client, RequestBuilder, Response, StatusCode};
+use reqwest::{redirect::Policy, Client, NoProxy, Proxy, RequestBuilder, Response, StatusCode};
 use semver::Version;
 use serde::Deserialize;
-use slipstream_protocol::UpdateStatus;
+use slipstream_engine::EngineProxyConfig;
+use slipstream_protocol::{validate_http_proxy_url, UpdateStatus};
 use std::{borrow::Cow, fmt::Display, time::Duration};
 use url::Url;
 
@@ -131,8 +132,8 @@ fn update_url(value: &str) -> Result<Url, &'static str> {
     Ok(url)
 }
 
-fn client() -> Result<Client, String> {
-    Client::builder()
+fn client_with_proxy(proxy: Option<&EngineProxyConfig>) -> Result<Client, String> {
+    let mut builder = Client::builder()
         .use_rustls_tls()
         .no_proxy()
         .connect_timeout(Duration::from_secs(20))
@@ -143,7 +144,42 @@ fn client() -> Result<Client, String> {
             } else {
                 attempt.follow()
             }
-        }))
+        }));
+    match proxy {
+        None | Some(EngineProxyConfig::Direct) => {}
+        Some(EngineProxyConfig::System) => {
+            builder = builder.proxy(Proxy::custom(|target| {
+                slipstream_engine::system_http_proxy_for(target)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| Url::parse(&raw).ok())
+            }));
+        }
+        Some(EngineProxyConfig::Manual {
+            url,
+            username,
+            password,
+            bypass_hosts,
+        }) => {
+            let parsed = validate_http_proxy_url(url)
+                .map_err(|_| "invalid HTTP proxy URL for update client".to_owned())?;
+            if parsed.password().is_some() {
+                return Err("update proxy URL must not embed a password".into());
+            }
+            let mut rule = Proxy::all(parsed)
+                .map_err(|_| "could not configure HTTP proxy for update client".to_owned())?;
+            if let Some(user) = username {
+                rule = rule.basic_auth(user, password.as_deref().unwrap_or_default());
+            }
+            let bypass = bypass_hosts
+                .iter()
+                .map(|host| host.strip_prefix("*.").unwrap_or(host))
+                .collect::<Vec<_>>()
+                .join(",");
+            builder = builder.proxy(rule.no_proxy(NoProxy::from_string(&bypass)));
+        }
+    }
+    builder
         .build()
         .map_err(|_| "could not initialize the update network client".into())
 }
@@ -233,10 +269,14 @@ pub async fn check_for_updates(
     if startup && !state.claim_startup_update_check() {
         return Ok(None);
     }
-    check_for_updates_from_url(
+    let proxy = state
+        .http_proxy_config()
+        .map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
+    check_for_updates_from_url_with_proxy(
         DEFAULT_UPDATER_ENDPOINT,
         DEFAULT_UPDATER_PUBKEY_B64,
         current_version,
+        Some(&proxy),
     )
     .await
     .map(Some)
@@ -247,7 +287,17 @@ pub async fn check_for_updates_from_url(
     pubkey_b64: &str,
     current_version: &str,
 ) -> Result<UpdateStatus, String> {
-    let client = client().map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
+    check_for_updates_from_url_with_proxy(endpoint, pubkey_b64, current_version, None).await
+}
+
+pub async fn check_for_updates_from_url_with_proxy(
+    endpoint: &str,
+    pubkey_b64: &str,
+    current_version: &str,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<UpdateStatus, String> {
+    let client =
+        client_with_proxy(proxy).map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
     let release = check_release(&client, endpoint, pubkey_b64, current_version)
         .await
         .map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
@@ -336,7 +386,11 @@ where
     let _install = INSTALL
         .try_lock()
         .map_err(|_| "An update is already in progress.")?;
-    let client = client().map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
+    let proxy = state
+        .http_proxy_config()
+        .map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
+    let client = client_with_proxy(Some(&proxy))
+        .map_err(|error| friendly_updater_error(CHECK_ACTION, error))?;
     let Some(release) = check_release(
         &client,
         DEFAULT_UPDATER_ENDPOINT,
@@ -743,5 +797,58 @@ mod tests {
             expected
         );
         assert_eq!(mocked_check(chunked, "1.3.0").await.unwrap_err(), expected);
+    }
+
+    #[tokio::test]
+    async fn honors_manual_proxy_when_checking_updates() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let body = manifest("9.0.0", "https://example.com/SlipStream-setup.exe");
+        let response = ok_response(&body);
+        let proxy_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).await.unwrap();
+            let mut saw_auth = false;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("proxy-authorization: basic ")
+                {
+                    saw_auth = true;
+                }
+            }
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            (request_line, saw_auth)
+        });
+
+        let proxy = EngineProxyConfig::Manual {
+            url: format!("http://{proxy_addr}"),
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            bypass_hosts: Vec::new(),
+        };
+        let status = check_for_updates_from_url_with_proxy(
+            "http://127.0.0.1:9/latest.json",
+            DEFAULT_UPDATER_PUBKEY_B64,
+            "1.0.0",
+            Some(&proxy),
+        )
+        .await
+        .unwrap();
+        let (request_line, saw_auth) = proxy_task.await.unwrap();
+        assert!(request_line.starts_with("GET http://127.0.0.1:9/latest.json "));
+        assert!(saw_auth);
+        assert!(status.available);
+        assert_eq!(status.version.as_deref(), Some("9.0.0"));
     }
 }

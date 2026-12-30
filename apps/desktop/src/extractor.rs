@@ -14,10 +14,11 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::mem::{offset_of, size_of};
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tar::{Archive, EntryType};
 use uuid::Uuid;
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
         FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle, DELETE,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO,
@@ -222,6 +223,43 @@ impl Drop for StagedFile {
 
 const ZONE_IDENTIFIER: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
+fn is_unsupported_ads_error(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::Unsupported)
+        || matches!(error.raw_os_error(), Some(1 | 50 | 87 | 123))
+}
+
+fn open_with_sharing_retry_using<T>(
+    max_attempts: usize,
+    base_delay: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && attempt + 1 < attempts =>
+            {
+                let delay = base_delay
+                    .saturating_mul((attempt as u32) + 1)
+                    .min(Duration::from_millis(250));
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("attempts >= 1 always returns inside loop")
+}
+
+fn open_archive_with_sharing_retry(path: &Path, delete_access: bool) -> io::Result<File> {
+    open_with_sharing_retry_using(10, Duration::from_millis(50), || {
+        open_local_file(path, delete_access)
+    })
+}
+
 fn stage_zone_identifier(path: &Path, base: &File) -> io::Result<File> {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
@@ -396,12 +434,22 @@ fn write_entry(
     let _zone = if state.skip_download_mark {
         None
     } else {
-        Some(stage_zone_identifier(&path, &stage.file).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("Could not stage Mark-of-the-Web: {error}"),
-            )
-        })?)
+        match stage_zone_identifier(&path, &stage.file) {
+            Ok(ads) => Some(ads),
+            Err(error) if is_unsupported_ads_error(&error) => {
+                tracing::debug!(
+                    %error,
+                    "skipping Mark-of-the-Web on filesystem without alternate data stream support"
+                );
+                None
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("Could not stage Mark-of-the-Web: {error}"),
+                ));
+            }
+        }
     };
     target.verify(&stage.file, &path)?;
     if let Some(file) = &existing {
@@ -616,7 +664,7 @@ pub(crate) fn extract_archive_after_open(
             .file_name()
             .ok_or("archive path has no filename")?,
     );
-    let file = open_local_file(&archive_path, settings.delete_archive_after_extract)
+    let file = open_archive_with_sharing_retry(&archive_path, settings.delete_archive_after_extract)
         .map_err(|error| error.to_string())?;
     verify_handle_path(&file, &clean_archive).map_err(|error| error.to_string())?;
     let source = verify_single_link(&file, None).map_err(|error| error.to_string())?;
@@ -1014,5 +1062,49 @@ mod tests {
         .unwrap_err();
         assert!(!err.is_empty());
         assert!(!outside.join("payload.txt").exists());
+    }
+
+    #[test]
+    fn recognizes_unsupported_ads_errors_for_fat32_and_exfat() {
+        for code in [1, 50, 87, 123] {
+            assert!(is_unsupported_ads_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(is_unsupported_ads_error(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not supported",
+        )));
+        assert!(!is_unsupported_ads_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied",
+        )));
+        assert!(!is_unsupported_ads_error(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tampered stream",
+        )));
+    }
+
+    #[test]
+    fn retries_sharing_violation_briefly_and_fails_immediately_on_other_errors() {
+        let mut tries = 0usize;
+        let value = open_with_sharing_retry_using(5, Duration::ZERO, || {
+            tries += 1;
+            if tries < 3 {
+                Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32))
+            } else {
+                Ok("opened")
+            }
+        })
+        .unwrap();
+        assert_eq!(value, "opened");
+        assert_eq!(tries, 3);
+
+        let mut other_tries = 0usize;
+        let err = open_with_sharing_retry_using::<()>(5, Duration::ZERO, || {
+            other_tries += 1;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(other_tries, 1);
     }
 }

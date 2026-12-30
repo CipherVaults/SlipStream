@@ -4,9 +4,11 @@ use std::{
     ffi::{c_void, OsString},
     io,
     mem::{align_of, size_of, size_of_val},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{self, null, null_mut},
+    sync::Arc,
 };
 use windows_sys::{
     core::GUID,
@@ -14,7 +16,7 @@ use windows_sys::{
         Foundation::{
             CloseHandle, GetLastError, GlobalFree, SetLastError, ERROR_BUFFER_OVERFLOW,
             ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE,
-            POINT, RECT, WIN32_ERROR,
+            POINT, RECT, RPC_E_CHANGED_MODE, WIN32_ERROR,
         },
         Graphics::{
             Dwm::{
@@ -28,12 +30,14 @@ use windows_sys::{
         },
         NetworkManagement::{
             IpHelper::{
-                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-                GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+                CancelMibChangeNotify2, GetAdaptersAddresses, NotifyIpInterfaceChange,
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+                IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IPINTERFACE_ROW,
+                MIB_NOTIFICATION_TYPE,
             },
             Ndis::IfOperStatusUp,
         },
-        Networking::WinSock::AF_UNSPEC,
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
         Storage::FileSystem::GetDiskFreeSpaceExW,
         System::{
             Com::{
@@ -81,16 +85,62 @@ use windows_sys::{
     },
 };
 
-fn active_network_adapters() -> Vec<(String, String)> {
+#[derive(Debug, Clone)]
+struct ActiveNetworkAdapter {
+    friendly_name: String,
+    description: String,
+    adapter_name: String,
+    unicast_ips: Vec<IpAddr>,
+}
+
+fn is_usable_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn preferred_unicast_ip(ips: &[IpAddr]) -> Option<IpAddr> {
+    ips.iter()
+        .copied()
+        .find(|ip| ip.is_ipv4() && is_usable_unicast_ip(*ip))
+        .or_else(|| ips.iter().copied().find(|ip| is_usable_unicast_ip(*ip)))
+}
+
+fn match_adapter_ip(adapters: &[ActiveNetworkAdapter], pattern: &str) -> Option<IpAddr> {
+    let target = pattern.trim();
+    if target.is_empty() {
+        return None;
+    }
+    adapters.iter().find_map(|adapter| {
+        let exact = adapter.friendly_name.eq_ignore_ascii_case(target)
+            || adapter.description.eq_ignore_ascii_case(target)
+            || adapter.adapter_name.eq_ignore_ascii_case(target);
+        exact.then(|| preferred_unicast_ip(&adapter.unicast_ips)).flatten()
+    })
+}
+
+fn active_network_adapters() -> Vec<ActiveNetworkAdapter> {
     const MAX_BYTES: usize = 4 * 1024 * 1024;
     const MAX_ADAPTERS: usize = 4096;
-    const FLAGS: u32 = GAA_FLAG_SKIP_UNICAST
-        | GAA_FLAG_SKIP_ANYCAST
-        | GAA_FLAG_SKIP_MULTICAST
-        | GAA_FLAG_SKIP_DNS_SERVER;
+    const MAX_UNICAST_PER_ADAPTER: usize = 256;
+    const FLAGS: u32 =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     type Adapter = IP_ADAPTER_ADDRESSES_LH;
+    type Unicast = IP_ADAPTER_UNICAST_ADDRESS_LH;
     const _: () = assert!(align_of::<u64>() >= align_of::<Adapter>());
-    let mut size = 15 * 1024;
+    let mut size = 32 * 1024;
     for _ in 0..3 {
         if size == 0 || size as usize > MAX_BYTES {
             break;
@@ -110,7 +160,7 @@ fn active_network_adapters() -> Vec<(String, String)> {
             addr.checked_sub(start.addr())
                 .is_some_and(|offset| offset <= capacity && len <= capacity - offset)
         };
-        let decode = |ptr: *const u16| {
+        let decode_wide = |ptr: *const u16| {
             if !ptr.is_aligned() || !contains(ptr.addr(), size_of::<u16>()) {
                 return String::new();
             }
@@ -122,6 +172,18 @@ fn active_network_adapters() -> Vec<(String, String)> {
                 .unwrap_or(text.len());
             String::from_utf16_lossy(&text[..len]).trim().to_owned()
         };
+        let decode_ansi = |ptr: *const u8| {
+            if ptr.is_null() || !contains(ptr.addr(), 1) {
+                return String::new();
+            }
+            let remaining = capacity - (ptr.addr() - start.addr());
+            let text = unsafe { std::slice::from_raw_parts(ptr, remaining.min(512)) };
+            let len = text
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(text.len());
+            String::from_utf8_lossy(&text[..len]).trim().to_owned()
+        };
         let mut adapters = Vec::new();
         let mut next = start;
         for _ in 0..MAX_ADAPTERS {
@@ -132,7 +194,49 @@ fn active_network_adapters() -> Vec<(String, String)> {
             }
             let adapter = unsafe { &*next };
             if adapter.OperStatus == IfOperStatusUp && adapter.IfType != 24 {
-                adapters.push((decode(adapter.FriendlyName), decode(adapter.Description)));
+                let mut unicast_ips = Vec::new();
+                let mut unicast_ptr = adapter.FirstUnicastAddress;
+                for _ in 0..MAX_UNICAST_PER_ADAPTER {
+                    if unicast_ptr.is_null()
+                        || !unicast_ptr.addr().is_multiple_of(align_of::<Unicast>())
+                        || !contains(unicast_ptr.addr(), size_of::<Unicast>())
+                    {
+                        break;
+                    }
+                    let unicast = unsafe { &*unicast_ptr };
+                    let sockaddr = unicast.Address.lpSockaddr;
+                    let sockaddr_len = usize::try_from(unicast.Address.iSockaddrLength).unwrap_or(0);
+                    if !sockaddr.is_null()
+                        && sockaddr_len >= size_of::<u16>()
+                        && contains(sockaddr.addr(), sockaddr_len)
+                    {
+                        let family = unsafe { (*sockaddr).sa_family };
+                        if family == AF_INET && sockaddr_len >= size_of::<SOCKADDR_IN>() {
+                            let sin = unsafe { &*(sockaddr.cast::<SOCKADDR_IN>()) };
+                            let ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(unsafe {
+                                sin.sin_addr.S_un.S_addr
+                            })));
+                            if is_usable_unicast_ip(ip) {
+                                unicast_ips.push(ip);
+                            }
+                        } else if family == AF_INET6 && sockaddr_len >= size_of::<SOCKADDR_IN6>() {
+                            let sin6 = unsafe { &*(sockaddr.cast::<SOCKADDR_IN6>()) };
+                            let ip = IpAddr::V6(Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte }));
+                            if is_usable_unicast_ip(ip) {
+                                unicast_ips.push(ip);
+                            }
+                        }
+                    }
+                    unicast_ptr = unicast.Next;
+                }
+                if !unicast_ips.is_empty() {
+                    adapters.push(ActiveNetworkAdapter {
+                        friendly_name: decode_wide(adapter.FriendlyName),
+                        description: decode_wide(adapter.Description),
+                        adapter_name: decode_ansi(adapter.AdapterName),
+                        unicast_ips,
+                    });
+                }
             }
             next = adapter.Next;
         }
@@ -144,22 +248,82 @@ fn active_network_adapters() -> Vec<(String, String)> {
 pub fn list_active_network_adapters() -> Vec<String> {
     active_network_adapters()
         .into_iter()
-        .map(|(name, description)| if name.is_empty() { description } else { name })
+        .map(|adapter| {
+            if adapter.friendly_name.is_empty() {
+                adapter.description
+            } else {
+                adapter.friendly_name
+            }
+        })
         .filter(|name| !name.is_empty())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
+pub fn resolve_network_adapter_ip(adapter_name: &str) -> Option<IpAddr> {
+    match_adapter_ip(&active_network_adapters(), adapter_name)
+}
+
 pub fn is_network_adapter_up(pattern: &str) -> bool {
-    let pattern = pattern.trim().to_lowercase();
-    !pattern.is_empty()
-        && active_network_adapters()
-            .into_iter()
-            .any(|(name, description)| {
-                name.to_lowercase().contains(&pattern)
-                    || description.to_lowercase().contains(&pattern)
-            })
+    resolve_network_adapter_ip(pattern).is_some()
+}
+
+/// RAII handle for Windows `NotifyIpInterfaceChange` notifications that wakes a
+/// `tokio::sync::Notify` whenever a network interface changes state or address.
+pub struct IpInterfaceChangeWatcher {
+    handle: HANDLE,
+    ctx: *mut Arc<tokio::sync::Notify>,
+}
+
+// SAFETY: `handle` is only cancelled in `Drop` via `CancelMibChangeNotify2`,
+// which synchronously drains any in-flight callbacks before `ctx` is reclaimed.
+unsafe impl Send for IpInterfaceChangeWatcher {}
+unsafe impl Sync for IpInterfaceChangeWatcher {}
+
+impl IpInterfaceChangeWatcher {
+    pub fn start(notify: Arc<tokio::sync::Notify>) -> io::Result<Self> {
+        unsafe extern "system" fn callback(
+            context: *const c_void,
+            _row: *const MIB_IPINTERFACE_ROW,
+            _notification_type: MIB_NOTIFICATION_TYPE,
+        ) {
+            if !context.is_null() {
+                let notify = unsafe { &*(context.cast::<Arc<tokio::sync::Notify>>()) };
+                notify.notify_one();
+            }
+        }
+
+        let ctx = Box::into_raw(Box::new(notify));
+        let mut handle: HANDLE = null_mut();
+        let status = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(callback),
+                ctx.cast(),
+                0,
+                &mut handle,
+            )
+        };
+        if status != ERROR_SUCCESS || handle.is_null() {
+            unsafe { drop(Box::from_raw(ctx)) };
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(Self { handle, ctx })
+    }
+}
+
+impl Drop for IpInterfaceChangeWatcher {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { CancelMibChangeNotify2(self.handle) };
+            self.handle = null_mut();
+        }
+        if !self.ctx.is_null() {
+            unsafe { drop(Box::from_raw(self.ctx)) };
+            self.ctx = null_mut();
+        }
+    }
 }
 
 pub fn set_launch_on_startup(enabled: bool, minimized: bool) -> Result<(), String> {
@@ -356,8 +520,12 @@ pub fn window_position(hwnd: isize) -> Option<(i32, i32)> {
     if hwnd == 0 {
         return None;
     }
+    let hwnd = hwnd as HWND;
+    if unsafe { IsIconic(hwnd) } != 0 {
+        return None;
+    }
     let mut rect: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { GetWindowRect(hwnd as HWND, &mut rect) } == 0 {
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
         return None;
     }
     Some((rect.left, rect.top))
@@ -1151,13 +1319,33 @@ pub fn pick_sspart_file(save: bool, default_name: Option<&str>, owner: isize) ->
     )
 }
 
-/// Move a local file or directory to the Windows Recycle Bin using `SHFileOperationW`.
+#[repr(C)]
+struct FileOperationVtable {
+    unknown: UnknownVtable,
+    advise: usize,
+    unadvise: usize,
+    set_operation_flags: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    mid_methods: [usize; 12],
+    delete_item: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    delete_items: usize,
+    new_item: usize,
+    perform_operations: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_any_operations_aborted: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+}
+
+/// Move a local file or directory to the Windows Recycle Bin using COM `IFileOperation`
+/// with `FOFX_RECYCLEONDELETE` so unrecyclable/over-quota/removable-drive items fail
+/// safely rather than being silently permanently deleted.
 /// Callers MUST perform all safe-path, confinement, junction, and ownership checks first.
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FileOperation, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION,
+        FOF_NOERRORUI, FOF_SILENT,
     };
+
+    const IID_IFILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+    const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
     if !path.is_absolute() {
         return Err("Recycle Bin path must be absolute".into());
@@ -1170,36 +1358,144 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     if wide.contains(&0) {
         return Err("Recycle Bin path contains NUL byte".into());
     }
-    // Strip extended-length prefix `\\?\` because SHFileOperationW rejects it.
-    let stripped: Vec<u16> = if wide.starts_with(&[92, 92, 63, 92]) {
-        wide[4..].to_vec()
+
+    // Standard Win32 paths <= 259 units work across all Shell parsing handlers;
+    // paths > 259 units keep/add the `\\?\` verbatim prefix so > MAX_PATH succeeds.
+    let mut candidates: Vec<Vec<u16>> = Vec::with_capacity(2);
+    if wide.starts_with(&VERBATIM_PREFIX) {
+        let stripped = &wide[4..];
+        if stripped.len() <= 259 {
+            let mut normal = stripped.to_vec();
+            normal.push(0);
+            candidates.push(normal);
+        }
+        let mut verbatim = wide.clone();
+        verbatim.push(0);
+        candidates.push(verbatim);
+    } else if wide.len() > 259 {
+        let mut verbatim = VERBATIM_PREFIX.to_vec();
+        verbatim.extend_from_slice(&wide);
+        verbatim.push(0);
+        candidates.push(verbatim);
+        let mut normal = wide;
+        normal.push(0);
+        candidates.push(normal);
     } else {
-        wide
-    };
-    // Double-NUL terminated list of paths required by SHFILEOPSTRUCTW.pFrom.
-    let mut from = stripped;
-    from.push(0);
-    from.push(0);
-
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: from.as_ptr(),
-        pTo: null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        fAnyOperationsAborted: 0,
-        hNameMappings: null_mut(),
-        lpszProgressTitle: null(),
-    };
-
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 {
-        return Err(format!("SHFileOperationW failed with code {code}"));
+        let mut normal = wide;
+        normal.push(0);
+        candidates.push(normal);
     }
-    if op.fAnyOperationsAborted != 0 {
-        return Err("Recycle Bin operation was aborted".into());
+
+    fn recycle_on_sta(candidates: &[Vec<u16>]) -> Result<(), Result<i32, String>> {
+        struct StaGuard;
+        impl Drop for StaGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        let init = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        if init < 0 {
+            return Err(Ok(init));
+        }
+        let _sta = StaGuard;
+
+        unsafe {
+            let mut shell_item = null_mut();
+            let mut last_hr = -1i32;
+            for wide in candidates {
+                let hr = SHCreateItemFromParsingName(
+                    wide.as_ptr(),
+                    null_mut(),
+                    &IID_ISHELL_ITEM,
+                    &mut shell_item,
+                );
+                if hr >= 0 && !shell_item.is_null() {
+                    break;
+                }
+                last_hr = hr;
+                shell_item = null_mut();
+            }
+            if shell_item.is_null() {
+                return Err(Err(format!(
+                    "SHCreateItemFromParsingName failed (0x{:08x})",
+                    last_hr as u32
+                )));
+            }
+            let _item = ComInterface(shell_item);
+
+            let mut op_ptr = null_mut();
+            let hr = CoCreateInstance(
+                &FileOperation,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_OPERATION,
+                &mut op_ptr,
+            );
+            if hr < 0 || op_ptr.is_null() {
+                return Err(Err(format!(
+                    "CoCreateInstance(IFileOperation) failed (0x{:08x})",
+                    hr as u32
+                )));
+            }
+            let _op = ComInterface(op_ptr);
+            let vtable = &**op_ptr.cast::<*const FileOperationVtable>();
+
+            let flags = FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+            let hr = (vtable.set_operation_flags)(op_ptr, flags);
+            if hr < 0 {
+                return Err(Err(format!(
+                    "IFileOperation::SetOperationFlags failed (0x{:08x})",
+                    hr as u32
+                )));
+            }
+            let hr = (vtable.delete_item)(op_ptr, shell_item, null_mut());
+            if hr < 0 {
+                return Err(Err(format!(
+                    "IFileOperation::DeleteItem failed (0x{:08x})",
+                    hr as u32
+                )));
+            }
+            let hr = (vtable.perform_operations)(op_ptr);
+            if hr < 0 {
+                return Err(Err(format!(
+                    "Could not move item to Recycle Bin (0x{:08x})",
+                    hr as u32
+                )));
+            }
+            let mut aborted = 0i32;
+            let hr = (vtable.get_any_operations_aborted)(op_ptr, &mut aborted);
+            if hr < 0 {
+                return Err(Err(format!(
+                    "IFileOperation::GetAnyOperationsAborted failed (0x{:08x})",
+                    hr as u32
+                )));
+            }
+            if aborted != 0 {
+                return Err(Err("Recycle Bin operation was aborted".into()));
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    match recycle_on_sta(&candidates) {
+        Ok(()) => Ok(()),
+        Err(Ok(hr)) if hr == RPC_E_CHANGED_MODE => std::thread::spawn(move || {
+            recycle_on_sta(&candidates).map_err(|err| match err {
+                Ok(code) => format!("COM STA initialization failed (0x{:08x})", code as u32),
+                Err(msg) => msg,
+            })
+        })
+        .join()
+        .map_err(|_| "Recycle Bin STA thread panicked".to_owned())?,
+        Err(Ok(hr)) => Err(format!("COM initialization failed (0x{:08x})", hr as u32)),
+        Err(Err(msg)) => Err(msg),
+    }
 }
 
 pub fn is_fullscreen_app_active() -> bool {
@@ -1665,5 +1961,73 @@ mod tests {
         assert!(reveal_file_in_explorer(Path::new("")).is_err());
         assert!(reveal_file_in_explorer(Path::new(r"relative\file.bin")).is_err());
         assert!(reveal_file_in_explorer(Path::new(r"\\server\share\file.bin")).is_err());
+    }
+
+    #[test]
+    fn match_adapter_ip_requires_exact_match_and_prefers_ipv4() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2));
+        let v6 = IpAddr::V6("fd00::2".parse().unwrap());
+        let adapters = vec![
+            ActiveNetworkAdapter {
+                friendly_name: "WireGuard Tunnel".into(),
+                description: "WireGuard Tunnel Adapter".into(),
+                adapter_name: "{1111-2222}".into(),
+                unicast_ips: vec![v6, v4],
+            },
+            ActiveNetworkAdapter {
+                friendly_name: "Ethernet".into(),
+                description: "Realtek PCIe".into(),
+                adapter_name: "{3333-4444}".into(),
+                unicast_ips: vec![IpAddr::V6("fe80::1".parse().unwrap())],
+            },
+        ];
+
+        assert_eq!(match_adapter_ip(&adapters, "wireguard tunnel"), Some(v4));
+        assert_eq!(
+            match_adapter_ip(&adapters, "WireGuard Tunnel Adapter"),
+            Some(v4)
+        );
+        assert_eq!(match_adapter_ip(&adapters, "{1111-2222}"), Some(v4));
+        // Loose substrings must NOT match.
+        assert_eq!(match_adapter_ip(&adapters, "WireGuard"), None);
+        assert_eq!(match_adapter_ip(&adapters, "Tun"), None);
+        // Link-local-only adapters have no usable unicast IP.
+        assert_eq!(match_adapter_ip(&adapters, "Ethernet"), None);
+    }
+
+    #[test]
+    fn ip_interface_change_watcher_starts_and_cancels_cleanly() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let watcher = IpInterfaceChangeWatcher::start(notify).unwrap();
+        drop(watcher);
+    }
+
+    #[test]
+    fn move_to_recycle_bin_handles_regular_and_mta_threads() {
+        use windows_sys::Win32::System::Com::COINIT_MULTITHREADED;
+
+        assert!(move_to_recycle_bin(Path::new(r"relative\missing.bin")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recycle-me.txt");
+        std::fs::write(&file, b"hello recycle bin").unwrap();
+        move_to_recycle_bin(&file).unwrap();
+        assert!(!file.exists());
+
+        // Exercise RPC_E_CHANGED_MODE STA fallback from an MTA thread.
+        let mta_file = dir.path().join("recycle-from-mta.txt");
+        std::fs::write(&mta_file, b"hello from mta").unwrap();
+        let mta_target = mta_file.clone();
+        std::thread::spawn(move || {
+            let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+            assert!(hr >= 0, "COINIT_MULTITHREADED init failed: {hr:#x}");
+            let res = move_to_recycle_bin(&mta_target);
+            unsafe { CoUninitialize() };
+            res
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(!mta_file.exists());
     }
 }
