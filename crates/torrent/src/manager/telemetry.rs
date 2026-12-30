@@ -334,6 +334,7 @@ impl Entry {
             active_connections: u16::try_from(active_peers).unwrap_or(u16::MAX),
             max_connections: 0,
             active_peers,
+            seed_count: None,
             protocol_label: "BitTorrent".into(),
             format_tags,
             media_phase: None,

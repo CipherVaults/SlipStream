@@ -2354,6 +2354,7 @@ impl Job {
                 .count() as u16,
             max_connections: record.max_connections,
             active_peers: 0,
+            seed_count: None,
             protocol_label: record.protocol.clone(),
             format_tags: Vec::new(),
             media_phase: None,

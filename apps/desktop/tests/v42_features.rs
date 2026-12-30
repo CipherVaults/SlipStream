@@ -71,6 +71,7 @@ fn sample_snapshot(save_dir: &Path, filename: &str, status: TransferStatus) -> T
         active_connections: 4,
         max_connections: 8,
         active_peers: 0,
+        seed_count: None,
         protocol_label: "HTTPS".into(),
         format_tags: vec![],
         ui_segments: [0.0; UI_SEGMENT_COUNT],

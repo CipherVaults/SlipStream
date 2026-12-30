@@ -238,6 +238,7 @@ impl MediaJob {
             active_connections: 0,
             max_connections: 0,
             active_peers: 0,
+            seed_count: None,
             protocol_label: protocol_label.into(),
             format_tags,
             media_phase: None,

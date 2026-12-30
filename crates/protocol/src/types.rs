@@ -93,6 +93,8 @@ pub struct TransferSnapshot {
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub max_connections: u8,
     pub active_peers: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_count: Option<u32>,
     pub protocol_label: String,
     pub format_tags: Vec<String>,
     /// Always 16 normalized progress values [0.0..=1.0] for the UI micro-pill bar.

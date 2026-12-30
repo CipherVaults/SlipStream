@@ -61,6 +61,7 @@ export interface TransferSnapshot {
   eta_seconds: number | null;
   active_connections: number;
   active_peers: number;
+  seed_count?: number | null;
   protocol_label: string;
   format_tags: string[];
   ui_segments: number[];

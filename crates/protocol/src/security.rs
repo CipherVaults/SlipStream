@@ -354,8 +354,10 @@ pub fn validate_magnet_uri(raw: &str) -> Result<MagnetMeta, UrlSecurityError> {
     let mut info_hash_hex: Option<String> = None;
     let mut display_name: Option<String> = None;
     for (k, v) in parsed.query_pairs() {
-        if k == "xt" {
-            if let Some(hash) = v.strip_prefix("urn:btih:") {
+        if k == "xt" || k.starts_with("xt.") {
+            let trimmed_v = v.trim();
+            if trimmed_v.len() >= 9 && trimmed_v[..9].eq_ignore_ascii_case("urn:btih:") {
+                let hash = &trimmed_v[9..];
                 let valid_hex = hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
                 let valid_b32 = hash.len() == 32
                     && hash
@@ -364,7 +366,9 @@ pub fn validate_magnet_uri(raw: &str) -> Result<MagnetMeta, UrlSecurityError> {
                 if valid_hex || valid_b32 {
                     info_hash_hex = Some(hash.to_ascii_lowercase());
                 }
-            } else if let Some(hash) = v.strip_prefix("urn:btmh:1220") {
+            } else if trimmed_v.len() >= 13 && trimmed_v[..13].eq_ignore_ascii_case("urn:btmh:1220")
+            {
+                let hash = &trimmed_v[13..];
                 if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
                     info_hash_hex = Some(hash.to_ascii_lowercase());
                 }
@@ -521,5 +525,14 @@ mod tests {
 
         assert!(validate_magnet_uri("magnet:?xt=urn:btih:invalid").is_err());
         assert!(validate_magnet_uri("https://example.com/file.torrent").is_err());
+
+        let multi = "magnet:?xt.1=URN:BTIH:ABCDEF0123456789ABCDEF0123456789ABCDEF01&dn=Multi";
+        let meta_multi = validate_magnet_uri(multi).unwrap();
+        assert_eq!(
+            meta_multi.info_hash_hex,
+            "abcdef0123456789abcdef0123456789abcdef01"
+        );
+        let v2_upper = "magnet:?xt.2=URN:BTMH:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(validate_magnet_uri(v2_upper).is_ok());
     }
 }
