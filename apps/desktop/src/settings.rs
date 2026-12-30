@@ -126,6 +126,13 @@ fn normalize_loaded_settings(settings: &mut AppSettings, path: &Path) -> io::Res
         tracing::warn!("ignoring invalid torrent blocklist path at startup");
         settings.torrent_network.blocklist_path = None;
     }
+    if let Err(error) = normalize_cookies_file(settings.default_cookies_file.as_deref()) {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        tracing::warn!("ignoring invalid default cookies file path at startup");
+        settings.default_cookies_file = None;
+    }
     // Upgrade legacy LAN settings without losing the rest of the configuration.
     if !slipstream_services::remote::is_remote_loopback(settings.remote_control.bind_address) {
         tracing::warn!("replacing the legacy remote-control address with a loopback address");
@@ -229,8 +236,15 @@ pub(crate) fn normalize(settings: &mut AppSettings, data_dir: &Path) -> io::Resu
     settings.max_concurrent_downloads = settings.max_concurrent_downloads.clamp(1, 32);
     settings.global_speed_limit_bps = normalize_rate(settings.global_speed_limit_bps);
     settings.sort_column = crate::view_model::transfer_sort_column(&settings.sort_column).into();
+    settings.speed_unit = if settings.speed_unit.trim().eq_ignore_ascii_case("bits") {
+        "bits".into()
+    } else {
+        "bytes".into()
+    };
     normalize_tool_path(&mut settings.ytdlp_path)?;
     normalize_tool_path(&mut settings.ffmpeg_path)?;
+    settings.default_cookies_file =
+        normalize_cookies_file(settings.default_cookies_file.as_deref())?;
 
     let canonical = if settings.default_download_dir.trim().is_empty()
         && slipstream_native_host::token::portable_data_directory().as_deref() == Some(data_dir)
@@ -641,6 +655,7 @@ fn normalize_phase3_bittorrent(settings: &mut AppSettings) -> io::Result<()> {
         .max_seed_minutes
         .filter(|&minutes| minutes > 0)
         .map(|minutes| minutes.clamp(1, 525_600));
+    seeding.max_other_seeds = seeding.max_other_seeds.filter(|&cap| cap > 0);
     settings.torrent_excluded_patterns =
         slipstream_torrent::ExcludedFilePatterns::new(&settings.torrent_excluded_patterns)
             .patterns()
@@ -720,6 +735,27 @@ pub(crate) fn normalize_blocklist_path(path: Option<&str>) -> io::Result<Option<
                 .into_os_string()
                 .into_string()
                 .map_err(|_| invalid("non-Unicode blocklist path"))
+        })
+        .transpose()
+}
+
+pub(crate) fn normalize_cookies_file(path: Option<&str>) -> io::Result<Option<String>> {
+    path.filter(|raw| !raw.trim().is_empty() || raw.chars().any(char::is_control))
+        .map(|raw| {
+            if raw.chars().any(char::is_control) {
+                return Err(invalid("cookies file path contains control characters"));
+            }
+            let clean = local_drive_path(Path::new(raw.trim()))?;
+            let parent = clean
+                .parent()
+                .ok_or_else(|| invalid("cookies file path needs a parent directory"))?;
+            validate_existing_ancestors(parent)?;
+            let validated = slipstream_media::validate_netscape_cookie_file(&clean)
+                .map_err(|error| invalid(format!("invalid cookies file: {error}")))?;
+            local_drive_path(validated.path())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid("non-Unicode cookies file path"))
         })
         .transpose()
 }
@@ -1115,7 +1151,7 @@ mod phase4_tests {
 
 #[cfg(test)]
 mod phase3_tests {
-    use super::normalize;
+    use super::{load_settings_with_recovery, normalize, SETTINGS_FILE};
     use slipstream_protocol::{AppSettings, RssFeedRule};
     use std::{env, fs, path::PathBuf};
     use uuid::Uuid;
@@ -1192,5 +1228,48 @@ mod phase3_tests {
         let mut bad_rss = settings.clone();
         bad_rss.rss_feeds[0].feed_url = "http://127.0.0.1:8080/rss.xml".into();
         assert!(normalize(&mut bad_rss, dir_path).is_err());
+    }
+
+    #[test]
+    fn normalizes_speed_unit_max_other_seeds_and_default_cookies_file() {
+        let dir = TestDir::new();
+        let cookies = dir.0.join("cookies.txt");
+        fs::write(
+            &cookies,
+            "# Netscape HTTP Cookie File\n.example.org\tTRUE\t/\tTRUE\t2147483647\tsid\tabc123\n",
+        )
+        .unwrap();
+
+        let mut settings = AppSettings {
+            default_download_dir: dir.0.to_string_lossy().into_owned(),
+            speed_unit: "  BITS ".into(),
+            default_cookies_file: Some(format!("  {}  ", cookies.display())),
+            ..Default::default()
+        };
+        settings.torrent_seeding.max_other_seeds = Some(0);
+        normalize(&mut settings, &dir.0).unwrap();
+        assert_eq!(settings.speed_unit, "bits");
+        assert_eq!(settings.torrent_seeding.max_other_seeds, None);
+        assert!(settings.default_cookies_file.is_some());
+
+        settings.speed_unit = "bogus".into();
+        settings.default_cookies_file = Some("   ".into());
+        normalize(&mut settings, &dir.0).unwrap();
+        assert_eq!(settings.speed_unit, "bytes");
+        assert_eq!(settings.default_cookies_file, None);
+
+        let mut missing = settings.clone();
+        missing.default_cookies_file = Some(dir.0.join("missing.txt").to_string_lossy().into());
+        assert!(normalize(&mut missing, &dir.0).is_err());
+
+        // Startup recovery drops a deleted cookies file rather than failing startup.
+        fs::write(
+            dir.0.join(SETTINGS_FILE),
+            serde_json::to_vec_pretty(&missing).unwrap(),
+        )
+        .unwrap();
+        let (loaded, notice) = load_settings_with_recovery(&dir.0).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(loaded.default_cookies_file, None);
     }
 }

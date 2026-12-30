@@ -8,8 +8,8 @@ use slipstream_protocol::{
     safe_join_under, sanitize_filename, validate_http_url, validate_safe_filename_component,
     AppSettings, SettingsBackupBundle, TransferKind, TransferSnapshot, TransferStatus,
 };
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -216,17 +216,29 @@ pub fn export_sspart_package_with_validators(
     if snapshot.status == TransferStatus::Completed {
         return Err("Completed transfers cannot be exported as unfinished .sspart packages".into());
     }
-    let meta = fs::symlink_metadata(part_path)
-        .map_err(|e| format!("Could not read .part file '{}': {e}", part_path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err("Transfer .part path is not a regular file".into());
+    if !matches!(
+        snapshot.status,
+        TransferStatus::Paused | TransferStatus::Failed
+    ) {
+        return Err("Pause the HTTP transfer before exporting a .sspart package".into());
     }
-    let file_len = meta.len();
-    let part_size_bytes = if snapshot.segments.is_empty() {
-        file_len
-    } else {
-        contiguous_prefix_bytes(&snapshot.segments).min(file_len)
-    };
+    if snapshot.segments.is_empty() {
+        return Err("Cannot export .sspart package with no downloaded partial data".into());
+    }
+    let abs_part = std::path::absolute(part_path)
+        .map_err(|e| format!("Could not resolve .part file '{}': {e}", part_path.display()))?;
+    let clean_part = crate::paths::local_drive_path(&abs_part)
+        .map_err(|e| format!("Invalid .part path '{}': {e}", part_path.display()))?;
+    let part_file = crate::paths::open_local_file(&clean_part, false)
+        .map_err(|e| format!("Could not open .part file '{}': {e}", part_path.display()))?;
+    let file_len = part_file
+        .metadata()
+        .map_err(|e| format!("Could not read .part file '{}': {e}", part_path.display()))?
+        .len();
+    let part_size_bytes = contiguous_prefix_bytes(&snapshot.segments).min(file_len);
+    if part_size_bytes == 0 {
+        return Err("Cannot export .sspart package with no downloaded partial data".into());
+    }
     if part_size_bytes > MAX_SSPART_PAYLOAD_BYTES {
         return Err("Transfer .part file exceeds maximum .sspart package size".into());
     }
@@ -239,23 +251,22 @@ pub fn export_sspart_package_with_validators(
     validate_http_url(&redacted_url)
         .map_err(|e| format!("Invalid source URL for .sspart export: {e}"))?;
 
-    let part_sha256 = sha256_file_prefix(part_path, part_size_bytes)?;
-    let manifest = SspartManifest {
+    let mut manifest = SspartManifest {
         schema_version: SSPART_SCHEMA_VERSION,
         filename: safe_name,
         source_url: redacted_url,
         total_bytes: snapshot.total_bytes,
         downloaded_bytes: part_size_bytes,
         part_size_bytes,
-        part_sha256,
+        part_sha256: "0".repeat(64),
         expected_sha256,
         etag,
         last_modified,
         created_at_epoch_ms: Utc::now().timestamp_millis(),
     };
-    let manifest_bytes = serde_json::to_vec(&manifest)
+    let placeholder_manifest = serde_json::to_vec(&manifest)
         .map_err(|e| format!("Failed to serialize .sspart manifest: {e}"))?;
-    if manifest_bytes.len() > MAX_SSPART_MANIFEST_BYTES {
+    if placeholder_manifest.len() > MAX_SSPART_MANIFEST_BYTES {
         return Err(".sspart manifest exceeds maximum allowed size".into());
     }
 
@@ -265,12 +276,18 @@ pub fn export_sspart_package_with_validators(
     fs::create_dir_all(parent).map_err(|e| format!("Failed to create output directory: {e}"))?;
     let temp_path = unique_temp_path(parent, "sspart-export");
 
-    let write_res = (|| -> io::Result<()> {
-        let mut writer = BufWriter::new(File::create(&temp_path)?);
+    let write_res = (|| -> io::Result<String> {
+        let temp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)?;
+        let mut writer = BufWriter::new(temp_file);
         writer.write_all(SSPART_MAGIC)?;
-        writer.write_all(&(manifest_bytes.len() as u32).to_be_bytes())?;
-        writer.write_all(&manifest_bytes)?;
-        let mut reader = BufReader::new(File::open(part_path)?).take(part_size_bytes);
+        writer.write_all(&(placeholder_manifest.len() as u32).to_be_bytes())?;
+        writer.write_all(&placeholder_manifest)?;
+
+        let mut reader = BufReader::new(part_file).take(part_size_bytes);
+        let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut copied = 0u64;
         loop {
@@ -278,6 +295,7 @@ pub fn export_sspart_package_with_validators(
             if n == 0 {
                 break;
             }
+            hasher.update(&buf[..n]);
             writer.write_all(&buf[..n])?;
             copied = copied.saturating_add(n as u64);
         }
@@ -287,8 +305,21 @@ pub fn export_sspart_package_with_validators(
                 "Source .part file changed size while exporting",
             ));
         }
-        writer.flush()?;
-        Ok(())
+        let digest = hex::encode(hasher.finalize());
+        manifest.part_sha256 = digest.clone();
+        let final_manifest = serde_json::to_vec(&manifest)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if final_manifest.len() != placeholder_manifest.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Manifest length changed after hashing",
+            ));
+        }
+        let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start((SSPART_MAGIC.len() + 4) as u64))?;
+        file.write_all(&final_manifest)?;
+        file.sync_all()?;
+        Ok(digest)
     })();
 
     if let Err(err) = write_res {
@@ -300,20 +331,19 @@ pub fn export_sspart_package_with_validators(
 }
 
 /// Import a portable `.sspart` transfer package, verifying SHA-256 and writing the `.part` file
-/// safely under `target_save_dir`.
+/// safely into a unique temp file under `target_save_dir`.
 pub fn import_sspart_package(
     package_path: &Path,
     target_save_dir: &Path,
 ) -> Result<ImportedSspart, String> {
-    let meta = fs::symlink_metadata(package_path)
-        .map_err(|e| format!("Could not inspect .sspart package: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(".sspart package must be a regular file".into());
-    }
+    let abs_pkg = std::path::absolute(package_path)
+        .map_err(|e| format!("Could not resolve .sspart package: {e}"))?;
+    let clean_pkg = crate::paths::local_drive_path(&abs_pkg)
+        .map_err(|e| format!("Invalid .sspart package path: {e}"))?;
+    let pkg_file = crate::paths::open_local_file(&clean_pkg, false)
+        .map_err(|e| format!("Could not open .sspart package: {e}"))?;
 
-    let mut reader = BufReader::new(
-        File::open(package_path).map_err(|e| format!("Could not open .sspart package: {e}"))?,
-    );
+    let mut reader = BufReader::new(pkg_file);
     let mut magic = [0u8; 8];
     reader
         .read_exact(&mut magic)
@@ -342,26 +372,41 @@ pub fn import_sspart_package(
             manifest.schema_version
         ));
     }
-    if manifest.part_size_bytes > MAX_SSPART_PAYLOAD_BYTES {
-        return Err("Invalid .sspart package: payload exceeds size limit".into());
+    if manifest.part_size_bytes == 0 || manifest.part_size_bytes > MAX_SSPART_PAYLOAD_BYTES {
+        return Err("Invalid .sspart package: payload size out of bounds".into());
+    }
+    if manifest
+        .total_bytes
+        .is_some_and(|total| manifest.part_size_bytes > total)
+    {
+        return Err("Invalid .sspart package: partial payload exceeds total transfer size".into());
     }
     validate_safe_filename_component(&manifest.filename)
         .map_err(|e| format!("Unsafe filename in .sspart manifest: {e}"))?;
     validate_http_url(&manifest.source_url)
         .map_err(|e| format!("Invalid URL in .sspart manifest: {e}"))?;
 
-    fs::create_dir_all(target_save_dir)
+    let abs_dir = std::path::absolute(target_save_dir)
+        .map_err(|e| format!("Could not resolve target save directory: {e}"))?;
+    let safe_dir = crate::paths::ensure_safe_directory(&abs_dir)
         .map_err(|e| format!("Could not prepare target save directory: {e}"))?;
-    let part_filename = format!("{}.part", manifest.filename);
-    let final_part_path = safe_join_under(target_save_dir, &part_filename)
+    let temp_part_name = format!(".sspart-import-{}.part", uuid::Uuid::new_v4().simple());
+    let temp_part_path = safe_join_under(&safe_dir, &temp_part_name)
         .map_err(|e| format!("Unsafe target .part path: {e}"))?;
-    let temp_part_path = unique_temp_path(target_save_dir, "sspart-import");
 
     let verify_res = (|| -> Result<String, String> {
-        let mut writer = BufWriter::new(
-            File::create(&temp_part_path)
-                .map_err(|e| format!("Failed to create temporary .part file: {e}"))?,
-        );
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let temp_file = opts
+            .open(&temp_part_path)
+            .map_err(|e| format!("Failed to create temporary .part file: {e}"))?;
+        let mut writer = BufWriter::new(temp_file);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut written = 0u64;
@@ -381,9 +426,11 @@ pub fn import_sspart_package(
                 .write_all(&buf[..n])
                 .map_err(|e| format!("Failed writing .part file: {e}"))?;
         }
-        writer
-            .flush()
-            .map_err(|e| format!("Failed flushing .part file: {e}"))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| format!("Failed flushing .part file: {}", e.into_error()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed syncing .part file: {e}"))?;
         if written != manifest.part_size_bytes {
             return Err(format!(
                 "Truncated .sspart payload: expected {} bytes, got {written}",
@@ -406,10 +453,9 @@ pub fn import_sspart_package(
         return Err("Corrupted .sspart package: SHA-256 checksum mismatch".into());
     }
 
-    atomic_replace(&temp_part_path, &final_part_path)?;
     Ok(ImportedSspart {
         manifest,
-        part_path: final_part_path,
+        part_path: temp_part_path,
     })
 }
 
@@ -707,37 +753,21 @@ fn contiguous_prefix_bytes(segments: &[slipstream_protocol::SegmentSnapshot]) ->
     prefix
 }
 
-fn sha256_file_prefix(path: &Path, limit: u64) -> Result<String, String> {
-    let mut reader = BufReader::new(
-        File::open(path).map_err(|e| format!("Could not open file for hashing: {e}"))?,
-    )
-    .take(limit);
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; STREAM_BUF_SIZE];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Failed reading file for SHA-256: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
+    let abs = std::path::absolute(path)
+        .map_err(|e| format!("Could not resolve '{}': {e}", path.display()))?;
+    let clean = crate::paths::local_drive_path(&abs)
+        .map_err(|e| format!("Invalid path '{}': {e}", path.display()))?;
+    let file = crate::paths::open_local_file(&clean, false)
+        .map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("Could not inspect '{}': {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err("Target path must be a regular file".into());
-    }
     if meta.len() > max_bytes {
         return Err(format!(
             "File exceeds maximum allowed size ({max_bytes} bytes)"
         ));
     }
-    let file = File::open(path).map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -756,7 +786,15 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| "Invalid output file path".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent directory: {e}"))?;
     let temp = unique_temp_path(parent, "backup");
-    if let Err(err) = fs::write(&temp, bytes) {
+    if let Err(err) = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+    {
         let _ = fs::remove_file(&temp);
         return Err(format!("Failed to write temporary file: {err}"));
     }
@@ -764,8 +802,14 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn atomic_replace(temp_path: &Path, target_path: &Path) -> Result<(), String> {
-    if target_path.exists() {
-        let _ = fs::remove_file(target_path);
+    if let Ok(abs) = std::path::absolute(target_path) {
+        if let Err(err) = crate::paths::reject_existing_links(&abs) {
+            let _ = fs::remove_file(temp_path);
+            return Err(format!(
+                "Unsafe target file '{}': {err}",
+                target_path.display()
+            ));
+        }
     }
     fs::rename(temp_path, target_path).map_err(|e| {
         let _ = fs::remove_file(temp_path);
@@ -807,7 +851,14 @@ mod tests {
             format_tags: vec![],
             ui_segments: [0.0; UI_SEGMENT_COUNT],
             media_phase: None,
-            segments: vec![],
+            segments: vec![slipstream_protocol::SegmentSnapshot {
+                index: 0,
+                start_byte: 0,
+                end_byte: 2048,
+                downloaded_bytes: 1024,
+                speed_bps: 0,
+                state: slipstream_protocol::SegmentState::Paused,
+            }],
             sha256_verified: None,
             output_superseded: false,
             resumable: true,
@@ -855,6 +906,39 @@ mod tests {
         fs::write(&pkg_path, raw).unwrap();
         let err = import_sspart_package(&pkg_path, &restore_dir).unwrap_err();
         assert!(err.contains("SHA-256"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn sspart_export_rejects_active_or_empty_segments_and_import_preserves_existing_part() {
+        let dir = tempdir().unwrap();
+        let part_src = dir.path().join("archive.bin.part");
+        fs::write(&part_src, vec![0xCD; 2048]).unwrap();
+        let pkg_path = dir.path().join("archive.sspart");
+
+        let mut active_snap = sample_http_snapshot(dir.path());
+        active_snap.status = TransferStatus::Active;
+        assert!(export_sspart_package(&active_snap, &part_src, &pkg_path, None).is_err());
+
+        let mut empty_seg_snap = sample_http_snapshot(dir.path());
+        empty_seg_snap.segments.clear();
+        assert!(export_sspart_package(&empty_seg_snap, &part_src, &pkg_path, None).is_err());
+
+        let snap = sample_http_snapshot(dir.path());
+        let expected_digest = "a".repeat(64);
+        let exported =
+            export_sspart_package(&snap, &part_src, &pkg_path, Some(expected_digest.clone()))
+                .unwrap();
+        assert_eq!(exported.expected_sha256.as_deref(), Some(expected_digest.as_str()));
+
+        let restore_dir = dir.path().join("restored");
+        fs::create_dir_all(&restore_dir).unwrap();
+        let existing_user_part = restore_dir.join("archive.bin.part");
+        fs::write(&existing_user_part, b"keep-me-intact").unwrap();
+
+        let imported = import_sspart_package(&pkg_path, &restore_dir).unwrap();
+        assert_ne!(imported.part_path, existing_user_part);
+        assert_eq!(fs::read(&existing_user_part).unwrap(), b"keep-me-intact");
+        assert_eq!(fs::read(&imported.part_path).unwrap(), vec![0xCD; 1024]);
     }
 
     #[test]

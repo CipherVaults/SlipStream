@@ -135,6 +135,10 @@ pub fn format_speed(bps: u64) -> String {
     format_speed_with_unit(bps, false)
 }
 
+pub fn format_speed_unit(bps: u64, bits: bool) -> String {
+    format_speed_with_unit(bps, bits)
+}
+
 pub fn format_speed_with_unit(bps: u64, bits: bool) -> String {
     if bits {
         let bits_per_sec = bps.saturating_mul(8);
@@ -254,6 +258,16 @@ pub fn build_dual_speed_chart(
     width: f32,
     height: f32,
 ) -> DualSpeedChart {
+    build_dual_speed_chart_with_unit(samples, window_secs, width, height, false)
+}
+
+pub fn build_dual_speed_chart_with_unit(
+    samples: &VecDeque<SpeedSample>,
+    window_secs: u64,
+    width: f32,
+    height: f32,
+    bits: bool,
+) -> DualSpeedChart {
     let width = width.clamp(0.0, f32::MAX).max(0.0);
     let height = height.clamp(0.0, f32::MAX).max(0.0);
     let end = samples.iter().map(|s| s.timestamp_ms).max().unwrap_or(0);
@@ -300,17 +314,18 @@ pub fn build_dual_speed_chart(
         down_fill_cmd,
         up_line_cmd,
         up_fill_cmd,
-        peak_down_text: format_speed(peak_down),
-        peak_up_text: format_speed(peak_up),
-        avg_down_text: format_speed((sum_down / count) as u64),
-        avg_up_text: format_speed((sum_up / count) as u64),
-        scale_max_text: format_speed(peak_down.max(peak_up)),
+        peak_down_text: format_speed_unit(peak_down, bits),
+        peak_up_text: format_speed_unit(peak_up, bits),
+        avg_down_text: format_speed_unit((sum_down / count) as u64, bits),
+        avg_up_text: format_speed_unit((sum_up / count) as u64, bits),
+        scale_max_text: format_speed_unit(peak_down.max(peak_up), bits),
     }
 }
 
 pub(crate) fn transfer_sort_column(column: &str) -> &str {
     match column {
-        "date" | "name" | "size" | "progress" | "speed" | "eta" | "status" | "category" => column,
+        "date" | "name" | "size" | "progress" | "speed" | "eta" | "status" | "category"
+        | "seeds" => column,
         _ => "date",
     }
 }
@@ -342,6 +357,7 @@ pub fn sort_transfers(rows: &mut [TransferSnapshot], column: &str, ascending: bo
                 .unwrap_or("general")
                 .cmp(b.category_id.as_deref().unwrap_or("general")),
         ),
+        "seeds" => optional(a.seed_count.map(u64::from), b.seed_count.map(u64::from)),
         _ => direction(a.created_at.cmp(&b.created_at)),
     });
 }
@@ -352,9 +368,7 @@ pub fn is_torrent_input(raw: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("magnet:")
-        || lower.ends_with(".torrent")
-        || slipstream_torrent::parse_raw_info_hash(trimmed).is_some()
+    lower.ends_with(".torrent") || slipstream_torrent::is_magnet_or_info_hash_source(trimmed)
 }
 
 /// Extract a download URL or torrent source from clipboard text without hijacking bare Git SHAs.
@@ -488,11 +502,247 @@ pub fn should_clear_seeded_headers(seed_origin: Option<&str>, edited_source: &st
     url_origin(edited_source).as_deref() != Some(expected)
 }
 
+const DIRECT_FILE_EXTENSIONS: &[&str] = &[
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".txz",
+    ".bz2",
+    ".tbz2",
+    ".zst",
+    ".lz4",
+    ".lzma",
+    ".cab",
+    ".exe",
+    ".msi",
+    ".msix",
+    ".appx",
+    ".iso",
+    ".img",
+    ".dmg",
+    ".pkg",
+    ".deb",
+    ".rpm",
+    ".apk",
+    ".appimage",
+    ".flatpak",
+    ".whl",
+    ".nupkg",
+    ".jar",
+    ".war",
+    ".vhd",
+    ".vhdx",
+    ".vdi",
+    ".vmdk",
+    ".ova",
+    ".qcow2",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".odt",
+    ".ods",
+    ".epub",
+    ".mobi",
+    ".djvu",
+    ".md",
+    ".txt",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".log",
+    ".sql",
+    ".db",
+    ".sqlite",
+    ".parquet",
+    ".safetensors",
+    ".gguf",
+    ".onnx",
+    ".pt",
+    ".ckpt",
+    ".wasm",
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".ico",
+    ".tiff",
+    ".avif",
+    ".sh",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".sig",
+    ".asc",
+    ".sha256",
+    ".sha512",
+    ".md5",
+    ".vsix",
+    ".crx",
+    ".xpi",
+    ".metalink",
+    ".meta4",
+    ".r00",
+    ".001",
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".bin",
+    ".mov",
+    ".avi",
+    ".m4v",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".opus",
+    ".ogg",
+    ".flac",
+    ".wav",
+];
+
+fn has_direct_file_extension(lower_path: &str) -> bool {
+    DIRECT_FILE_EXTENSIONS
+        .iter()
+        .any(|ext| lower_path.ends_with(ext))
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+pub fn is_known_video_page(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let lower_path = url.path().to_ascii_lowercase();
+    let segments: Vec<&str> = lower_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+
+    // Wikimedia Commons file description pages often end in .webm/.mp4/.ogg but are HTML pages.
+    if host == "commons.wikimedia.org" {
+        return segments.len() >= 2
+            && segments[0] == "wiki"
+            && segments[1].starts_with("file:");
+    }
+
+    if has_direct_file_extension(&lower_path) {
+        return false;
+    }
+
+    if host_matches_domain(&host, "youtube.com") {
+        return match segments.first().copied() {
+            Some("watch" | "playlist") => true,
+            Some("shorts" | "live" | "embed" | "v") => segments.len() >= 2,
+            _ => false,
+        };
+    }
+    if host_matches_domain(&host, "youtube-nocookie.com") {
+        return matches!(segments.first().copied(), Some("embed")) && segments.len() >= 2;
+    }
+    if host == "youtu.be" || host == "www.youtu.be" {
+        return !segments.is_empty();
+    }
+    if host == "player.vimeo.com" {
+        return matches!(segments.first().copied(), Some("video")) && segments.len() >= 2;
+    }
+    if host == "vimeo.com" || host == "www.vimeo.com" {
+        return !segments.is_empty();
+    }
+    if host_matches_domain(&host, "dailymotion.com") {
+        return matches!(segments.first().copied(), Some("video" | "embed")) && segments.len() >= 2;
+    }
+    if host == "dai.ly" || host == "www.dai.ly" {
+        return !segments.is_empty();
+    }
+    if host_matches_domain(&host, "twitch.tv") {
+        return !segments.is_empty() || host == "player.twitch.tv";
+    }
+    if host_matches_domain(&host, "tiktok.com") {
+        return !segments.is_empty();
+    }
+    if host == "redd.it" || host == "www.redd.it" || host == "v.redd.it" {
+        return !segments.is_empty();
+    }
+    if host == "reddit.com"
+        || matches!(
+            host.as_str(),
+            "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "m.reddit.com" | "np.reddit.com"
+        )
+    {
+        return (segments.first().copied() == Some("r")
+            && segments.len() >= 4
+            && segments[2] == "comments")
+            || (matches!(segments.first().copied(), Some("video" | "gallery" | "s"))
+                && segments.len() >= 2);
+    }
+    if host == "archive.org" || host == "www.archive.org" {
+        return matches!(segments.first().copied(), Some("details" | "embed")) && segments.len() >= 2;
+    }
+    if matches!(
+        host.as_str(),
+        "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com"
+    ) {
+        return (segments.len() >= 3 && segments[1] == "status")
+            || (segments.len() >= 3 && segments[0] == "i" && segments[1] == "broadcasts");
+    }
+    if host == "bilibili.com" || host == "www.bilibili.com" {
+        return matches!(segments.first().copied(), Some("video")) && segments.len() >= 2;
+    }
+    if host == "b23.tv" || host == "www.b23.tv" {
+        return !segments.is_empty();
+    }
+    if matches!(
+        host.as_str(),
+        "rumble.com" | "www.rumble.com" | "odysee.com" | "www.odysee.com"
+    ) {
+        return !segments.is_empty();
+    }
+    false
+}
+
+pub fn is_known_video_page_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|parsed| is_known_video_page(&parsed))
+}
+
 pub fn looks_like_direct_file_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw.trim()) else {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if is_known_video_page(&parsed) {
         return false;
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
@@ -501,132 +751,98 @@ pub fn looks_like_direct_file_url(raw: &str) -> bool {
         "raw.githubusercontent.com"
             | "gist.githubusercontent.com"
             | "objects.githubusercontent.com"
-            | "releases.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
     ) {
         return true;
     }
+    if slipstream_engine::is_supported_file_host_url(&parsed) {
+        return true;
+    }
     let lower_path = parsed.path().to_ascii_lowercase();
-    const EXTS: &[&str] = &[
-        ".zip",
-        ".7z",
-        ".rar",
-        ".tar",
-        ".gz",
-        ".tgz",
-        ".xz",
-        ".txz",
-        ".bz2",
-        ".tbz2",
-        ".zst",
-        ".lz4",
-        ".lzma",
-        ".cab",
-        ".exe",
-        ".msi",
-        ".msix",
-        ".appx",
-        ".iso",
-        ".img",
-        ".dmg",
-        ".pkg",
-        ".deb",
-        ".rpm",
-        ".apk",
-        ".appimage",
-        ".flatpak",
-        ".whl",
-        ".nupkg",
-        ".jar",
-        ".war",
-        ".vhd",
-        ".vhdx",
-        ".vdi",
-        ".vmdk",
-        ".ova",
-        ".qcow2",
-        ".pdf",
-        ".doc",
-        ".docx",
-        ".xls",
-        ".xlsx",
-        ".ppt",
-        ".pptx",
-        ".odt",
-        ".ods",
-        ".epub",
-        ".mobi",
-        ".md",
-        ".txt",
-        ".json",
-        ".csv",
-        ".tsv",
-        ".xml",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".ini",
-        ".cfg",
-        ".log",
-        ".sql",
-        ".db",
-        ".sqlite",
-        ".parquet",
-        ".safetensors",
-        ".gguf",
-        ".onnx",
-        ".pt",
-        ".ckpt",
-        ".wasm",
-        ".ttf",
-        ".otf",
-        ".woff",
-        ".woff2",
-        ".svg",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".webp",
-        ".gif",
-        ".bmp",
-        ".ico",
-        ".tiff",
-        ".avif",
-        ".sh",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".sig",
-        ".asc",
-        ".sha256",
-        ".sha512",
-        ".md5",
-        ".mp4",
-        ".mkv",
-        ".webm",
-        ".bin",
-        ".mov",
-        ".avi",
-        ".m4v",
-        ".mp3",
-        ".m4a",
-        ".aac",
-        ".opus",
-        ".ogg",
-        ".flac",
-        ".wav",
-    ];
-    EXTS.iter().any(|ext| lower_path.ends_with(ext))
+    has_direct_file_extension(&lower_path)
+}
+
+fn split_ipv6_host_prefix(pattern: &str) -> (&str, &str) {
+    if let Some((_, authority)) = pattern.split_once("://") {
+        let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit('@').next().unwrap_or_default();
+        if let Some(address) = host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+            if address.0.parse::<std::net::Ipv6Addr>().is_ok() {
+                let end = pattern.find(']').unwrap() + 1;
+                return (&pattern[..end], &pattern[end..]);
+            }
+        }
+    }
+    ("", pattern)
+}
+
+/// Normalize `[start..end]` and `[start..end:step]` wildcard syntax to the
+/// engine's `[start-end]` / `[start-end:step]` format without altering IPv6 hosts.
+pub fn normalize_wildcard_pattern(pattern: &str) -> String {
+    let (prefix, mut rest) = split_ipv6_host_prefix(pattern);
+    let mut out = String::with_capacity(pattern.len());
+    out.push_str(prefix);
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..=open]);
+        let after_open = &rest[open + 1..];
+        let Some((expr, tail)) = after_open.split_once(']') else {
+            out.push_str(after_open);
+            return out;
+        };
+        let (bounds, step) = match expr.split_once(':') {
+            Some((bounds, step)) => (bounds, Some(step)),
+            None => (expr, None),
+        };
+        if !bounds.contains('-') {
+            if let Some((first, last)) = bounds.split_once("..") {
+                if !first.is_empty() && !last.is_empty() && !last.contains("..") {
+                    out.push_str(first);
+                    out.push('-');
+                    out.push_str(last);
+                    if let Some(step) = step {
+                        out.push(':');
+                        out.push_str(step);
+                    }
+                    out.push(']');
+                    rest = tail;
+                    continue;
+                }
+            }
+        }
+        out.push_str(expr);
+        out.push(']');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn looks_like_wildcard_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_torrent_input(trimmed) {
+        return false;
+    }
+    let (_, mut rest) = split_ipv6_host_prefix(trimmed);
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some((expr, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if expr.contains('-') || expr.contains("..") {
+            return true;
+        }
+        rest = tail;
+    }
+    false
 }
 
 pub fn expand_wildcard_preview(raw: &str) -> usize {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || is_torrent_input(trimmed) {
+    if !looks_like_wildcard_url(trimmed) {
         return 0;
     }
-    if !(trimmed.contains('[') && trimmed.contains("..")) {
-        return 0;
-    }
-    crate::expand_wildcard_urls(trimmed)
+    let normalized = normalize_wildcard_pattern(trimmed);
+    slipstream_engine::expand_wildcard_url(&normalized)
         .map(|urls| urls.len())
         .unwrap_or(0)
 }
@@ -1615,5 +1831,110 @@ mod tests {
             extract_clipboard_download_source("https://example.org/release.zip"),
             Some("https://example.org/release.zip".into())
         );
+    }
+
+    #[test]
+    fn direct_file_hosts_extensions_and_video_pages_are_classified_cleanly() {
+        assert!(looks_like_direct_file_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc-def"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://www.mediafire.com/file/abc123def456/archive.zip/file"
+        ));
+        assert!(looks_like_direct_file_url("https://we.tl/t-AbCdEf1234"));
+        assert!(looks_like_direct_file_url(
+            "https://creator.itch.io/game/download/token123"
+        ));
+        for ext in [
+            ".vsix",
+            ".crx",
+            ".xpi",
+            ".djvu",
+            ".metalink",
+            ".meta4",
+            ".r00",
+            ".001",
+        ] {
+            assert!(
+                looks_like_direct_file_url(&format!("https://cdn.example.org/pkg{ext}")),
+                "expected direct file for {ext}"
+            );
+        }
+        assert!(is_known_video_page_url(
+            "https://commons.wikimedia.org/wiki/File:Example.webm"
+        ));
+        assert!(!looks_like_direct_file_url(
+            "https://commons.wikimedia.org/wiki/File:Example.webm"
+        ));
+        assert!(looks_like_direct_file_url(
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/Example.webm"
+        ));
+        assert!(is_known_video_page_url(
+            "https://player.vimeo.com/video/76979871"
+        ));
+        assert!(is_known_video_page_url(
+            "https://www.youtube.com/embed/dQw4w9WgXcQ"
+        ));
+        assert!(is_known_video_page_url(
+            "https://archive.org/details/BigBuckBunny_124"
+        ));
+        assert!(!is_known_video_page_url(
+            "https://archive.org/download/BigBuckBunny_124/BigBuckBunny_124.mp4"
+        ));
+    }
+
+    #[test]
+    fn wildcard_patterns_support_dash_and_dotdot_and_torrent_btih_prefixes() {
+        assert_eq!(
+            normalize_wildcard_pattern("https://example.org/part-[001..004].zip"),
+            "https://example.org/part-[001-004].zip"
+        );
+        assert_eq!(
+            normalize_wildcard_pattern("http://[::1]:8080/part-[001..004:2].zip"),
+            "http://[::1]:8080/part-[001-004:2].zip"
+        );
+        assert_eq!(
+            expand_wildcard_preview("https://example.org/part-[001-004].zip"),
+            4
+        );
+        assert_eq!(
+            expand_wildcard_preview("https://example.org/part-[001..004].zip"),
+            4
+        );
+        assert_eq!(expand_wildcard_preview("http://[::1]:8080/file.zip"), 0);
+
+        let hex40 = "0123456789abcdef0123456789abcdef01234567";
+        assert!(is_torrent_input(&format!("btih:{hex40}")));
+        assert!(is_torrent_input(&format!("urn:btih:{hex40}")));
+    }
+
+    #[test]
+    fn supports_seeds_sorting_and_speed_unit_chart_formatting() {
+        assert_eq!(transfer_sort_column("seeds"), "seeds");
+        assert_eq!(format_speed_unit(1_250_000, true), "10.0 Mbit/s");
+        assert_eq!(format_speed_unit(1_048_576, false), "1.00 MB/s");
+
+        let mut samples = VecDeque::new();
+        samples.push_back(SpeedSample {
+            timestamp_ms: 1000,
+            down_bps: 1_250_000,
+            up_bps: 125_000,
+        });
+        let bits_chart = build_dual_speed_chart_with_unit(&samples, 60, 200.0, 80.0, true);
+        assert_eq!(bits_chart.peak_down_text, "10.0 Mbit/s");
+        assert_eq!(bits_chart.peak_up_text, "1.0 Mbit/s");
+
+        let base = demo_telemetry_batch().transfers.remove(0);
+        let mut rows = vec![base.clone(), base.clone(), base];
+        rows[0].seed_count = Some(5);
+        rows[1].seed_count = Some(42);
+        rows[2].seed_count = None;
+        sort_transfers(&mut rows, "seeds", false);
+        assert_eq!(rows[0].seed_count, Some(42));
+        assert_eq!(rows[1].seed_count, Some(5));
+        assert_eq!(rows[2].seed_count, None);
     }
 }

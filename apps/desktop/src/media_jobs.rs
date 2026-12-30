@@ -974,8 +974,18 @@ impl MediaJobState {
 }
 
 fn media_error_message(error: slipstream_media::MediaError) -> String {
-    use slipstream_media::MediaError;
+    use slipstream_media::{is_drm_stderr, MediaError, DRM_PROTECTED_MESSAGE};
     match &error {
+        MediaError::DrmProtected(message) => {
+            if message.trim().is_empty() {
+                DRM_PROTECTED_MESSAGE.into()
+            } else {
+                message.clone()
+            }
+        }
+        MediaError::ToolFailed { stderr, .. } if is_drm_stderr(stderr) => {
+            DRM_PROTECTED_MESSAGE.into()
+        }
         MediaError::ExpiredStream => REFRESH_MEDIA_LINK.into(),
         MediaError::ToolFailed { stderr, .. }
             if stderr.contains("failed while using private network credentials")
@@ -1373,5 +1383,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_error_message_prioritizes_drm_over_auth_refresh() {
+        use slipstream_media::{MediaError, DRM_PROTECTED_MESSAGE};
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        assert_eq!(
+            media_error_message(MediaError::DrmProtected(DRM_PROTECTED_MESSAGE.into())),
+            DRM_PROTECTED_MESSAGE
+        );
+        assert_eq!(
+            media_error_message(MediaError::DrmProtected(String::new())),
+            DRM_PROTECTED_MESSAGE
+        );
+        let drm_with_403 = MediaError::ToolFailed {
+            tool: "yt-dlp",
+            status: ExitStatus::from_raw(1),
+            stderr: "ERROR: [DRM] HTTP 403 login required: This video is DRM protected".into(),
+        };
+        assert_eq!(media_error_message(drm_with_403), DRM_PROTECTED_MESSAGE);
+
+        let auth_only = MediaError::ToolFailed {
+            tool: "yt-dlp",
+            status: ExitStatus::from_raw(1),
+            stderr: "ERROR: HTTP Error 403: Forbidden; sign in required".into(),
+        };
+        assert_eq!(media_error_message(auth_only), REFRESH_MEDIA_LINK);
     }
 }

@@ -70,7 +70,7 @@ fn main() {
         })
         .flatten();
     if let Some(source) = source.as_deref() {
-        if handoff_picker(source, false) {
+        if handoff_picker(Some(source), false) {
             return;
         }
     }
@@ -80,11 +80,8 @@ fn main() {
         ..DaemonOptions::default()
     };
     if let Err(err) = shell::run_app_with_options(demo_mode, options) {
-        // Another launch may have claimed the pipe while this one was starting.
-        if source
-            .as_deref()
-            .is_some_and(|source| handoff_picker(source, true))
-        {
+        // Another launch may already own the pipe (or have claimed it while starting).
+        if !demo_mode && handoff_picker(source.as_deref(), true) {
             return;
         }
         tracing::error!(error = %err, "SlipStream exited with an error");
@@ -155,7 +152,7 @@ fn picker_source(arg: &str) -> Option<String> {
         .ok()
 }
 
-fn handoff_picker(source: &str, retry: bool) -> bool {
+fn handoff_picker(source: Option<&str>, retry: bool) -> bool {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -169,7 +166,7 @@ fn handoff_picker(source: &str, retry: bool) -> bool {
         let pipe_name = local_picker_pipe_name(&pipe_name);
         let token_path = shell::default_data_dir().join(LOCAL_PICKER_TOKEN_FILE);
         let request = NativeBridgeRequest::OpenDesktopWindow {
-            open_picker_url: Some(source.to_owned()),
+            open_picker_url: source.map(str::to_owned),
             headers: Default::default(),
         };
         tokio::time::timeout(HANDOFF_STARTUP, async {

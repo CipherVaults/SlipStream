@@ -63,9 +63,10 @@ use slipstream_protocol::{
     TransferSnapshot, TransferStatus, UpdateMode, MAX_NATIVE_MESSAGE_BYTES,
 };
 use slipstream_torrent::{
-    normalize_torrent_source, parse_raw_info_hash, Bytes, CancellationToken, ExcludedFilePatterns,
-    TorrentAddOptions, TorrentManager, TorrentManagerConfig, WatchFolderConfig, WatchFolderEvent,
-    WatchFolderService, WatchFolderServiceOptions, WatchPostAddAction,
+    is_magnet_or_info_hash_source, normalize_torrent_source, Bytes, CancellationToken,
+    ExcludedFilePatterns, TorrentAddOptions, TorrentManager, TorrentManagerConfig,
+    WatchFolderConfig, WatchFolderEvent, WatchFolderService, WatchFolderServiceOptions,
+    WatchPostAddAction,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -226,6 +227,10 @@ struct TransferMetadata {
     tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extracted_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_id: Option<String>,
 }
 
 struct ActiveWatchService {
@@ -376,12 +381,13 @@ pub struct AppState {
     allow_loopback: bool,
     pub(crate) ui: Arc<dyn UiBridge>,
     pub(crate) grabber_inbox: Mutex<crate::grabber::GrabberInbox>,
+    grabber_explicit_names: Mutex<HashMap<String, String>>,
     cnl: crate::cnl::Control,
     power_services: power_services::PowerServices,
     pub(crate) engine: DownloadEngine,
     torrent: AsyncRwLock<TorrentSession>,
     torrent_config: TorrentManagerConfig,
-    media: RwLock<HashMap<String, Arc<MediaJob>>>,
+    pub(crate) media: RwLock<HashMap<String, Arc<MediaJob>>>,
     media_store: Arc<crate::media_store::MediaStore>,
     toolchain_cache: Arc<ToolchainCache>,
     probe_cache: Arc<Mutex<ProbeCache>>,
@@ -426,10 +432,12 @@ pub struct AppState {
     last_decision_paused: AtomicBool,
     vpn_paused_torrents: Mutex<HashSet<String>>,
     vpn_kill_switch_active: AtomicBool,
+    network_change_notify: Arc<Notify>,
+    _network_watcher: Option<crate::win32::IpInterfaceChangeWatcher>,
     rss_matches_added: AtomicU64,
     last_rss_poll: Mutex<HashMap<String, DateTime<Utc>>>,
     rss_seen: AsyncMutex<RssSeenStore>,
-    rss_client: rss::FeedHttpClient,
+    rss_client: RwLock<Arc<rss::FeedHttpClient>>,
     stats: Arc<crate::stats::StatsStore>,
     watch_service: AsyncMutex<Option<ActiveWatchService>>,
     self_ref: OnceLock<Weak<Self>>,
@@ -464,6 +472,14 @@ fn active(status: TransferStatus) -> bool {
     )
 }
 
+fn effective_global_max_other_seeds(seeding: &TorrentSeedingSettings) -> Option<u32> {
+    if seeding.stop_seeding_on_limit {
+        seeding.max_other_seeds.filter(|&cap| cap > 0)
+    } else {
+        None
+    }
+}
+
 fn seed_limit_reached(settings: &TorrentSeedingSettings, ratio: f64, seconds: u64) -> bool {
     settings.stop_seeding_on_limit
         && (settings
@@ -474,13 +490,46 @@ fn seed_limit_reached(settings: &TorrentSeedingSettings, ratio: f64, seconds: u6
                 .is_some_and(|cap| seconds >= u64::from(cap) * 60))
 }
 
-async fn vpn_adapter_connected(name: Option<String>) -> bool {
-    let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
-        return false;
+async fn resolve_vpn_network_state(
+    network: &TorrentNetworkSettings,
+) -> (bool, Option<std::net::IpAddr>, bool) {
+    let adapter_name = network
+        .vpn_adapter_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let bind_ip = match adapter_name {
+        Some(name) => {
+            tokio::task::spawn_blocking(move || crate::win32::resolve_network_adapter_ip(&name))
+                .await
+                .unwrap_or(None)
+        }
+        None => None,
     };
-    tokio::task::spawn_blocking(move || crate::win32::is_network_adapter_up(&name))
-        .await
-        .unwrap_or(false)
+    let connected = bind_ip.is_some();
+    let vpn_blocked = network.vpn_kill_switch_enabled && !connected;
+    let effective_bind_ip = (network.vpn_kill_switch_enabled && connected)
+        .then_some(bind_ip)
+        .flatten();
+    (connected, effective_bind_ip, vpn_blocked)
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .ok()
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| path.to_path_buf());
+    let cleaned = local_drive_path(&resolved).unwrap_or(resolved);
+    let raw = cleaned.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('/', "\\");
+    let trimmed = if normalized.len() > 3 {
+        normalized.trim_end_matches('\\')
+    } else {
+        normalized.as_str()
+    };
+    trimmed.to_ascii_lowercase()
 }
 
 fn log_text(text: &str, max_chars: usize) -> String {
@@ -544,6 +593,17 @@ fn apply_transfer_metadata(
             }),
     );
     snapshot.tags = entry.map_or_else(Vec::new, |meta| meta.tags.clone());
+    if snapshot.description.is_none() {
+        snapshot.description = entry.and_then(|meta| meta.description.clone());
+    }
+    if snapshot.kind != TransferKind::Http {
+        if let Some(queue_id) = entry
+            .and_then(|meta| meta.queue_id.as_deref())
+            .filter(|qid| settings.queues.iter().any(|q| q.id == *qid))
+        {
+            snapshot.queue_id = queue_id.to_owned();
+        }
+    }
     if snapshot.completion_notice.is_none() {
         if let Some(dir) = entry.and_then(|meta| meta.extracted_dir.as_deref()) {
             if Path::new(dir).is_dir() {
@@ -655,7 +715,10 @@ impl AppState {
         let (vault, vault_notice) = SecretVault::load_with_recovery(&data_dir).map_err(message)?;
         sync_secret_flags(&mut settings, &vault);
         let proxy = http_proxy_config(&vault, &settings)?;
-        let rss_client = rss::feed_http_client(options.allow_loopback)?;
+        let rss_client = Arc::new(rss::feed_http_client_with_proxy(
+            Some(&proxy),
+            options.allow_loopback,
+        )?);
         let (rss_seen, rss_notice) =
             RssSeenStore::load_with_recovery(&data_dir).map_err(message)?;
         let (dismissed_http, dismissed_notice) =
@@ -678,7 +741,10 @@ impl AppState {
         )
         .map_err(message)?;
         let (stop, _) = watch::channel(false);
-        let local_picker_target = Arc::new(Mutex::new(LocalPickerTarget::Starting(Vec::new())));
+        let local_picker_target = Arc::new(Mutex::new(LocalPickerTarget::Starting {
+            events: Vec::new(),
+            wake_requested: false,
+        }));
         let local_handler = LocalPickerHandler(local_picker_target.clone());
         let local_stopped = stop.subscribe();
         let local_picker_task = tokio::spawn(async move {
@@ -696,7 +762,16 @@ impl AppState {
         if options.torrent.dht_persistence_path.is_none() {
             options.torrent.dht_persistence_path = Some(data_dir.join("dht.json"));
         }
-        let torrent = match TorrentSession::new(&options.torrent, &settings).await {
+        let (_, initial_bind_ip, initial_vpn_blocked) =
+            resolve_vpn_network_state(&settings.torrent_network).await;
+        let torrent = match TorrentSession::new_with_vpn(
+            &options.torrent,
+            &settings,
+            initial_bind_ip,
+            initial_vpn_blocked,
+        )
+        .await
+        {
             Ok(torrent) => torrent,
             Err(error) => {
                 stop.send_replace(true);
@@ -766,6 +841,11 @@ impl AppState {
             .filter(|snapshot| snapshot.status == TransferStatus::Completed)
             .map(|snapshot| snapshot.id.clone())
             .collect();
+        let failed_http = http_snapshots
+            .iter()
+            .filter(|snapshot| snapshot.status == TransferStatus::Failed)
+            .map(|snapshot| snapshot.id.clone())
+            .collect();
         if !transfer_meta.is_empty() {
             let live_ids: HashSet<_> = http_snapshots
                 .into_iter()
@@ -791,12 +871,21 @@ impl AppState {
         let registry_base_key = options
             .registry_base_key
             .unwrap_or_else(|| DEFAULT_BASE_KEY.to_owned());
-        let stats = Arc::new(crate::stats::StatsStore::open(
-            &data_dir.join("stats.sqlite"),
-        )?);
+        let (stats, stats_notice) =
+            crate::stats::StatsStore::open_with_recovery(&data_dir.join("stats.sqlite"))?;
+        let stats = Arc::new(stats);
+        let network_change_notify = Arc::new(Notify::new());
+        let network_watcher =
+            match crate::win32::IpInterfaceChangeWatcher::start(network_change_notify.clone()) {
+                Ok(watcher) => Some(watcher),
+                Err(error) => {
+                    tracing::debug!(%error, "could not subscribe to Windows IP interface change notifications");
+                    None
+                }
+            };
         torrent
             .manager
-            .set_global_max_other_seeds(settings.torrent_seeding.max_other_seeds);
+            .set_global_max_other_seeds(effective_global_max_other_seeds(&settings.torrent_seeding));
         let state = Arc::new(Self {
             data_dir,
             vault: Mutex::new(vault),
@@ -821,6 +910,7 @@ impl AppState {
             completion_options: Mutex::default(),
             completion_alerts: broadcast::channel(128).0,
             grabber_inbox: Mutex::default(),
+            grabber_explicit_names: Mutex::default(),
             cnl: crate::cnl::Control::new(settings.click_n_load_active()),
             power_services: power_services::PowerServices::new(&settings),
             settings: RwLock::new(settings),
@@ -858,11 +948,13 @@ impl AppState {
             auto_paused_ids: Mutex::default(),
             last_decision_paused: AtomicBool::new(false),
             vpn_paused_torrents: Mutex::default(),
-            vpn_kill_switch_active: AtomicBool::new(false),
+            vpn_kill_switch_active: AtomicBool::new(initial_vpn_blocked),
+            network_change_notify,
+            _network_watcher: network_watcher,
             rss_matches_added: AtomicU64::new(0),
             last_rss_poll: Mutex::default(),
             rss_seen: AsyncMutex::new(rss_seen),
-            rss_client,
+            rss_client: RwLock::new(rss_client),
             stats,
             watch_service: AsyncMutex::new(None),
             self_ref: OnceLock::new(),
@@ -874,6 +966,7 @@ impl AppState {
             rss_notice,
             dismissed_notice,
             metadata_notice,
+            stats_notice,
         ]
         .into_iter()
         .flatten()
@@ -926,6 +1019,7 @@ impl AppState {
                 state.stop.subscribe(),
                 http_events,
                 scanned_http,
+                failed_http,
             )),
             tokio::spawn(scan_completed(
                 Arc::downgrade(&state),
@@ -952,27 +1046,49 @@ impl AppState {
                 Err(error) => tracing::warn!(%error, "could not open the initial torrent source"),
             }
         }
-        let has_pending = {
+        let (has_pending, wake_requested) = {
             let mut target = local_picker_target.lock().unwrap();
             let starting = std::mem::replace(
                 &mut *target,
                 LocalPickerTarget::Ready(Arc::downgrade(&state)),
             );
-            let LocalPickerTarget::Starting(events) = starting else {
+            let LocalPickerTarget::Starting {
+                events,
+                wake_requested,
+            } = starting
+            else {
                 unreachable!("picker target is published once");
             };
             let mut picker = state.picker.lock().unwrap();
             for event in events {
                 picker.push(event);
             }
-            !picker.pending.is_empty()
+            (!picker.pending.is_empty(), wake_requested)
         };
         if has_pending {
             if let Err(error) = state.show_queued_picker().await {
                 tracing::warn!(%error, "could not open queued torrent sources");
             }
+        } else if wake_requested {
+            if let Err(error) = state.show_main_window().await {
+                tracing::warn!(%error, "could not wake main window");
+            }
         }
         Ok(state)
+    }
+
+    pub(crate) fn http_proxy_config(&self) -> Result<EngineProxyConfig> {
+        let settings = self.settings();
+        let vault = self.vault.lock().unwrap();
+        http_proxy_config(&vault, &settings)
+    }
+
+    fn rss_client(&self) -> Arc<rss::FeedHttpClient> {
+        self.rss_client.read().unwrap().clone()
+    }
+
+    pub(crate) fn take_grabber_explicit_name(&self, url: &str) -> Option<String> {
+        self.grabber_explicit_names.lock().unwrap().remove(url)
     }
 
     async fn operation(&self) -> Result<MutexGuard<'_, ()>> {
@@ -1235,33 +1351,48 @@ impl AppState {
             let vault = self.vault.lock().unwrap();
             let rollback =
                 previous_proxy.map_or_else(|| http_proxy_config(&vault, &previous), Ok)?;
-            Some((http_proxy_config(&vault, &settings)?, rollback))
+            let next_proxy = http_proxy_config(&vault, &settings)?;
+            let next_rss_client = Arc::new(rss::feed_http_client_with_proxy(
+                Some(&next_proxy),
+                self.allow_loopback,
+            )?);
+            Some((next_proxy, rollback, next_rss_client))
         } else {
             None
         };
         let network = &settings.torrent_network;
         let blocklist_changed = network.blocklist_path != previous.torrent_network.blocklist_path;
+        let (_, desired_bind_ip, desired_offline) = resolve_vpn_network_state(network).await;
         let mut torrent = self.torrent.write().await;
         let previous_config = torrent.config.clone();
         let previous_network = torrent.network.clone();
-        let needs_replacement = torrent.needs_reconfigure(&settings);
-        let replaced = needs_replacement && torrent.manager.list_snapshots().is_empty();
+        let vpn_mode_changed = torrent.config.offline_mode != desired_offline
+            || torrent.config.bind_ip != desired_bind_ip;
+        let needs_replacement = torrent.needs_reconfigure(&settings) || vpn_mode_changed;
+        let replaced =
+            needs_replacement && (vpn_mode_changed || torrent.manager.list_snapshots().is_empty());
         if replaced {
-            self.replace_torrent_session(&mut torrent, &settings, blocklist_changed)
-                .await?;
+            self.replace_torrent_session(
+                &mut torrent,
+                &settings,
+                blocklist_changed,
+                desired_bind_ip,
+                desired_offline,
+            )
+            .await?;
         } else if blocklist_changed {
             blocklist_url(network.blocklist_path.as_deref())?;
         }
         torrent
             .manager
-            .set_global_max_other_seeds(settings.torrent_seeding.max_other_seeds);
+            .set_global_max_other_seeds(effective_global_max_other_seeds(&settings.torrent_seeding));
         torrent
             .manager
             .set_excluded_file_patterns(ExcludedFilePatterns::new(
                 &settings.torrent_excluded_patterns,
             ));
         let persist = (|| {
-            if let Some((proxy, _)) = &proxy_change {
+            if let Some((proxy, _, _)) = &proxy_change {
                 self.engine
                     .set_proxy_config(proxy.clone())
                     .map_err(message)?;
@@ -1274,7 +1405,7 @@ impl AppState {
             self.persist_settings_and_queues(&settings)
         })();
         if let Err(error) = persist {
-            if let Some((_, rollback)) = proxy_change {
+            if let Some((_, rollback, _)) = proxy_change {
                 if let Err(error) = self.engine.set_proxy_config(rollback) {
                     tracing::warn!(%error, "could not restore HTTP proxy configuration");
                 }
@@ -1289,6 +1420,11 @@ impl AppState {
             }
             torrent
                 .manager
+                .set_global_max_other_seeds(effective_global_max_other_seeds(
+                    &previous.torrent_seeding,
+                ));
+            torrent
+                .manager
                 .set_excluded_file_patterns(ExcludedFilePatterns::new(
                     &previous.torrent_excluded_patterns,
                 ));
@@ -1301,6 +1437,9 @@ impl AppState {
                     })?;
             }
             return Err(error);
+        }
+        if let Some((_, _, next_rss_client)) = proxy_change {
+            *self.rss_client.write().unwrap() = next_rss_client;
         }
         self.engine
             .set_max_concurrent_downloads(usize::from(settings.max_concurrent_downloads))
@@ -1335,9 +1474,16 @@ impl AppState {
         torrent: &mut TorrentSession,
         settings: &AppSettings,
         strict_blocklist: bool,
+        bind_ip: Option<std::net::IpAddr>,
+        offline_mode: bool,
     ) -> Result<()> {
-        let mut config =
-            TorrentSession::configured(&self.torrent_config, settings, strict_blocklist)?;
+        let mut config = TorrentSession::configured(
+            &self.torrent_config,
+            settings,
+            strict_blocklist,
+            bind_ip,
+            offline_mode,
+        )?;
         if let Some((effective, _)) = *self.last_effective_limits.lock().unwrap() {
             config.global_download_limit_bps = torrent_rate(effective);
         }
@@ -1345,11 +1491,17 @@ impl AppState {
     }
 
     async fn refresh_torrent_session(&self, settings: &AppSettings) -> Result<()> {
+        let (_, bind_ip, offline_mode) =
+            resolve_vpn_network_state(&settings.torrent_network).await;
         let mut replaced = false;
         {
             let mut torrent = self.torrent.write().await;
-            if torrent.needs_reconfigure(settings) && torrent.manager.list_snapshots().is_empty() {
-                self.replace_torrent_session(&mut torrent, settings, false)
+            let vpn_mode_changed =
+                torrent.config.offline_mode != offline_mode || torrent.config.bind_ip != bind_ip;
+            if (torrent.needs_reconfigure(settings) || vpn_mode_changed)
+                && (vpn_mode_changed || torrent.manager.list_snapshots().is_empty())
+            {
+                self.replace_torrent_session(&mut torrent, settings, false, bind_ip, offline_mode)
                     .await?;
                 replaced = true;
             }
@@ -1615,25 +1767,40 @@ impl AppState {
         .map_err(message)??;
         let _operation = self.operation().await?;
         let current = self.settings();
-        settings.ytdlp_path = current.ytdlp_path;
-        settings.ffmpeg_path = current.ffmpeg_path;
-        // Preserve machine-local executable paths, vault references and listener opt-ins.
-        settings.media_power.js_runtime_path = current.media_power.js_runtime_path;
-        settings.media_power.gallery_dl_path = current.media_power.gallery_dl_path;
-        settings.debrid_accounts = current.debrid_accounts;
-        settings.aria2 = current.aria2;
-        settings.remote_control = current.remote_control;
-        settings.cnl = current.cnl;
+        self.sanitize_imported_settings(&current, &mut settings, true)?;
+        self.save_settings_locked(settings).await?;
+        self.ui.emit_settings_changed();
+        Ok(self.settings())
+    }
+
+    fn sanitize_imported_settings(
+        &self,
+        current: &AppSettings,
+        settings: &mut AppSettings,
+        network_imported: bool,
+    ) -> Result<()> {
+        // Preserve machine-local executable/data paths, vault references and listener opt-ins.
+        settings.ytdlp_path = current.ytdlp_path.clone();
+        settings.ffmpeg_path = current.ffmpeg_path.clone();
+        settings.media_power.js_runtime_path = current.media_power.js_runtime_path.clone();
+        settings.media_power.gallery_dl_path = current.media_power.gallery_dl_path.clone();
+        settings.default_cookies_file = current.default_cookies_file.clone();
+        settings.debrid_accounts = current.debrid_accounts.clone();
+        settings.aria2 = current.aria2.clone();
+        settings.remote_control = current.remote_control.clone();
+        settings.cnl = current.cnl.clone();
         settings.click_n_load_enabled = current.click_n_load_enabled;
-        settings.torrent_network.blocklist_path = current.torrent_network.blocklist_path;
-        settings.cookie_passthrough.enabled = false;
-        crate::settings::normalize_phase4_network_and_media(&mut settings).map_err(message)?;
-        {
+        settings.torrent_network.blocklist_path = current.torrent_network.blocklist_path.clone();
+        if network_imported {
+            settings.cookie_passthrough.enabled = false;
+        }
+        crate::settings::normalize_phase4_network_and_media(settings).map_err(message)?;
+        if network_imported {
             let vault = self.vault.lock().unwrap();
             if vault.has_secret(proxy_secret_key()) {
                 // A portable file cannot change the endpoint that receives a saved password.
-                settings.proxy.url = current.proxy.url;
-                settings.proxy.username = current.proxy.username;
+                settings.proxy.url = current.proxy.url.clone();
+                settings.proxy.username = current.proxy.username.clone();
                 if settings.proxy.url.is_none() && settings.proxy.mode == ProxyMode::Manual {
                     settings.proxy.mode = current.proxy.mode;
                 }
@@ -1651,8 +1818,7 @@ impl AppState {
                 }
             }
         }
-        self.save_settings_locked(settings).await?;
-        Ok(self.settings())
+        Ok(())
     }
 
     fn sync_queues_to_engine(&self, queues: &[DownloadQueueSpec]) -> Result<()> {
@@ -1733,13 +1899,12 @@ impl AppState {
             }
         }
 
-        let connected = vpn_adapter_connected(network.vpn_adapter_name.clone()).await;
-        let vpn_blocked = network.vpn_kill_switch_enabled && !connected;
-        if self
+        let (connected, desired_bind_ip, vpn_blocked) = resolve_vpn_network_state(network).await;
+        let vpn_changed = self
             .vpn_kill_switch_active
             .swap(vpn_blocked, Ordering::SeqCst)
-            != vpn_blocked
-        {
+            != vpn_blocked;
+        if vpn_changed {
             let event = if vpn_blocked {
                 VPN_TRAFFIC_BLOCKED
             } else {
@@ -1764,6 +1929,58 @@ impl AppState {
         self.automation_stops_torrents
             .store(decision.stop_torrents, Ordering::SeqCst);
         self.engine.set_scheduling_paused(pause_all);
+
+        // When entering VPN-blocked mode, pause active/queued torrents first so their persisted
+        // state reflects paused before switching the session to offline mode.
+        if vpn_blocked {
+            let current_manager = self.torrent.read().await.manager.clone();
+            for snapshot in current_manager.list_snapshots() {
+                if (active(snapshot.status) || snapshot.status == TransferStatus::Queued)
+                    && current_manager.pause(&snapshot.id).await.is_ok()
+                {
+                    self.vpn_paused_torrents
+                        .lock()
+                        .unwrap()
+                        .insert(snapshot.id);
+                }
+            }
+        }
+
+        // Rebuild/switch the torrent session immediately when VPN offline/bind_ip state changes.
+        let mut session_switched = false;
+        {
+            let mut torrent = self.torrent.write().await;
+            if torrent.config.offline_mode != vpn_blocked || torrent.config.bind_ip != desired_bind_ip
+            {
+                match self
+                    .replace_torrent_session(&mut torrent, &settings, false, desired_bind_ip, vpn_blocked)
+                    .await
+                {
+                    Ok(()) => session_switched = true,
+                    Err(error) => {
+                        self.log_event(
+                            "warn",
+                            "torrent",
+                            format!("Could not bind torrent session to VPN interface: {error}"),
+                        );
+                        if network.vpn_kill_switch_enabled && !torrent.config.offline_mode {
+                            if let Err(offline_err) = self
+                                .replace_torrent_session(&mut torrent, &settings, false, None, true)
+                                .await
+                            {
+                                tracing::warn!(%offline_err, "could not fall back to offline torrent session");
+                            } else {
+                                session_switched = true;
+                                self.vpn_kill_switch_active.store(true, Ordering::SeqCst);
+                                decision.status.vpn_kill_switch_active = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let vpn_blocked = self.vpn_kill_switch_active.load(Ordering::SeqCst);
+
         let mut snapshots = self.engine.snapshots();
         snapshots.extend(
             self.media
@@ -1817,7 +2034,7 @@ impl AppState {
                 if (active(snapshot.status)
                     || (snapshot.status == TransferStatus::Queued
                         && snapshot.kind != TransferKind::Media))
-                    && self.pause_transfer_inner(id).await.is_ok()
+                    && self.pause_transfer_inner_with_reason(id, true).await.is_ok()
                 {
                     let owner = if vpn_pause {
                         &self.vpn_paused_torrents
@@ -1840,6 +2057,9 @@ impl AppState {
         if !pause_all {
             let _ = self.media_finished.send(MediaJobEvent::QueueChanged(None));
         }
+        if session_switched {
+            self.sync_watch_service().await;
+        }
         if paused > 0 {
             self.log_event(
                 "info",
@@ -1859,11 +2079,11 @@ impl AppState {
 
     async fn check_torrent_network(&self) -> Result<()> {
         let network = self.settings.read().unwrap().torrent_network.clone();
-        if network.vpn_kill_switch_enabled
-            && (self.vpn_kill_switch_active.load(Ordering::SeqCst)
-                || !vpn_adapter_connected(network.vpn_adapter_name).await)
-        {
-            return Err(VPN_TRAFFIC_BLOCKED.into());
+        if network.vpn_kill_switch_enabled {
+            let (connected, _, vpn_blocked) = resolve_vpn_network_state(&network).await;
+            if self.vpn_kill_switch_active.load(Ordering::SeqCst) || vpn_blocked || !connected {
+                return Err(VPN_TRAFFIC_BLOCKED.into());
+            }
         }
         Ok(())
     }
@@ -1986,6 +2206,32 @@ impl AppState {
         });
     }
 
+    pub async fn has_active_work(&self) -> bool {
+        let busy = |status| active(status) || status == TransferStatus::Queued;
+        if self.active_extractions.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        if self.engine.snapshots().iter().any(|item| busy(item.status)) {
+            return true;
+        }
+        if self
+            .media
+            .read()
+            .unwrap()
+            .values()
+            .any(|job| busy(job.status()))
+        {
+            return true;
+        }
+        self.torrent
+            .read()
+            .await
+            .manager
+            .list_snapshots()
+            .into_iter()
+            .any(|item| busy(item.status))
+    }
+
     /// Returns true while the requested action must wait for work outside this queue.
     async fn on_queue_drained(&self, queue_id: &str, requested: PostQueueAction) -> bool {
         let Ok(_operation) = self.operation().await else {
@@ -2021,23 +2267,7 @@ impl AppState {
                 }) {
                     return false;
                 }
-                if self.active_extractions.load(Ordering::SeqCst) > 0
-                    || http.iter().any(|item| busy(item.status))
-                    || self
-                        .media
-                        .read()
-                        .unwrap()
-                        .values()
-                        .any(|job| busy(job.status()))
-                    || self
-                        .torrent
-                        .read()
-                        .await
-                        .manager
-                        .list_snapshots()
-                        .into_iter()
-                        .any(|item| busy(item.status))
-                {
+                if self.has_active_work().await {
                     return true;
                 }
                 self.ui.trigger_exit_countdown(queue_id);
@@ -2051,23 +2281,7 @@ impl AppState {
                 }) {
                     return false;
                 }
-                if self.active_extractions.load(Ordering::SeqCst) > 0
-                    || http.iter().any(|item| busy(item.status))
-                    || self
-                        .media
-                        .read()
-                        .unwrap()
-                        .values()
-                        .any(|job| busy(job.status()))
-                    || self
-                        .torrent
-                        .read()
-                        .await
-                        .manager
-                        .list_snapshots()
-                        .into_iter()
-                        .any(|item| busy(item.status))
-                {
+                if self.has_active_work().await {
                     return true;
                 }
                 if let Err(error) =
@@ -2097,7 +2311,7 @@ impl AppState {
             let _outputs = self.engine.lock_outputs().await;
             self.engine.telemetry_batch()
         };
-        let torrent = self.torrent.read().await;
+        let torrent_snapshots = self.torrent.read().await.manager.list_snapshots();
         {
             let dismissed = self.dismissed_http.read().unwrap();
             batch
@@ -2111,8 +2325,7 @@ impl AppState {
                 .values()
                 .map(|job| job.snapshot()),
         );
-        batch.transfers.extend(torrent.manager.list_snapshots());
-        let verified = self.verified.read().unwrap();
+        batch.transfers.extend(torrent_snapshots);
         batch
             .transfers
             .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -2120,34 +2333,38 @@ impl AppState {
         batch.aggregate_up_bps = 0;
         batch.active_count = 0;
         batch.active_threads = 0;
-        let playlists = self.playlists.lock().unwrap();
-        let settings = self.settings.read().unwrap();
-        let metadata = self.transfer_meta.read().unwrap();
-        for transfer in &mut batch.transfers {
-            apply_transfer_metadata(transfer, &settings, &metadata);
-            transfer.playlist_paused = transfer
-                .playlist_id
-                .as_ref()
-                .and_then(|id| playlists.get(id))
-                .map(|playlist| playlist.paused);
-            if let Some(result) = verified
-                .get(&transfer.id)
-                .filter(|_| !transfer.output_superseded)
-            {
-                transfer.sha256_verified = Some(*result);
+        let stats_enabled = {
+            let verified = self.verified.read().unwrap();
+            let playlists = self.playlists.lock().unwrap();
+            let settings = self.settings.read().unwrap();
+            let metadata = self.transfer_meta.read().unwrap();
+            for transfer in &mut batch.transfers {
+                apply_transfer_metadata(transfer, &settings, &metadata);
+                transfer.playlist_paused = transfer
+                    .playlist_id
+                    .as_ref()
+                    .and_then(|id| playlists.get(id))
+                    .map(|playlist| playlist.paused);
+                if let Some(result) = verified
+                    .get(&transfer.id)
+                    .filter(|_| !transfer.output_superseded)
+                {
+                    transfer.sha256_verified = Some(*result);
+                }
+                batch.aggregate_down_bps = batch
+                    .aggregate_down_bps
+                    .saturating_add(transfer.download_speed_bps);
+                batch.aggregate_up_bps = batch
+                    .aggregate_up_bps
+                    .saturating_add(transfer.upload_speed_bps);
+                batch.active_count += u32::from(active(transfer.status));
+                batch.active_threads = batch
+                    .active_threads
+                    .saturating_add(u32::from(transfer.active_connections));
             }
-            batch.aggregate_down_bps = batch
-                .aggregate_down_bps
-                .saturating_add(transfer.download_speed_bps);
-            batch.aggregate_up_bps = batch
-                .aggregate_up_bps
-                .saturating_add(transfer.upload_speed_bps);
-            batch.active_count += u32::from(active(transfer.status));
-            batch.active_threads = batch
-                .active_threads
-                .saturating_add(u32::from(transfer.active_connections));
-        }
-        if settings.stats_enabled && batch.aggregate_down_bps > 0 {
+            settings.stats_enabled
+        };
+        if stats_enabled && batch.aggregate_down_bps > 0 {
             let _ = self.stats.record_peak_speed(batch.aggregate_down_bps);
         }
         batch
@@ -2265,10 +2482,249 @@ impl AppState {
         Ok(ids)
     }
 
+    pub async fn should_route_as_direct_http(
+        &self,
+        raw: &str,
+        headers: &HashMap<String, String>,
+    ) -> bool {
+        if crate::view_model::looks_like_direct_file_url(raw) {
+            return true;
+        }
+        let Ok(initial_url) = validate_media_url(raw, self.allow_loopback) else {
+            return false;
+        };
+        if crate::grabber::is_stream_manifest(&initial_url, None)
+            || crate::view_model::is_known_video_page(&initial_url)
+            || is_pure_playlist_url(&initial_url)
+        {
+            return false;
+        }
+        let Ok(proxy) = self.http_proxy_config() else {
+            return false;
+        };
+        let Ok(client) =
+            slipstream_engine::listing_client_with_proxy(Some(&proxy), self.allow_loopback)
+        else {
+            return false;
+        };
+
+        let probe_timeout = Duration::from_secs(4);
+        let probe_future = async move {
+            let initial_origin = initial_url.origin();
+            let mut current = initial_url;
+            for _hop in 0..=5 {
+                let send_probe = |method: reqwest::Method, range_zero: bool, target: &Url| {
+                    let mut req = client.request(method, target.clone()).timeout(probe_timeout);
+                    if range_zero {
+                        req = req.header(reqwest::header::RANGE, "bytes=0-0");
+                    }
+                    let same_origin = target.origin() == initial_origin;
+                    for (name, value) in headers {
+                        let lower = name.trim().to_ascii_lowercase();
+                        let allowed = match lower.as_str() {
+                            "user-agent" | "accept-language" => true,
+                            "referer" | "origin" | "cookie" | "authorization" => same_origin,
+                            _ => false,
+                        };
+                        if allowed
+                            && !value.is_empty()
+                            && value.len() <= 8192
+                            && !value.bytes().any(|b| b.is_ascii_control())
+                        {
+                            req = req.header(name.as_str(), value.as_str());
+                        }
+                    }
+                    req.send()
+                };
+
+                let mut response = match send_probe(reqwest::Method::HEAD, false, &current).await {
+                    Ok(resp) => resp,
+                    Err(_) => return false,
+                };
+                if matches!(
+                    response.status(),
+                    reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+                ) {
+                    response = match send_probe(reqwest::Method::GET, true, &current).await {
+                        Ok(resp) => resp,
+                        Err(_) => return false,
+                    };
+                }
+                if response.status().is_redirection() {
+                    let Some(location) = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    else {
+                        return false;
+                    };
+                    let Ok(joined) = current.join(location.trim()) else {
+                        return false;
+                    };
+                    let Ok(next_url) = validate_media_url(joined.as_str(), self.allow_loopback)
+                    else {
+                        return false;
+                    };
+                    if crate::view_model::looks_like_direct_file_url(next_url.as_str()) {
+                        return true;
+                    }
+                    if crate::grabber::is_stream_manifest(&next_url, None)
+                        || crate::view_model::is_known_video_page(&next_url)
+                        || is_pure_playlist_url(&next_url)
+                    {
+                        return false;
+                    }
+                    current = next_url;
+                    continue;
+                }
+                if !response.status().is_success() {
+                    return false;
+                }
+                if crate::grabber::has_attachment_disposition(response.headers()) {
+                    return true;
+                }
+                let mime = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|raw| {
+                        raw.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+                if mime.is_empty()
+                    || matches!(
+                        mime.as_str(),
+                        "text/html"
+                            | "application/xhtml+xml"
+                            | "application/vnd.apple.mpegurl"
+                            | "application/x-mpegurl"
+                            | "application/mpegurl"
+                            | "audio/mpegurl"
+                            | "audio/x-mpegurl"
+                            | "application/dash+xml"
+                            | "application/json"
+                            | "application/ld+json"
+                            | "application/javascript"
+                            | "application/ecmascript"
+                            | "application/rss+xml"
+                            | "application/atom+xml"
+                            | "application/xml"
+                            | "text/xml"
+                            | "text/javascript"
+                            | "text/css"
+                    )
+                {
+                    return false;
+                }
+                if mime == "text/plain" {
+                    let lower_url = current.as_str().to_ascii_lowercase();
+                    let manifest_like = ["m3u8", "mpd", "manifest", "playlist", "hls", "dash"]
+                        .iter()
+                        .any(|marker| lower_url.contains(marker));
+                    return !manifest_like;
+                }
+                return mime.starts_with("application/")
+                    || mime.starts_with("video/")
+                    || mime.starts_with("audio/")
+                    || mime.starts_with("image/")
+                    || mime.starts_with("font/");
+            }
+            false
+        };
+        tokio::time::timeout(probe_timeout, probe_future)
+            .await
+            .unwrap_or(false)
+    }
+
     pub async fn grab_site_urls(&self, request: SiteGrabRequest) -> Result<SiteGrabResult> {
+        let proxy = self.http_proxy_config()?;
+        let client = self.rss_client();
+        let allow_loopback = self.allow_loopback;
+        let run = async {
+            let hf_token = std::env::var("HF_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty());
+            if let Some(package) = timeout(
+                Duration::from_secs(45),
+                slipstream_engine::hub::resolve_with_proxy(
+                    &request.url,
+                    hf_token.as_deref(),
+                    Some(&proxy),
+                ),
+            )
+            .await
+            .map_err(|_| "Page scan timed out".to_owned())??
+            {
+                return Ok(crate::grabber::package_result(package, &request));
+            }
+            let parsed_root = Url::parse(request.url.trim()).ok();
+            let is_video_root = parsed_root.as_ref().is_some_and(|url| {
+                crate::view_model::is_known_video_page(url) || is_pure_playlist_url(url)
+            });
+            if is_video_root {
+                let want_playlist = parsed_root.as_ref().is_some_and(|url| {
+                    is_pure_playlist_url(url)
+                        || url
+                            .query_pairs()
+                            .any(|(key, val)| key == "list" && !val.trim().is_empty())
+                });
+                match self.probe_media(&request.url, Some(want_playlist)).await {
+                    Ok(probe) => {
+                        let probed = crate::grabber::probe_to_site_grab_result(&probe, &request);
+                        if !probed.items.is_empty() {
+                            return Ok(probed);
+                        }
+                    }
+                    Err(error)
+                        if error.contains(slipstream_media::DRM_PROTECTED_MESSAGE)
+                            || slipstream_media::is_drm_stderr(&error) =>
+                    {
+                        return Err(slipstream_media::DRM_PROTECTED_MESSAGE.to_owned());
+                    }
+                    Err(probe_err) => {
+                        if let Ok((crawled, explicit_names)) = crate::grabber::grab_site_crawl_only(
+                            &client,
+                            &request,
+                            allow_loopback,
+                            Some(&proxy),
+                        )
+                        .await
+                        {
+                            if !crawled.items.is_empty() {
+                                self.grabber_explicit_names
+                                    .lock()
+                                    .unwrap()
+                                    .extend(explicit_names);
+                                return Ok(crawled);
+                            }
+                        }
+                        return Err(probe_err);
+                    }
+                }
+            }
+            let (result, explicit_names) = crate::grabber::grab_site_crawl_only(
+                &client,
+                &request,
+                allow_loopback,
+                Some(&proxy),
+            )
+            .await?;
+            if !explicit_names.is_empty() {
+                let mut cache = self.grabber_explicit_names.lock().unwrap();
+                if cache.len() > 2048 {
+                    cache.clear();
+                }
+                cache.extend(explicit_names);
+            }
+            Ok(result)
+        };
         tokio::select! {
             _ = stopped_signal(self.stop.subscribe()) => Err("SlipStream is shutting down".into()),
-            result = crate::grabber::grab_site(&self.rss_client, &request, self.allow_loopback) => result,
+            result = run => result,
         }
     }
 
@@ -2291,72 +2747,104 @@ impl AppState {
         let mut seen = HashSet::new();
         let mut added = Vec::new();
         let mut reported_cap = false;
+        let empty_headers = HashMap::new();
         for (line, raw) in batch_url_lines(raw_text) {
-            let torrent_candidate = is_magnet_source(raw) || parse_raw_info_hash(raw).is_some();
-            let url = if torrent_candidate {
-                normalize_torrent_source(raw)
-                    .map_err(message)
-                    .and_then(|normalized| Url::parse(&normalized).map_err(message))
-            } else {
-                validate_media_url(raw, self.allow_loopback)
-            };
-            let url = match url {
-                Ok(mut url) => {
-                    url.set_fragment(None);
-                    String::from(url)
+            let torrent_candidate = is_magnet_or_info_hash_source(raw);
+            let candidates: Vec<(String, bool)> = if torrent_candidate {
+                vec![(raw.to_owned(), true)]
+            } else if crate::view_model::looks_like_wildcard_url(raw) {
+                match expand_wildcard_urls(raw) {
+                    Ok(expanded) => expanded.into_iter().map(|url| (url, false)).collect(),
+                    Err(error) => {
+                        summary.skip_with_error(line, &error);
+                        continue;
+                    }
                 }
-                Err(error) => {
-                    summary.skip_with_error(line, &error);
+            } else {
+                vec![(raw.to_owned(), false)]
+            };
+
+            for (candidate, is_torrent) in candidates {
+                let parsed = if is_torrent {
+                    normalize_torrent_source(&candidate)
+                        .map_err(message)
+                        .and_then(|normalized| Url::parse(&normalized).map_err(message))
+                } else {
+                    validate_media_url(&candidate, self.allow_loopback)
+                };
+                let parsed_url = match parsed {
+                    Ok(mut url) => {
+                        url.set_fragment(None);
+                        url
+                    }
+                    Err(error) => {
+                        summary.skip_with_error(line, &error);
+                        continue;
+                    }
+                };
+                let url = String::from(parsed_url.clone());
+                if seen.contains(&url) {
+                    summary.skipped += 1;
                     continue;
                 }
-            };
-            if seen.contains(&url) {
-                summary.skipped += 1;
-                continue;
-            }
-            if seen.len() == MAX_IMPORT_URLS {
-                if reported_cap {
-                    summary.skipped += 1;
-                } else {
-                    summary.skip_with_error(line, "Batch import is limited to 500 URLs");
-                    reported_cap = true;
+                if seen.len() == MAX_IMPORT_URLS {
+                    if reported_cap {
+                        summary.skipped += 1;
+                    } else {
+                        summary.skip_with_error(line, "Batch import is limited to 500 URLs");
+                        reported_cap = true;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            seen.insert(url.clone());
-            let result = if torrent_candidate {
-                self.add_torrent_with_preview(
-                    AddTorrentRequest {
-                        source: url,
-                        save_dir: save_dir.clone(),
-                        selected_file_indices: None,
-                        sequential: false,
-                        start_paused,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-            } else {
-                self.add_http_download(AddHttpDownloadRequest {
-                    url,
-                    filename: None,
-                    save_dir: save_dir.clone(),
-                    max_connections: None,
-                    queue_id: None,
-                    headers: HashMap::new(),
-                    referrer: None,
-                    expected_sha256: None,
-                    expected_size_bytes: None,
-                    start_paused,
-                    overwrite_existing: false,
-                    ..AddHttpDownloadRequest::default()
-                })
-                .await
-            };
-            match result {
-                Ok(id) => added.push(id),
-                Err(error) => summary.skip_with_error(line, &error),
+                seen.insert(url.clone());
+                let result = if is_torrent {
+                    self.add_torrent_with_preview(
+                        AddTorrentRequest {
+                            source: url,
+                            save_dir: save_dir.clone(),
+                            selected_file_indices: None,
+                            sequential: false,
+                            start_paused,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                } else {
+                    let media_candidate = crate::grabber::is_stream_manifest(&parsed_url, None)
+                        || crate::view_model::is_known_video_page(&parsed_url)
+                        || is_pure_playlist_url(&parsed_url);
+                    if media_candidate && !self.should_route_as_direct_http(&url, &empty_headers).await
+                    {
+                        self.add_media_download(AddMediaDownloadRequest {
+                            url,
+                            save_dir: save_dir.clone(),
+                            start_paused,
+                            ..AddMediaDownloadRequest::default()
+                        })
+                        .await
+                    } else {
+                        self.add_http_download(AddHttpDownloadRequest {
+                            url,
+                            filename: None,
+                            save_dir: save_dir.clone(),
+                            max_connections: None,
+                            queue_id: None,
+                            headers: HashMap::new(),
+                            referrer: None,
+                            expected_sha256: None,
+                            expected_size_bytes: None,
+                            start_paused,
+                            overwrite_existing: false,
+                            ..AddHttpDownloadRequest::default()
+                        })
+                        .await
+                    }
+                };
+                match result {
+                    Ok(id) => added.push(id),
+                    Err(error) => summary.skip_with_error(line, &error),
+                }
             }
         }
         summary.added = added.len();
@@ -2425,10 +2913,11 @@ impl AppState {
             && (settings.auto_discover_checksums || request.auto_discover_checksum)
             && request.expected_sha256.is_none()
         {
+            let rss_client = self.rss_client();
             request.expected_sha256 = tokio::time::timeout(
                 Duration::from_secs(3),
                 crate::checksum_discovery::discover_sha256(
-                    &self.rss_client,
+                    &rss_client,
                     &request.url,
                     self.allow_loopback,
                 ),
@@ -3506,6 +3995,7 @@ impl AppState {
         priority: slipstream_torrent::FilePriority,
     ) -> Result<()> {
         let _operation = self.operation().await?;
+        self.check_torrent_network().await?;
         let mut updates = HashMap::new();
         updates.insert(file_index, priority);
         self.torrent
@@ -3539,6 +4029,7 @@ impl AppState {
 
     pub async fn add_torrent_peer(&self, id: &str, addr: &str) -> Result<String> {
         let _operation = self.operation().await?;
+        self.check_torrent_network().await?;
         let sock = self
             .torrent
             .read()
@@ -3575,12 +4066,20 @@ impl AppState {
             .read()
             .await
             .manager
-            .set_max_other_seeds(id, max_other_seeds)
+            .set_max_other_seeds(id, max_other_seeds.filter(|&cap| cap > 0))
             .await
             .map_err(message)
     }
 
     pub async fn save_torrent_file_as(&self, id: &str, output_path: &Path) -> Result<usize> {
+        let raw_output = output_path.to_string_lossy();
+        if raw_output
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "." | ".."))
+        {
+            return Err("Export path must not contain traversal".into());
+        }
+        let target = local_drive_path(output_path).map_err(message)?;
         let bytes = self
             .torrent
             .read()
@@ -3589,16 +4088,30 @@ impl AppState {
             .export_torrent_bytes(id)
             .map_err(message)?;
         let len = bytes.len();
-        let target = output_path.to_path_buf();
-        tokio::task::spawn_blocking(move || write_atomically(&target, &bytes))
-            .await
-            .map_err(message)?
-            .map_err(message)?;
+        tokio::task::spawn_blocking(move || {
+            let parent = target
+                .parent()
+                .ok_or("Export requires a parent directory")?;
+            let name = target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Export requires a filename")?;
+            let parent = canonical_directory(parent).map_err(message)?;
+            if let Some(existing) = confined_target(&parent, name).map_err(message)? {
+                if !existing.is_file() || existing.parent() != Some(parent.as_path()) {
+                    return Err("Export destination must be a regular file".into());
+                }
+            }
+            write_atomically(&parent.join(name), &bytes).map_err(message)
+        })
+        .await
+        .map_err(message)??;
         Ok(len)
     }
 
     pub async fn set_torrent_files(&self, id: &str, indices: Vec<usize>) -> Result<()> {
         let _operation = self.operation().await?;
+        self.check_torrent_network().await?;
         let torrent = self.torrent.write().await;
         torrent
             .manager
@@ -3672,6 +4185,7 @@ impl AppState {
 
     pub async fn set_torrent_upload_limit(&self, id: &str, up_bps: Option<u64>) -> Result<()> {
         let _operation = self.operation().await?;
+        self.check_torrent_network().await?;
         self.torrent
             .read()
             .await
@@ -3745,11 +4259,12 @@ impl AppState {
         for mut rule in rules {
             self.check_torrent_network().await?;
             let poll_started = Utc::now();
+            let rss_client = self.rss_client();
             let stopped = stopped_signal(self.stop.subscribe());
             let fetched = tokio::select! {
                 biased;
                 () = stopped => return Ok(added),
-                result = rss::fetch_feed_items(&self.rss_client, &rule.feed_url, self.allow_loopback) => result,
+                result = rss::fetch_feed_items(&rss_client, &rule.feed_url, self.allow_loopback) => result,
             };
             let mut error = None;
             match fetched.and_then(|items| Ok((items, rss::RssRuleMatcher::new(&rule)?))) {
@@ -3805,10 +4320,11 @@ impl AppState {
         let staged = if source.starts_with("magnet:") {
             None
         } else {
+            let rss_client = self.rss_client();
             tokio::select! {
                 biased;
                 () = stopped_signal(self.stop.subscribe()) => return Ok(false),
-                result = rss::stage_torrent(&self.rss_client, source, &self.data_dir, self.allow_loopback) => Some(result?),
+                result = rss::stage_torrent(&rss_client, source, &self.data_dir, self.allow_loopback) => Some(result?),
             }
         };
         let _operation = self.operation().await?;
@@ -3902,8 +4418,19 @@ impl AppState {
     }
 
     async fn pause_transfer_inner(&self, id: &str) -> Result<()> {
+        self.pause_transfer_inner_with_reason(id, false).await
+    }
+
+    async fn pause_transfer_inner_with_reason(&self, id: &str, automation: bool) -> Result<()> {
         if self.http_snapshot(id).is_some() {
-            self.engine.pause_transfer(id).await.map_err(message)?;
+            if automation {
+                self.engine
+                    .pause_transfer_for_automation(id)
+                    .await
+                    .map_err(message)?;
+            } else {
+                self.engine.pause_transfer(id).await.map_err(message)?;
+            }
         } else if let Some(job) = self.media_job(id) {
             self.remove_queued_media_job(&job);
             job.stop(TransferStatus::Paused).await?;
@@ -3987,7 +4514,7 @@ impl AppState {
         self.engine.stop_and_keep(id).await.map_err(message)
     }
 
-    async fn stop_transfer(&self, id: &str) -> Result<()> {
+    pub async fn stop_transfer(&self, id: &str) -> Result<()> {
         let _operation = self.operation().await?;
         let snapshot = self.transfer_snapshot(id).await?;
         match snapshot.kind {
@@ -4003,13 +4530,12 @@ impl AppState {
                     .media_finished
                     .send(MediaJobEvent::QueueChanged(snapshot.playlist_id));
             }
-            // Pausing detaches torrent activity while retaining its resumable entry.
             TransferKind::Torrent => self
                 .torrent
                 .read()
                 .await
                 .manager
-                .pause(id)
+                .stop(id)
                 .await
                 .map_err(message)?,
         }
@@ -4437,6 +4963,13 @@ impl AppState {
         let Some(snapshot) = self.http_snapshot(id) else {
             return Err("Transfer not found or not an HTTP download".into());
         };
+        if !matches!(
+            snapshot.status,
+            TransferStatus::Paused | TransferStatus::Failed
+        ) {
+            return Err("Pause the HTTP transfer before exporting a .sspart package".into());
+        }
+        let expected_sha256 = self.engine.expected_sha256(id).await;
         let (etag, last_modified) = self.engine.transfer_validators(id).unwrap_or((None, None));
         let part_path = slipstream_protocol::safe_join_under(
             Path::new(&snapshot.save_dir),
@@ -4449,7 +4982,7 @@ impl AppState {
                 &snapshot,
                 &part_path,
                 &out,
-                None,
+                expected_sha256,
                 etag,
                 last_modified,
             )
@@ -4463,9 +4996,10 @@ impl AppState {
         package_path: &Path,
         target_save_dir: Option<&Path>,
     ) -> Result<String> {
+        let settings = self.settings();
         let save_dir = target_save_dir
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(self.settings().default_download_dir));
+            .unwrap_or_else(|| PathBuf::from(&settings.default_download_dir));
         let pkg = package_path.to_path_buf();
         let dir_clone = save_dir.clone();
         let imported = tokio::task::spawn_blocking(move || {
@@ -4479,6 +5013,7 @@ impl AppState {
             url: manifest.source_url,
             filename: Some(manifest.filename),
             save_dir: Some(save_dir.to_string_lossy().into_owned()),
+            max_connections: Some(settings.default_connections),
             expected_sha256: manifest.expected_sha256,
             expected_size_bytes: manifest.total_bytes,
             start_paused: true,
@@ -4515,31 +5050,100 @@ impl AppState {
     }
 
     pub async fn import_download_list_backup(&self, path: &Path) -> Result<usize> {
+        let summary = self.import_download_list_backup_detailed(path).await?;
+        if summary.added == 0 && summary.skipped > 0 {
+            let reason = summary
+                .errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "All entries in the backup failed to restore.".into());
+            return Err(format!(
+                "Could not restore any of {} backup entries: {reason}",
+                summary.skipped
+            ));
+        }
+        Ok(summary.added)
+    }
+
+    pub async fn import_download_list_backup_detailed(
+        &self,
+        path: &Path,
+    ) -> Result<BatchAddSummary> {
         let src = path.to_path_buf();
         let bundle = tokio::task::spawn_blocking(move || {
             crate::transfer_backup::load_download_list_backup(&src)
         })
         .await
         .map_err(message)??;
-        let mut imported = 0usize;
-        for entry in bundle.entries {
+        let settings = self.settings();
+        let mut summary = BatchAddSummary::default();
+        for (idx, entry) in bundle.entries.into_iter().enumerate() {
+            let line = idx + 1;
+            let queue_id = if settings.queues.iter().any(|q| q.id == entry.queue_id) {
+                entry.queue_id.clone()
+            } else {
+                "default".to_owned()
+            };
+            let requested_dir = entry.save_dir.trim().to_owned();
+            let save_dir = if requested_dir.is_empty() {
+                settings.default_download_dir.clone()
+            } else {
+                let candidate = PathBuf::from(&requested_dir);
+                let safe = tokio::task::spawn_blocking(move || {
+                    let clean = local_drive_path(&candidate)?;
+                    validate_existing_ancestors(&clean)?;
+                    if let Some(root) = clean.ancestors().last() {
+                        if !root.exists() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "drive unavailable",
+                            ));
+                        }
+                    }
+                    ensure_safe_directory(&clean)
+                })
+                .await
+                .ok()
+                .and_then(|res| res.ok());
+                match safe {
+                    Some(dir) => local_drive_path(&dir)
+                        .unwrap_or(dir)
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => settings.default_download_dir.clone(),
+                }
+            };
+            let description = entry
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(|d| log_text(d, 512));
             let res = match entry.kind {
                 TransferKind::Http => {
-                    self.add_http_download(AddHttpDownloadRequest {
-                        url: entry.source_url,
-                        filename: Some(entry.filename),
-                        save_dir: Some(entry.save_dir),
-                        queue_id: Some(entry.queue_id),
-                        expected_size_bytes: entry.total_bytes,
-                        start_paused: true,
-                        ..AddHttpDownloadRequest::default()
-                    })
+                    let _operation = self.operation().await?;
+                    self.enqueue_http(
+                        ScrubbedRequest(Some(AddHttpDownloadRequest {
+                            url: entry.source_url,
+                            filename: Some(entry.filename),
+                            save_dir: Some(save_dir),
+                            queue_id: Some(queue_id.clone()),
+                            expected_size_bytes: entry.total_bytes,
+                            start_paused: true,
+                            ..AddHttpDownloadRequest::default()
+                        })),
+                        &settings,
+                        ExtendedHttpOptions {
+                            description: description.clone(),
+                            ..ExtendedHttpOptions::default()
+                        },
+                    )
                     .await
                 }
                 TransferKind::Torrent => {
                     self.add_torrent(AddTorrentRequest {
                         source: entry.source_url,
-                        save_dir: Some(entry.save_dir),
+                        save_dir: Some(save_dir),
                         start_paused: true,
                         ..AddTorrentRequest::default()
                     })
@@ -4549,18 +5153,69 @@ impl AppState {
                     self.add_media_download(AddMediaDownloadRequest {
                         url: entry.source_url,
                         filename: Some(entry.filename),
-                        save_dir: Some(entry.save_dir),
+                        save_dir: Some(save_dir),
                         start_paused: true,
                         ..AddMediaDownloadRequest::default()
                     })
                     .await
                 }
             };
-            if res.is_ok() {
-                imported += 1;
+            match res {
+                Ok(id) => {
+                    summary.added += 1;
+                    let valid_category = entry
+                        .category_id
+                        .as_deref()
+                        .map(category_id)
+                        .filter(|cid| settings.categories.iter().any(|c| c.id == *cid));
+                    let clean_tags = sanitize_transfer_tags(entry.tags);
+                    let store_queue =
+                        (entry.kind != TransferKind::Http && queue_id != "default").then_some(queue_id);
+                    if valid_category.is_some()
+                        || !clean_tags.is_empty()
+                        || description.is_some()
+                        || store_queue.is_some()
+                    {
+                        let _ = self.update_transfer_meta(std::slice::from_ref(&id), |meta| {
+                            if let Some(cid) = &valid_category {
+                                meta.category_id = Some(cid.clone());
+                            }
+                            if !clean_tags.is_empty() {
+                                meta.tags = clean_tags.clone();
+                            }
+                            if let Some(desc) = &description {
+                                meta.description = Some(desc.clone());
+                            }
+                            if let Some(qid) = &store_queue {
+                                meta.queue_id = Some(qid.clone());
+                            }
+                        });
+                    }
+                }
+                Err(error) => {
+                    summary.skip_with_error(line, &error);
+                }
             }
         }
-        Ok(imported)
+        if summary.skipped > 0 {
+            self.log_event(
+                "warn",
+                "backup",
+                format!(
+                    "Download list restore imported {} entries and skipped {} entries ({})",
+                    summary.added,
+                    summary.skipped,
+                    summary.errors.join("; ")
+                ),
+            );
+        } else {
+            self.log_event(
+                "info",
+                "backup",
+                format!("Download list restore imported {} entries", summary.added),
+            );
+        }
+        Ok(summary)
     }
 
     pub fn preview_settings_backup(
@@ -4575,15 +5230,22 @@ impl AppState {
         path: &Path,
         sections: &[crate::transfer_backup::SettingsSection],
     ) -> Result<AppSettings> {
+        let _operation = self.operation().await?;
         let current = self.settings();
+        let current_for_merge = current.clone();
         let src = path.to_path_buf();
         let secs = sections.to_vec();
-        let merged = tokio::task::spawn_blocking(move || {
-            crate::transfer_backup::import_settings_sections(&current, &src, &secs)
+        let mut merged = tokio::task::spawn_blocking(move || {
+            crate::transfer_backup::import_settings_sections(&current_for_merge, &src, &secs)
         })
         .await
         .map_err(message)??;
-        self.save_settings(merged).await?;
+        let network_imported = sections
+            .iter()
+            .any(|section| *section == crate::transfer_backup::SettingsSection::Network);
+        self.sanitize_imported_settings(&current, &mut merged, network_imported)?;
+        self.save_settings_locked(merged).await?;
+        self.ui.emit_settings_changed();
         Ok(self.settings())
     }
 
@@ -4764,21 +5426,26 @@ impl AppState {
     }
 
     pub async fn reveal_in_explorer(&self, id: &str) -> Result<()> {
-        let _outputs = self.engine.lock_outputs().await;
-        let (root, files) = self.transfer_paths(id).await?;
-        let action = reveal_action(&root, files.first().map(String::as_str)).map_err(message)?;
-        let action = match action {
-            RevealAction::OpenDir(_) => {
-                if let Some(extracted) = self.extracted_dir(id) {
-                    let canonical = canonical_directory(&extracted).map_err(message)?;
-                    RevealAction::OpenDir(local_drive_path(&canonical).map_err(message)?)
-                } else {
-                    action
+        let action = {
+            let _outputs = self.engine.lock_outputs().await;
+            let (root, files) = self.transfer_paths(id).await?;
+            let action =
+                reveal_action(&root, files.first().map(String::as_str)).map_err(message)?;
+            match action {
+                RevealAction::OpenDir(_) => {
+                    if let Some(extracted) = self.extracted_dir(id) {
+                        let canonical = canonical_directory(&extracted).map_err(message)?;
+                        RevealAction::OpenDir(local_drive_path(&canonical).map_err(message)?)
+                    } else {
+                        action
+                    }
                 }
+                select => select,
             }
-            select => select,
         };
-        open_reveal_action(action)
+        tokio::task::spawn_blocking(move || open_reveal_action(action))
+            .await
+            .map_err(message)?
     }
 
     pub async fn open_completed_file(&self, id: &str) -> Result<()> {
@@ -4798,9 +5465,23 @@ impl AppState {
         let _operation = self.operation().await?;
         let outputs = self.engine.lock_outputs().await;
         let snapshot = self.transfer_snapshot(id).await?;
-        if snapshot.status != TransferStatus::Completed {
+        let is_finished_seeding_torrent = snapshot.kind == TransferKind::Torrent
+            && snapshot.status == TransferStatus::Seeding
+            && self
+                .torrent
+                .read()
+                .await
+                .manager
+                .stats(id)
+                .is_ok_and(|report| report.finished);
+        if snapshot.status != TransferStatus::Completed && !is_finished_seeding_torrent {
             return Err("Only completed files can be opened.".into());
         }
+        let effective_status = if is_finished_seeding_torrent {
+            TransferStatus::Completed
+        } else {
+            snapshot.status
+        };
         let (root, paths) = self.transfer_paths(id).await?;
         let extracted = self.extracted_dir(id);
         let [relative] = paths.as_slice() else {
@@ -4827,7 +5508,7 @@ impl AppState {
                     return crate::win32::open_file(&clean);
                 }
             }
-            with_completed_file(snapshot.status, &root, &relative, handler)
+            with_completed_file(effective_status, &root, &relative, handler)
         })
         .await
         .map_err(message)?
@@ -4875,7 +5556,7 @@ impl AppState {
         headers: HashMap<String, String>,
     ) -> Result<()> {
         if let Some(raw) = url.as_deref() {
-            if is_magnet_source(raw) || parse_raw_info_hash(raw).is_some() {
+            if is_magnet_or_info_hash_source(raw) {
                 url = Some(normalize_torrent_source(raw).map_err(message)?);
             } else {
                 validate_http_url(raw).map_err(message)?;
@@ -5161,9 +5842,7 @@ impl AppState {
                 return self.add_media_download(request).await.map(created);
             }
             AddTorrent { mut request } => {
-                if !is_magnet_source(&request.source)
-                    && parse_raw_info_hash(&request.source).is_none()
-                {
+                if !is_magnet_or_info_hash_source(&request.source) {
                     validate_magnet_uri(&request.source).map_err(message)?;
                 }
                 request.source = normalize_torrent_source(&request.source).map_err(message)?;
@@ -5195,8 +5874,13 @@ impl AppState {
 }
 
 impl TorrentSession {
-    async fn new(config: &TorrentManagerConfig, settings: &AppSettings) -> Result<Self> {
-        let mut config = Self::configured(config, settings, false)?;
+    async fn new_with_vpn(
+        config: &TorrentManagerConfig,
+        settings: &AppSettings,
+        bind_ip: Option<std::net::IpAddr>,
+        offline_mode: bool,
+    ) -> Result<Self> {
+        let mut config = Self::configured(config, settings, false, bind_ip, offline_mode)?;
         let network = &settings.torrent_network;
         match Self::start(config.clone(), network).await {
             Err(error) if config.blocklist_url.is_some() => {
@@ -5212,6 +5896,8 @@ impl TorrentSession {
         config: &TorrentManagerConfig,
         settings: &AppSettings,
         strict_blocklist: bool,
+        bind_ip: Option<std::net::IpAddr>,
+        offline_mode: bool,
     ) -> Result<TorrentManagerConfig> {
         let network = &settings.torrent_network;
         // librqbit 8 uses an exclusive u16 range. Its API cannot represent port
@@ -5239,7 +5925,10 @@ impl TorrentSession {
             global_upload_limit_bps: network.global_upload_limit_bps,
             socks_proxy_url: network.socks5_proxy_url.clone(),
             blocklist_url,
+            max_other_seeds: effective_global_max_other_seeds(&settings.torrent_seeding),
             excluded_file_patterns: ExcludedFilePatterns::new(&settings.torrent_excluded_patterns),
+            bind_ip,
+            offline_mode,
             ..config.clone()
         })
     }
@@ -5273,14 +5962,16 @@ impl TorrentSession {
         config: TorrentManagerConfig,
         network: &TorrentNetworkSettings,
     ) -> Result<()> {
-        if !self.stopped
-            && self.manager.listen_port().is_some_and(|port| {
-                config
-                    .listen_port_range
-                    .as_ref()
-                    .is_some_and(|range| range.contains(&port))
-            })
-        {
+        let port_overlap = self.manager.listen_port().is_some_and(|port| {
+            config
+                .listen_port_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&port))
+        });
+        let vpn_or_state_switch = self.config.offline_mode != config.offline_mode
+            || self.config.bind_ip != config.bind_ip
+            || !self.manager.list_snapshots().is_empty();
+        if !self.stopped && (port_overlap || vpn_or_state_switch) {
             self.stopped = true;
             self.manager.shutdown().await;
         }
@@ -5357,7 +6048,10 @@ impl PipeRequestHandler for NativeHandler {
 }
 
 enum LocalPickerTarget {
-    Starting(Vec<OpenPickerEvent>),
+    Starting {
+        events: Vec<OpenPickerEvent>,
+        wake_requested: bool,
+    },
     Ready(Weak<AppState>),
 }
 
@@ -5366,7 +6060,7 @@ struct LocalPickerHandler(Arc<Mutex<LocalPickerTarget>>);
 impl PipeRequestHandler for LocalPickerHandler {
     async fn handle(&self, request: NativeBridgeRequest) -> NativeBridgeResponse {
         let NativeBridgeRequest::OpenDesktopWindow {
-            open_picker_url: Some(source),
+            open_picker_url,
             headers,
         } = request
         else {
@@ -5378,6 +6072,31 @@ impl PipeRequestHandler for LocalPickerHandler {
                 "Local picker requests cannot include headers",
             );
         }
+        let Some(source) = open_picker_url else {
+            let state = {
+                let mut target = self.0.lock().unwrap();
+                match &mut *target {
+                    LocalPickerTarget::Starting { wake_requested, .. } => {
+                        *wake_requested = true;
+                        return NativeBridgeResponse::Ack {
+                            ok: true,
+                            message: None,
+                        };
+                    }
+                    LocalPickerTarget::Ready(state) => state.upgrade(),
+                }
+            };
+            let Some(state) = state else {
+                return error_response("daemon_stopped", "SlipStream has stopped");
+            };
+            return match state.show_main_window().await {
+                Ok(()) => NativeBridgeResponse::Ack {
+                    ok: true,
+                    message: None,
+                },
+                Err(error) => error_response("request_failed", &error),
+            };
+        };
         let event = match local_picker_event(&source) {
             Ok(event) => event,
             Err(error) => return error_response("request_failed", &error),
@@ -5385,7 +6104,7 @@ impl PipeRequestHandler for LocalPickerHandler {
         let state = {
             let mut target = self.0.lock().unwrap();
             match &mut *target {
-                LocalPickerTarget::Starting(events) => {
+                LocalPickerTarget::Starting { events, .. } => {
                     if events.len() >= LOCAL_PICKER_STARTUP_CAPACITY {
                         return error_response("picker_busy", "The local picker queue is full");
                     }
@@ -5413,7 +6132,7 @@ impl PipeRequestHandler for LocalPickerHandler {
 
 fn local_picker_event(source: &str) -> Result<OpenPickerEvent> {
     let source = source.trim();
-    let url = if is_magnet_source(source) || parse_raw_info_hash(source).is_some() {
+    let url = if is_magnet_or_info_hash_source(source) {
         normalize_torrent_source(source).map_err(message)?
     } else {
         if !is_torrent_path(source) {
@@ -5791,7 +6510,8 @@ async fn remove_outputs_with_policy(
 }
 
 pub fn expand_wildcard_urls(pattern: &str) -> Result<Vec<String>> {
-    slipstream_engine::expand_wildcard_url(pattern).map_err(message)
+    let normalized = crate::view_model::normalize_wildcard_pattern(pattern);
+    slipstream_engine::expand_wildcard_url(&normalized).map_err(message)
 }
 
 async fn stopped_signal(mut stop: watch::Receiver<bool>) {
@@ -5917,6 +6637,7 @@ async fn watch_completions(
     stop: watch::Receiver<bool>,
     mut http: broadcast::Receiver<EngineEvent>,
     mut seen_http: HashSet<String>,
+    mut failed_http: HashSet<String>,
 ) {
     let stopped = stopped_signal(stop);
     tokio::pin!(stopped);
@@ -5954,10 +6675,20 @@ async fn watch_completions(
             }
             event = http.recv() => match event {
                 Ok(EngineEvent::StatusChanged { transfer_id, status: TransferStatus::Completed }) => {
+                    failed_http.remove(&transfer_id);
                     state.http_snapshot(&transfer_id).into_iter().collect::<Vec<_>>()
                 }
                 Ok(EngineEvent::StatusChanged { transfer_id, status: TransferStatus::Failed }) => {
+                    if failed_http.insert(transfer_id.clone()) && state.settings().stats_enabled {
+                        if let Some(snapshot) = state.http_snapshot(&transfer_id) {
+                            let _ = state.stats.record_failure(&snapshot.source_domain);
+                        }
+                    }
                     state.log_event("error", "http", format!("Download failed ({transfer_id})"));
+                    continue;
+                }
+                Ok(EngineEvent::StatusChanged { transfer_id, status: _ }) => {
+                    failed_http.remove(&transfer_id);
                     continue;
                 }
                 Ok(EngineEvent::QueueDrained { queue_id, action }) => {
@@ -5971,7 +6702,18 @@ async fn watch_completions(
                     continue;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    state.engine.snapshots().into_iter().filter(|s| s.status == TransferStatus::Completed).collect()
+                    let snapshots = state.engine.snapshots();
+                    let stats_enabled = state.settings().stats_enabled;
+                    for snapshot in &snapshots {
+                        if snapshot.status == TransferStatus::Failed {
+                            if failed_http.insert(snapshot.id.clone()) && stats_enabled {
+                                let _ = state.stats.record_failure(&snapshot.source_domain);
+                            }
+                        } else {
+                            failed_http.remove(&snapshot.id);
+                        }
+                    }
+                    snapshots.into_iter().filter(|s| s.status == TransferStatus::Completed).collect()
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
                 _ => continue,
@@ -6330,19 +7072,47 @@ async fn watch_folder_events(
         match event {
             WatchFolderEvent::Added(added) => {
                 let settings = state.settings();
+                let watch_key = normalized_path_key(&added.watch_dir);
                 let matching_rule = settings
                     .watch_folders
                     .iter()
-                    .find(|rule| Path::new(&rule.folder) == added.watch_dir.as_path());
+                    .find(|rule| normalized_path_key(Path::new(&rule.folder)) == watch_key);
+                let vpn_blocked = state.check_torrent_network().await.is_err();
+                if vpn_blocked {
+                    let _ = state
+                        .torrent
+                        .read()
+                        .await
+                        .manager
+                        .pause(&added.torrent_id)
+                        .await;
+                    state
+                        .vpn_paused_torrents
+                        .lock()
+                        .unwrap()
+                        .insert(added.torrent_id.clone());
+                }
                 let paused_by_automation = state.automation_stops_torrents.load(Ordering::SeqCst)
                     || state.last_decision_paused.load(Ordering::SeqCst);
                 if paused_by_automation && matching_rule.is_none_or(|r| !r.start_paused) {
                     state.record_torrent_automation_pause(&added.torrent_id);
                 }
-                if let Some(category_id) = matching_rule.and_then(|rule| rule.category_id.clone()) {
+                let category_id = matching_rule.and_then(|rule| rule.category_id.clone());
+                let queue_id = added
+                    .queue_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|qid| !qid.is_empty() && settings.queues.iter().any(|q| q.id == *qid))
+                    .map(str::to_owned);
+                if category_id.is_some() || queue_id.is_some() {
                     let _ = state
                         .update_transfer_meta(std::slice::from_ref(&added.torrent_id), |meta| {
-                            meta.category_id = Some(category_id.clone())
+                            if let Some(cid) = &category_id {
+                                meta.category_id = Some(cid.clone());
+                            }
+                            if let Some(qid) = &queue_id {
+                                meta.queue_id = Some(qid.clone());
+                            }
                         });
                 }
                 state
@@ -6351,8 +7121,9 @@ async fn watch_folder_events(
                     .unwrap()
                     .insert(added.torrent_id.clone());
                 state.torrent_changed.notify_one();
-                let started_paused =
-                    matching_rule.is_some_and(|rule| rule.start_paused) || paused_by_automation;
+                let started_paused = vpn_blocked
+                    || matching_rule.is_some_and(|rule| rule.start_paused)
+                    || paused_by_automation;
                 if !started_paused {
                     state.open_progress_if_enabled(&added.torrent_id, &settings);
                 }
@@ -6390,26 +7161,47 @@ async fn run_automation_loop(state: Weak<AppState>, stop: watch::Receiver<bool>)
     let stopped = stopped_signal(stop);
     tokio::pin!(stopped);
     let mut tick: u64 = 0;
-    let mut last_vpn_blocked = false;
+    let mut last_vpn_blocked = state
+        .upgrade()
+        .is_some_and(|s| s.vpn_kill_switch_active.load(Ordering::SeqCst));
+    let mut last_pause_by_automation = state.upgrade().is_some_and(|s| {
+        s.automation_stops_torrents.load(Ordering::SeqCst)
+            || s.last_decision_paused.load(Ordering::SeqCst)
+    });
+    let network_notify = state.upgrade().map(|s| s.network_change_notify.clone());
     loop {
+        let mut interface_changed = false;
+        let wait_network = async {
+            if let Some(notify) = &network_notify {
+                notify.notified().await;
+            } else {
+                pending::<()>().await;
+            }
+        };
         tokio::select! {
             biased;
             _ = &mut stopped => return,
+            _ = wait_network => {
+                interface_changed = true;
+            }
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         let Some(state) = state.upgrade() else {
             return;
         };
         tick = tick.wrapping_add(1);
-        if tick.is_multiple_of(5) {
+        if interface_changed || tick.is_multiple_of(5) {
             let revision = state.settings_revision.load(Ordering::SeqCst);
             let Ok(_operation) = state.operation().await else {
                 return;
             };
             state.evaluate_and_apply_automation(revision).await;
             let vpn_blocked = state.vpn_kill_switch_active.load(Ordering::SeqCst);
-            if vpn_blocked != last_vpn_blocked {
+            let pause_by_automation = state.automation_stops_torrents.load(Ordering::SeqCst)
+                || state.last_decision_paused.load(Ordering::SeqCst);
+            if vpn_blocked != last_vpn_blocked || pause_by_automation != last_pause_by_automation {
                 last_vpn_blocked = vpn_blocked;
+                last_pause_by_automation = pause_by_automation;
                 state.sync_watch_service().await;
             }
             if let Err(error) = state.refresh_torrent_session(&state.settings()).await {

@@ -633,7 +633,15 @@ pub(crate) fn delete_files_with_policy(
     let mut targets = Vec::new();
     for relative in paths {
         match existing_file(root, relative) {
-            Ok(path) => targets.push(local_drive_path(&path)?),
+            Ok(path) => {
+                let clean = local_drive_path(&path)?;
+                let target = if clean.as_os_str().len() > 259 {
+                    path
+                } else {
+                    clean
+                };
+                targets.push(target);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -646,7 +654,12 @@ pub(crate) fn delete_files_with_policy(
 
 /// Move a verified existing absolute file path to the OS Recycle Bin.
 pub(crate) fn recycle_existing_file(path: &Path) -> io::Result<()> {
-    let target = local_drive_path(path)?;
+    let clean = local_drive_path(path)?;
+    let target = if clean.as_os_str().len() > 259 {
+        path.to_path_buf()
+    } else {
+        clean
+    };
     crate::win32::move_to_recycle_bin(&target).map_err(io::Error::other)
 }
 

@@ -384,7 +384,26 @@ impl AppState {
             .ok_or("playlist was not found")?
             .directory
             .clone();
-        open_reveal_action(reveal_action(&directory, None).map_err(message)?)
+        let action = reveal_action(&directory, None).map_err(message)?;
+        open_reveal_action(action)
+    }
+
+    pub async fn reveal_playlist_folder_async(&self, playlist_id: &str) -> Result<()> {
+        let directory = self
+            .playlists
+            .lock()
+            .unwrap()
+            .get(playlist_id)
+            .ok_or("playlist was not found")?
+            .directory
+            .clone();
+        let action = tokio::task::spawn_blocking(move || reveal_action(&directory, None))
+            .await
+            .map_err(message)?
+            .map_err(message)?;
+        tokio::task::spawn_blocking(move || open_reveal_action(action))
+            .await
+            .map_err(message)?
     }
 }
 

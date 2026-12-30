@@ -2,8 +2,12 @@
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+use uuid::Uuid;
 
 const TOP_HOSTS_LIMIT: usize = 12;
 
@@ -28,14 +32,43 @@ pub struct StatisticsSummary {
 
 pub struct StatsStore {
     conn: Mutex<Connection>,
+    peak_download_bps: AtomicU64,
 }
 
 impl StatsStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_recovery(path).map(|(store, _)| store)
+    }
+
+    pub fn open_with_recovery(path: &Path) -> Result<(Self, Option<String>), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create stats directory: {e}"))?;
         }
+        match Self::try_open(path) {
+            Ok(store) => Ok((store, None)),
+            Err(initial_error) => {
+                if !has_existing_stats_files(path) {
+                    return Err(initial_error);
+                }
+                let quarantined = quarantine_corrupt_stats_files(path)?;
+                let store = Self::try_open(path).map_err(|e| {
+                    format!(
+                        "failed to recreate stats database after quarantine ({initial_error}): {e}"
+                    )
+                })?;
+                let notice = format!(
+                    "Recovered corrupt statistics database {}. Preserved original as {}.",
+                    path.display(),
+                    quarantined.display()
+                );
+                tracing::warn!(%notice, %initial_error, "recovered corrupt stats database");
+                Ok((store, Some(notice)))
+            }
+        }
+    }
+
+    fn try_open(path: &Path) -> Result<Self, String> {
         let conn =
             Connection::open(path).map_err(|e| format!("failed to open stats database: {e}"))?;
         Self::init(conn)
@@ -50,7 +83,8 @@ impl StatsStore {
 
     fn init(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 2000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS aggregate_stats (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -73,8 +107,16 @@ impl StatsStore {
              );",
         )
         .map_err(|e| format!("failed to initialize stats schema: {e}"))?;
+        let initial_peak: i64 = conn
+            .query_row(
+                "SELECT peak_download_bps FROM aggregate_stats WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to read initial stats peak speed: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            peak_download_bps: AtomicU64::new(initial_peak.max(0) as u64),
         })
     }
 
@@ -141,10 +183,13 @@ impl StatsStore {
     }
 
     pub fn record_peak_speed(&self, download_bps: u64) -> Result<(), String> {
-        if download_bps == 0 {
+        if download_bps == 0 || download_bps <= self.peak_download_bps.load(Ordering::Relaxed) {
             return Ok(());
         }
         let conn = self.conn.lock().unwrap();
+        if download_bps <= self.peak_download_bps.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let bps = i64::try_from(download_bps).unwrap_or(i64::MAX);
         conn.execute(
             "UPDATE aggregate_stats
@@ -153,6 +198,8 @@ impl StatsStore {
             params![bps],
         )
         .map_err(|e| format!("failed to record peak speed: {e}"))?;
+        self.peak_download_bps
+            .fetch_max(bps as u64, Ordering::AcqRel);
         Ok(())
     }
 
@@ -237,8 +284,47 @@ impl StatsStore {
              DELETE FROM host_stats;",
         )
         .map_err(|e| format!("failed to reset statistics: {e}"))?;
+        self.peak_download_bps.store(0, Ordering::Release);
         Ok(())
     }
+}
+
+fn stats_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn has_existing_stats_files(path: &Path) -> bool {
+    ["", "-wal", "-shm", "-journal"]
+        .into_iter()
+        .any(|suffix| stats_sibling(path, suffix).exists())
+}
+
+fn quarantine_corrupt_stats_files(path: &Path) -> Result<PathBuf, String> {
+    let stamp = format!(
+        ".corrupt.{}.{}",
+        chrono::Utc::now().timestamp_millis(),
+        Uuid::new_v4()
+    );
+    let primary_quarantine = stats_sibling(path, &stamp);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = stats_sibling(path, suffix);
+        if !candidate.exists() {
+            continue;
+        }
+        let target = stats_sibling(&candidate, &stamp);
+        if let Err(rename_err) = std::fs::rename(&candidate, &target) {
+            if suffix.is_empty() {
+                return Err(format!(
+                    "failed to quarantine corrupt stats database '{}': {rename_err}",
+                    candidate.display()
+                ));
+            }
+            let _ = std::fs::remove_file(&candidate);
+        }
+    }
+    Ok(primary_quarantine)
 }
 
 fn normalize_host(host: &str) -> String {
@@ -280,5 +366,36 @@ mod tests {
         store.reset_statistics().unwrap();
         let reset = store.get_statistics().unwrap();
         assert_eq!(reset, StatisticsSummary::default());
+        store.record_peak_speed(12_000_000).unwrap();
+        assert_eq!(store.get_statistics().unwrap().peak_download_bps, 12_000_000);
+    }
+
+    #[test]
+    fn quarantines_corrupt_stats_database_and_sidecars_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stats.sqlite");
+        let wal = stats_sibling(&db, "-wal");
+        std::fs::write(&db, b"not a valid sqlite database payload").unwrap();
+        std::fs::write(&wal, b"corrupt wal").unwrap();
+
+        let (store, notice) = StatsStore::open_with_recovery(&db).unwrap();
+        assert!(notice.is_some());
+        store.record_peak_speed(5_000_000).unwrap();
+        assert_eq!(store.get_statistics().unwrap().peak_download_bps, 5_000_000);
+
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".corrupt."))
+            .collect();
+        assert!(
+            quarantined.iter().any(|name| name.starts_with("stats.sqlite.corrupt.")),
+            "expected quarantined stats.sqlite in {quarantined:?}"
+        );
+        assert!(
+            quarantined.iter().any(|name| name.starts_with("stats.sqlite-wal.corrupt.")),
+            "expected quarantined stats.sqlite-wal in {quarantined:?}"
+        );
     }
 }
