@@ -103,11 +103,24 @@ pub fn parse_dash_manifest(xml: &[u8], base_url: &str) -> Result<DashManifest, M
     parse_dash_manifest_with_loopback(xml, base_url, false)
 }
 
+struct ParsedDashManifest {
+    manifest: DashManifest,
+    requires_ytdlp_format_alignment: bool,
+}
+
 pub(crate) fn parse_dash_manifest_with_loopback(
     xml: &[u8],
     base_url: &str,
     allow_loopback: bool,
 ) -> Result<DashManifest, MediaError> {
+    parse_dash_manifest_internal(xml, base_url, allow_loopback).map(|parsed| parsed.manifest)
+}
+
+fn parse_dash_manifest_internal(
+    xml: &[u8],
+    base_url: &str,
+    allow_loopback: bool,
+) -> Result<ParsedDashManifest, MediaError> {
     if xml.is_empty() {
         return Err(MediaError::argument("DASH manifest", "manifest is empty"));
     }
@@ -145,6 +158,7 @@ pub(crate) fn parse_dash_manifest_with_loopback(
             "root XML element must be <MPD>",
         ));
     }
+    reject_dash_drm(&root)?;
 
     let manifest_type = root.attr("type").map(str::to_owned);
     let mpd_duration = root
@@ -157,6 +171,8 @@ pub(crate) fn parse_dash_manifest_with_loopback(
     let mut period_duration_sum: u64 = 0;
     let mut any_period_duration = false;
     let mut rep_ordinal: usize = 0;
+    let mut requires_ytdlp_format_alignment = false;
+    let mut seen_playable_ids = HashSet::new();
 
     for period in root.children_named("Period") {
         let period_id = period.attr("id").map(str::to_owned);
@@ -197,10 +213,8 @@ pub(crate) fn parse_dash_manifest_with_loopback(
 
             for rep in adaptation.children_named("Representation") {
                 rep_ordinal += 1;
-                let id = rep
-                    .attr("id")
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
+                let raw_id = rep.attr("id").map(str::trim).filter(|id| !id.is_empty());
+                let id = raw_id
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("dash-{rep_ordinal}"));
                 let rep_base =
@@ -242,7 +256,7 @@ pub(crate) fn parse_dash_manifest_with_loopback(
                     .and_then(parse_frame_rate)
                     .or(adaptation_fps);
 
-                representations.push(DashRepresentation {
+                let representation = DashRepresentation {
                     id,
                     period_id: period_id.clone(),
                     adaptation_set_id: adaptation_id.clone(),
@@ -257,18 +271,28 @@ pub(crate) fn parse_dash_manifest_with_loopback(
                     base_url: Some(effective_rep_base.as_str().to_owned()),
                     segment_template: merged_template,
                     segment_list: effective_list,
-                });
+                };
+                if !matches!(classify_representation(&representation), RepKind::Subtitle) {
+                    let aligned = raw_id.is_some_and(is_ytdlp_aligned_dash_id);
+                    if !aligned || !seen_playable_ids.insert(representation.id.clone()) {
+                        requires_ytdlp_format_alignment = true;
+                    }
+                }
+                representations.push(representation);
             }
         }
     }
 
     let duration_seconds = mpd_duration.or(any_period_duration.then_some(period_duration_sum));
 
-    Ok(DashManifest {
-        manifest_type,
-        duration_seconds,
-        base_url: Some(effective_mpd_base.as_str().to_owned()),
-        representations,
+    Ok(ParsedDashManifest {
+        manifest: DashManifest {
+            manifest_type,
+            duration_seconds,
+            base_url: Some(effective_mpd_base.as_str().to_owned()),
+            representations,
+        },
+        requires_ytdlp_format_alignment,
     })
 }
 
@@ -469,8 +493,14 @@ pub(crate) async fn probe_dash_url_with_loopback(
         body.extend_from_slice(&chunk);
     }
 
-    let manifest = parse_dash_manifest_with_loopback(&body, &final_url, allow_loopback)?;
-    Ok(dash_manifest_to_probe(&manifest, url))
+    let parsed = parse_dash_manifest_internal(&body, &final_url, allow_loopback)?;
+    if parsed.requires_ytdlp_format_alignment {
+        return Err(MediaError::argument(
+            "DASH format IDs",
+            "representation IDs require yt-dlp probe alignment",
+        ));
+    }
+    Ok(dash_manifest_to_probe(&parsed.manifest, url))
 }
 
 #[derive(Debug)]
@@ -564,6 +594,91 @@ fn validate_dash_url(raw: &str, allow_loopback: bool) -> Result<Url, MediaError>
         _ => {}
     }
     Ok(url)
+}
+
+fn reject_dash_drm(element: &XmlElement) -> Result<(), MediaError> {
+    if element.name.eq_ignore_ascii_case("AdaptationSet") && is_trickplay_adaptation_set(element) {
+        return Ok(());
+    }
+    if element.name.eq_ignore_ascii_case("ContentProtection") && is_drm_content_protection(element)
+    {
+        let scheme = element
+            .attr_ignore_ascii_case("schemeIdUri")
+            .unwrap_or("unknown");
+        return Err(MediaError::drm_protected(&format!(
+            "DASH ContentProtection scheme={scheme}"
+        )));
+    }
+    for child in &element.children {
+        reject_dash_drm(child)?;
+    }
+    Ok(())
+}
+
+fn is_drm_content_protection(el: &XmlElement) -> bool {
+    let scheme = el
+        .attr_ignore_ascii_case("schemeIdUri")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let value = el
+        .attr_ignore_ascii_case("value")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let has_kid = el.attr_ignore_ascii_case("default_KID").is_some();
+    let has_drm_child = el.children.iter().any(|child| {
+        child.name.eq_ignore_ascii_case("pssh")
+            || child.name.eq_ignore_ascii_case("pro")
+            || child.name.eq_ignore_ascii_case("laurl")
+    });
+
+    let explicit_clear_value = matches!(value.as_str(), "none" | "clear" | "unencrypted");
+    if explicit_clear_value && !has_kid && !has_drm_child && !scheme.starts_with("urn:uuid:") {
+        return false;
+    }
+
+    const KNOWN_DRM_MARKERS: &[&str] = &[
+        "urn:mpeg:dash:mp4protection:2011",
+        "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", // Widevine
+        "9a04f079-9840-4286-ab92-e65be0885f95", // PlayReady
+        "94ce86fb-07ff-4f43-adb8-93d2fa968ca2", // FairPlay
+        "29701fe4-3cc7-4a34-8c5b-ae90c7439a47", // FairPlay variant
+        "e2719d58-a985-b3c9-781a-b030af78d30e", // ClearKey
+        "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b", // Common PSSH / ClearKey
+        "5e629af5-38da-4063-8977-97ffbd9902d4", // Marlin
+        "f239e769-efa3-4850-9c16-a903c6932efb", // Adobe Primetime
+        "urn:uuid:",
+        "widevine",
+        "playready",
+        "fairplay",
+        "clearkey",
+        "marlin",
+        "primetime",
+        "mp4protection",
+        "ca_descriptor",
+        "casystemid",
+        "urn:mpeg:dash:sea:2012",
+        "drm",
+        "encryption",
+        "protection",
+    ];
+    if has_kid
+        || has_drm_child
+        || KNOWN_DRM_MARKERS
+            .iter()
+            .any(|marker| scheme.contains(marker))
+    {
+        return true;
+    }
+
+    let has_encrypted_value = matches!(
+        value.as_str(),
+        "cenc" | "cbcs" | "cbc1" | "cens" | "aes" | "aes-128" | "sample-aes" | "drm"
+    );
+    has_encrypted_value || !scheme.is_empty()
+}
+
+fn is_ytdlp_aligned_dash_id(raw: &str) -> bool {
+    !raw.is_empty() && !raw.contains(['+', '/', ':']) && validate_format_id(raw).is_ok()
 }
 
 fn is_trickplay_adaptation_set(adaptation: &XmlElement) -> bool {
@@ -1018,6 +1133,13 @@ struct XmlElement {
 impl XmlElement {
     fn attr(&self, key: &str) -> Option<&str> {
         self.attrs.get(key).map(String::as_str)
+    }
+
+    fn attr_ignore_ascii_case(&self, key: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
     }
 
     fn child_named<'a>(&'a self, local_name: &str) -> Option<&'a XmlElement> {
@@ -1506,5 +1628,126 @@ mod tests {
             parse_dash_manifest(mpd.as_bytes(), "https://cdn.example.com/video.mpd").unwrap();
         assert_eq!(manifest.representations.len(), 1);
         assert_eq!(manifest.representations[0].id, "main-1080");
+    }
+
+    #[test]
+    fn rejects_dash_content_protection_drm_schemes() {
+        let source = "https://cdn.example.com/protected/dash.mpd";
+        let cases = [
+            (
+                "cenc",
+                r#"<ContentProtection value="cenc" schemeIdUri="urn:mpeg:dash:mp4protection:2011" cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff" />"#,
+            ),
+            (
+                "widevine",
+                r#"<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"><cenc:pssh>AAAA</cenc:pssh></ContentProtection>"#,
+            ),
+            (
+                "playready",
+                r#"<ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95" />"#,
+            ),
+            (
+                "fairplay",
+                r#"<ContentProtection schemeIdUri="urn:uuid:94ce86fb-07ff-4f43-adb8-93d2fa968ca2" />"#,
+            ),
+            (
+                "clearkey",
+                r#"<ContentProtection schemeIdUri="urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e" />"#,
+            ),
+            (
+                "marlin",
+                r#"<ContentProtection schemeIdUri="urn:uuid:5e629af5-38da-4063-8977-97ffbd9902d4" />"#,
+            ),
+        ];
+
+        for (label, cp_tag) in cases {
+            let mpd = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT30S">
+  <Period id="0">
+    <AdaptationSet mimeType="video/mp4">
+      {cp_tag}
+      <Representation id="v1080" codecs="avc1.640028" width="1920" height="1080" bandwidth="5000000" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+            );
+            let err = parse_dash_manifest(mpd.as_bytes(), source).unwrap_err();
+            assert!(
+                matches!(err, MediaError::DrmProtected(ref msg) if msg == crate::DRM_PROTECTED_MESSAGE),
+                "expected DrmProtected for {label}, got {err:?}"
+            );
+        }
+
+        // Representation-level DRM with missing Representation id must still return DrmProtected.
+        let rep_level_drm = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT30S">
+  <Period id="0">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation codecs="avc1.640028" width="1920" height="1080" bandwidth="5000000">
+        <ContentProtection schemeIdUri="urn:uuid:EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let err = parse_dash_manifest(rep_level_drm.as_bytes(), source).unwrap_err();
+        assert!(matches!(err, MediaError::DrmProtected(_)));
+    }
+
+    #[tokio::test]
+    async fn dash_native_probe_defers_to_ytdlp_on_missing_or_punctuated_or_duplicate_ids() {
+        async fn serve_and_probe(body: &'static str) -> Result<MediaProbeResult, MediaError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let url = format!("http://{addr}/stream.mpd");
+            let result = probe_dash_url_with_loopback(&url, &ProbeOptions::default(), true).await;
+            server.await.unwrap();
+            result
+        }
+
+        let missing_id = r#"<?xml version="1.0"?>
+<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+  <Representation codecs="avc1.64001f" width="1280" height="720" bandwidth="2000000" />
+</AdaptationSet></Period></MPD>"#;
+        assert!(matches!(
+            serve_and_probe(missing_id).await,
+            Err(MediaError::InvalidArgument { .. })
+        ));
+
+        for punctuated in [
+            r#"<?xml version="1.0"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v+720" width="1280" height="720" bandwidth="2000000" /></AdaptationSet></Period></MPD>"#,
+            r#"<?xml version="1.0"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v/720" width="1280" height="720" bandwidth="2000000" /></AdaptationSet></Period></MPD>"#,
+            r#"<?xml version="1.0"?><MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v:720" width="1280" height="720" bandwidth="2000000" /></AdaptationSet></Period></MPD>"#,
+            r#"<?xml version="1.0"?><MPD type="static"><Period id="p1"><AdaptationSet mimeType="video/mp4"><Representation id="same" width="1280" height="720" bandwidth="2000000" /></AdaptationSet></Period><Period id="p2"><AdaptationSet mimeType="video/mp4"><Representation id="same" width="1920" height="1080" bandwidth="4000000" /></AdaptationSet></Period></MPD>"#,
+        ] {
+            assert!(
+                matches!(
+                    serve_and_probe(punctuated).await,
+                    Err(MediaError::InvalidArgument { .. })
+                ),
+                "expected fallback argument error for manifest: {punctuated}"
+            );
+        }
+
+        // Subtitle missing id must not block native probe when playable representations have clean IDs.
+        let subtitle_without_id = r#"<?xml version="1.0"?>
+<MPD type="static"><Period>
+  <AdaptationSet mimeType="video/mp4"><Representation id="v720" width="1280" height="720" bandwidth="2000000" /></AdaptationSet>
+  <AdaptationSet contentType="text" mimeType="text/vtt" lang="en"><Representation bandwidth="1000" /></AdaptationSet>
+</Period></MPD>"#;
+        let ok = serve_and_probe(subtitle_without_id).await.unwrap();
+        assert_eq!(ok.formats.len(), 1);
+        assert_eq!(ok.formats[0].format_id, "v720");
     }
 }

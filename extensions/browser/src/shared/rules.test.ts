@@ -442,7 +442,16 @@ describe("adaptive pill format selection and TTL cache eviction", () => {
     expect(selectPillFormatId({
       ...baseProbe,
       formats: [baseProbe.formats[0]],
-    }, 1080)).toBeUndefined();
+    }, 1080)).toBe("313");
+    const aboveCapProbe: MediaProbeResult = {
+      ...baseProbe,
+      formats: [
+        baseProbe.formats[0],
+        { format_id: "271", label: "1440p VP9", container: "webm", video_codec: "vp9", audio_codec: null, height: 1440, fps: 30, filesize_bytes: 2500, is_audio_only: false, has_video: true, has_audio: false },
+        baseProbe.formats[3],
+      ],
+    };
+    expect(selectPillFormatId(aboveCapProbe, 1080)).toBe("271+bestaudio");
     const muxedPlusVideoOnlyProbe: MediaProbeResult = {
       ...baseProbe,
       formats: [

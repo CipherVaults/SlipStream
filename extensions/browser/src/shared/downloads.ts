@@ -69,7 +69,7 @@ export const defaults: InterceptionSettings = {
     "jar", "war", "whl", "nupkg", "vsix", "crx", "xpi",
     "rom", "nsp", "xci", "chd", "cia", "wbfs", "pak", "vpk",
     "gguf", "safetensors", "onnx",
-    "m3u8", "srt", "vtt", "meta4", "metalink",
+    "m3u8", "mpd", "srt", "vtt", "meta4", "metalink",
   ],
   minBytes: 0,
   excludedSites: [],
