@@ -225,8 +225,12 @@ pub fn export_sspart_package_with_validators(
     if snapshot.segments.is_empty() {
         return Err("Cannot export .sspart package with no downloaded partial data".into());
     }
-    let abs_part = std::path::absolute(part_path)
-        .map_err(|e| format!("Could not resolve .part file '{}': {e}", part_path.display()))?;
+    let abs_part = std::path::absolute(part_path).map_err(|e| {
+        format!(
+            "Could not resolve .part file '{}': {e}",
+            part_path.display()
+        )
+    })?;
     let clean_part = crate::paths::local_drive_path(&abs_part)
         .map_err(|e| format!("Invalid .part path '{}': {e}", part_path.display()))?;
     let part_file = crate::paths::open_local_file(&clean_part, false)
@@ -928,7 +932,10 @@ mod tests {
         let exported =
             export_sspart_package(&snap, &part_src, &pkg_path, Some(expected_digest.clone()))
                 .unwrap();
-        assert_eq!(exported.expected_sha256.as_deref(), Some(expected_digest.as_str()));
+        assert_eq!(
+            exported.expected_sha256.as_deref(),
+            Some(expected_digest.as_str())
+        );
 
         let restore_dir = dir.path().join("restored");
         fs::create_dir_all(&restore_dir).unwrap();

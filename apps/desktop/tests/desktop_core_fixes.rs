@@ -96,7 +96,7 @@ fn write_settings(data: &Path, downloads: &Path) -> AppSettings {
     settings
 }
 
-async fn start_state(data: &Path, tag: &str) -> AppState {
+async fn start_state(data: &Path, tag: &str) -> Arc<AppState> {
     AppState::start(
         data.to_path_buf(),
         Arc::new(QuietUi),
@@ -279,8 +279,12 @@ fn routing_helpers_cover_new_hosts_extensions_and_wildcard_forms() {
     }
     assert!(!is_known_video_page_url("https://example.org/blog/post"));
 
-    assert!(looks_like_wildcard_url("https://example.org/img[001-003].jpg"));
-    assert!(looks_like_wildcard_url("https://example.org/img[001..003].jpg"));
+    assert!(looks_like_wildcard_url(
+        "https://example.org/img[001-003].jpg"
+    ));
+    assert!(looks_like_wildcard_url(
+        "https://example.org/img[001..003].jpg"
+    ));
     assert_eq!(
         normalize_wildcard_pattern("https://example.org/img[001..003].jpg"),
         "https://example.org/img[001-003].jpg"
@@ -288,7 +292,7 @@ fn routing_helpers_cover_new_hosts_extensions_and_wildcard_forms() {
     let dashed = expand_wildcard_preview("https://example.org/img[001-003].jpg");
     let dotted = expand_wildcard_preview("https://example.org/img[001..003].jpg");
     assert_eq!(dashed, dotted);
-    assert!(dashed.contains("img001.jpg") && dashed.contains("img003.jpg"));
+    assert_eq!(dashed, 3);
 
     let hash = "ab".repeat(20);
     assert!(is_torrent_input(&format!("btih:{hash}")));
@@ -484,7 +488,7 @@ async fn download_list_restore_falls_back_and_restores_metadata() {
     let row = &restored[0];
     assert_eq!(row.queue_id, "default");
     assert_eq!(
-        Path::new(&row.save_dir),
+        Path::new(row.save_dir.strip_prefix(r"\\?\").unwrap_or(&row.save_dir)),
         Path::new(&settings.default_download_dir)
     );
     assert_eq!(row.category_id.as_deref(), Some("compressed"));

@@ -113,7 +113,11 @@ pub(crate) fn content_disposition_filename(headers: &HeaderMap) -> Option<String
                 .map(|(_, rest)| rest)
                 .unwrap_or(encoded);
             if let Some(decoded) = percent_decode_utf8(payload) {
-                let leaf = decoded.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+                let leaf = decoded
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
                 if let Ok(clean) = sanitize_filename(leaf) {
                     return Some(clean);
                 }
@@ -134,7 +138,10 @@ pub(crate) fn content_disposition_filename(headers: &HeaderMap) -> Option<String
 }
 
 pub(crate) fn has_attachment_disposition(headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) else {
+    let Some(raw) = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let head = raw.split(';').next().unwrap_or_default().trim();
@@ -142,10 +149,7 @@ pub(crate) fn has_attachment_disposition(headers: &HeaderMap) -> bool {
 }
 
 fn last_nonempty_path_segment(url: &Url) -> Option<String> {
-    let segment = url
-        .path_segments()?
-        .rev()
-        .find(|part| !part.is_empty())?;
+    let segment = url.path_segments()?.rev().find(|part| !part.is_empty())?;
     let decoded = percent_decode_utf8(segment).unwrap_or_else(|| segment.to_owned());
     sanitize_filename(decoded.trim()).ok()
 }
@@ -611,9 +615,7 @@ async fn crawl(
                             explicit_names.insert(base.to_string(), explicit);
                         }
                         result.items.push(SiteGrabItem {
-                            kind: if detected_kind == "stream"
-                                || is_stream_manifest(&base, None)
-                            {
+                            kind: if detected_kind == "stream" || is_stream_manifest(&base, None) {
                                 "stream"
                             } else {
                                 "file"
@@ -703,11 +705,8 @@ async fn crawl(
             let explicit_download_name = (base.origin() == url.origin())
                 .then_some(extracted.download_name.as_deref())
                 .flatten();
-            let filename = resolve_item_filename(
-                &url,
-                extracted.explicit_download,
-                explicit_download_name,
-            );
+            let filename =
+                resolve_item_filename(&url, extracted.explicit_download, explicit_download_name);
             let ext = filename.as_deref().and_then(file_extension);
             let stream = is_stream_manifest(&url, None) || extracted.kind == "stream";
             let video_page = !stream && is_known_video_page(&url);
@@ -1244,7 +1243,10 @@ fn links(mut html: &str) -> Vec<ExtractedLink> {
     result
 }
 
-pub(crate) fn package_result(package: folder::FilePackage, req: &SiteGrabRequest) -> SiteGrabResult {
+pub(crate) fn package_result(
+    package: folder::FilePackage,
+    req: &SiteGrabRequest,
+) -> SiteGrabResult {
     let matches = |pattern: &str, name: &str, url: &str| {
         rss::wildcard_matches(pattern, name) || rss::wildcard_matches(pattern, url)
     };
@@ -1701,7 +1703,11 @@ fn write_scoped_cookies_for_media(
         return None;
     }
     let host = target.host_str()?.trim_end_matches('.');
-    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return None;
     }
     let secure = target.scheme().eq_ignore_ascii_case("https");
@@ -2336,9 +2342,15 @@ mod tests {
             .await
             .unwrap();
         let find = |needle: &str| result.items.iter().find(|i| i.url.contains(needle));
-        assert_eq!(find("twitter.m3u8").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(
+            find("twitter.m3u8").map(|i| i.kind.as_str()),
+            Some("stream")
+        );
         assert_eq!(find("master.m3u8").map(|i| i.kind.as_str()), Some("stream"));
-        assert_eq!(find("manifest.mpd").map(|i| i.kind.as_str()), Some("stream"));
+        assert_eq!(
+            find("manifest.mpd").map(|i| i.kind.as_str()),
+            Some("stream")
+        );
         assert_eq!(find("player.m3u8").map(|i| i.kind.as_str()), Some("stream"));
         assert_eq!(find("player.mpd").map(|i| i.kind.as_str()), Some("stream"));
         assert_eq!(find("ld-clip.mp4").map(|i| i.kind.as_str()), Some("video"));
@@ -2405,15 +2417,7 @@ mod tests {
         let kinds: Vec<_> = parsed.iter().map(|l| l.item.kind.as_str()).collect();
         assert_eq!(
             kinds,
-            [
-                "stream",
-                "video",
-                "video",
-                "web page",
-                "web page",
-                "image",
-                "file"
-            ]
+            ["stream", "video", "video", "web page", "web page", "image", "file"]
         );
         assert_eq!(parsed[2].item.filename, "76979871");
     }

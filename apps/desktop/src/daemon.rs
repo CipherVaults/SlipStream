@@ -875,17 +875,20 @@ impl AppState {
             crate::stats::StatsStore::open_with_recovery(&data_dir.join("stats.sqlite"))?;
         let stats = Arc::new(stats);
         let network_change_notify = Arc::new(Notify::new());
-        let network_watcher =
-            match crate::win32::IpInterfaceChangeWatcher::start(network_change_notify.clone()) {
-                Ok(watcher) => Some(watcher),
-                Err(error) => {
-                    tracing::debug!(%error, "could not subscribe to Windows IP interface change notifications");
-                    None
-                }
-            };
+        let network_watcher = match crate::win32::IpInterfaceChangeWatcher::start(
+            network_change_notify.clone(),
+        ) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                tracing::debug!(%error, "could not subscribe to Windows IP interface change notifications");
+                None
+            }
+        };
         torrent
             .manager
-            .set_global_max_other_seeds(effective_global_max_other_seeds(&settings.torrent_seeding));
+            .set_global_max_other_seeds(effective_global_max_other_seeds(
+                &settings.torrent_seeding,
+            ));
         let state = Arc::new(Self {
             data_dir,
             vault: Mutex::new(vault),
@@ -1371,7 +1374,17 @@ impl AppState {
         let needs_replacement = torrent.needs_reconfigure(&settings) || vpn_mode_changed;
         let replaced =
             needs_replacement && (vpn_mode_changed || torrent.manager.list_snapshots().is_empty());
+        let mut newly_vpn_paused = Vec::new();
         if replaced {
+            if desired_offline {
+                for snapshot in torrent.manager.list_snapshots() {
+                    if (active(snapshot.status) || snapshot.status == TransferStatus::Queued)
+                        && torrent.manager.pause(&snapshot.id).await.is_ok()
+                    {
+                        newly_vpn_paused.push(snapshot.id);
+                    }
+                }
+            }
             self.replace_torrent_session(
                 &mut torrent,
                 &settings,
@@ -1385,7 +1398,9 @@ impl AppState {
         }
         torrent
             .manager
-            .set_global_max_other_seeds(effective_global_max_other_seeds(&settings.torrent_seeding));
+            .set_global_max_other_seeds(effective_global_max_other_seeds(
+                &settings.torrent_seeding,
+            ));
         torrent
             .manager
             .set_excluded_file_patterns(ExcludedFilePatterns::new(
@@ -1435,8 +1450,17 @@ impl AppState {
                     .map_err(|rollback| {
                         format!("{error}. Could not restore torrent session: {rollback}")
                     })?;
+                for id in newly_vpn_paused {
+                    let _ = torrent.manager.resume(&id).await;
+                }
             }
             return Err(error);
+        }
+        if !newly_vpn_paused.is_empty() {
+            self.vpn_paused_torrents
+                .lock()
+                .unwrap()
+                .extend(newly_vpn_paused);
         }
         if let Some((_, _, next_rss_client)) = proxy_change {
             *self.rss_client.write().unwrap() = next_rss_client;
@@ -1491,8 +1515,7 @@ impl AppState {
     }
 
     async fn refresh_torrent_session(&self, settings: &AppSettings) -> Result<()> {
-        let (_, bind_ip, offline_mode) =
-            resolve_vpn_network_state(&settings.torrent_network).await;
+        let (_, bind_ip, offline_mode) = resolve_vpn_network_state(&settings.torrent_network).await;
         let mut replaced = false;
         {
             let mut torrent = self.torrent.write().await;
@@ -1501,6 +1524,15 @@ impl AppState {
             if (torrent.needs_reconfigure(settings) || vpn_mode_changed)
                 && (vpn_mode_changed || torrent.manager.list_snapshots().is_empty())
             {
+                if offline_mode {
+                    for snapshot in torrent.manager.list_snapshots() {
+                        if (active(snapshot.status) || snapshot.status == TransferStatus::Queued)
+                            && torrent.manager.pause(&snapshot.id).await.is_ok()
+                        {
+                            self.vpn_paused_torrents.lock().unwrap().insert(snapshot.id);
+                        }
+                    }
+                }
                 self.replace_torrent_session(&mut torrent, settings, false, bind_ip, offline_mode)
                     .await?;
                 replaced = true;
@@ -1938,10 +1970,7 @@ impl AppState {
                 if (active(snapshot.status) || snapshot.status == TransferStatus::Queued)
                     && current_manager.pause(&snapshot.id).await.is_ok()
                 {
-                    self.vpn_paused_torrents
-                        .lock()
-                        .unwrap()
-                        .insert(snapshot.id);
+                    self.vpn_paused_torrents.lock().unwrap().insert(snapshot.id);
                 }
             }
         }
@@ -1950,10 +1979,17 @@ impl AppState {
         let mut session_switched = false;
         {
             let mut torrent = self.torrent.write().await;
-            if torrent.config.offline_mode != vpn_blocked || torrent.config.bind_ip != desired_bind_ip
+            if torrent.config.offline_mode != vpn_blocked
+                || torrent.config.bind_ip != desired_bind_ip
             {
                 match self
-                    .replace_torrent_session(&mut torrent, &settings, false, desired_bind_ip, vpn_blocked)
+                    .replace_torrent_session(
+                        &mut torrent,
+                        &settings,
+                        false,
+                        desired_bind_ip,
+                        vpn_blocked,
+                    )
                     .await
                 {
                     Ok(()) => session_switched = true,
@@ -2034,7 +2070,10 @@ impl AppState {
                 if (active(snapshot.status)
                     || (snapshot.status == TransferStatus::Queued
                         && snapshot.kind != TransferKind::Media))
-                    && self.pause_transfer_inner_with_reason(id, true).await.is_ok()
+                    && self
+                        .pause_transfer_inner_with_reason(id, true)
+                        .await
+                        .is_ok()
                 {
                     let owner = if vpn_pause {
                         &self.vpn_paused_torrents
@@ -2514,7 +2553,9 @@ impl AppState {
             let mut current = initial_url;
             for _hop in 0..=5 {
                 let send_probe = |method: reqwest::Method, range_zero: bool, target: &Url| {
-                    let mut req = client.request(method, target.clone()).timeout(probe_timeout);
+                    let mut req = client
+                        .request(method, target.clone())
+                        .timeout(probe_timeout);
                     if range_zero {
                         req = req.header(reqwest::header::RANGE, "bytes=0-0");
                     }
@@ -2814,7 +2855,8 @@ impl AppState {
                     let media_candidate = crate::grabber::is_stream_manifest(&parsed_url, None)
                         || crate::view_model::is_known_video_page(&parsed_url)
                         || is_pure_playlist_url(&parsed_url);
-                    if media_candidate && !self.should_route_as_direct_http(&url, &empty_headers).await
+                    if media_candidate
+                        && !self.should_route_as_direct_http(&url, &empty_headers).await
                     {
                         self.add_media_download(AddMediaDownloadRequest {
                             url,
@@ -5169,8 +5211,8 @@ impl AppState {
                         .map(category_id)
                         .filter(|cid| settings.categories.iter().any(|c| c.id == *cid));
                     let clean_tags = sanitize_transfer_tags(entry.tags);
-                    let store_queue =
-                        (entry.kind != TransferKind::Http && queue_id != "default").then_some(queue_id);
+                    let store_queue = (entry.kind != TransferKind::Http && queue_id != "default")
+                        .then_some(queue_id);
                     if valid_category.is_some()
                         || !clean_tags.is_empty()
                         || description.is_some()
@@ -5240,9 +5282,7 @@ impl AppState {
         })
         .await
         .map_err(message)??;
-        let network_imported = sections
-            .iter()
-            .any(|section| *section == crate::transfer_backup::SettingsSection::Network);
+        let network_imported = sections.contains(&crate::transfer_backup::SettingsSection::Network);
         self.sanitize_imported_settings(&current, &mut merged, network_imported)?;
         self.save_settings_locked(merged).await?;
         self.ui.emit_settings_changed();
@@ -7105,15 +7145,17 @@ async fn watch_folder_events(
                     .filter(|qid| !qid.is_empty() && settings.queues.iter().any(|q| q.id == *qid))
                     .map(str::to_owned);
                 if category_id.is_some() || queue_id.is_some() {
-                    let _ = state
-                        .update_transfer_meta(std::slice::from_ref(&added.torrent_id), |meta| {
+                    let _ = state.update_transfer_meta(
+                        std::slice::from_ref(&added.torrent_id),
+                        |meta| {
                             if let Some(cid) = &category_id {
                                 meta.category_id = Some(cid.clone());
                             }
                             if let Some(qid) = &queue_id {
                                 meta.queue_id = Some(qid.clone());
                             }
-                        });
+                        },
+                    );
                 }
                 state
                     .torrent_completions

@@ -664,8 +664,9 @@ pub(crate) fn extract_archive_after_open(
             .file_name()
             .ok_or("archive path has no filename")?,
     );
-    let file = open_archive_with_sharing_retry(&archive_path, settings.delete_archive_after_extract)
-        .map_err(|error| error.to_string())?;
+    let file =
+        open_archive_with_sharing_retry(&archive_path, settings.delete_archive_after_extract)
+            .map_err(|error| error.to_string())?;
     verify_handle_path(&file, &clean_archive).map_err(|error| error.to_string())?;
     let source = verify_single_link(&file, None).map_err(|error| error.to_string())?;
     after_open();
@@ -1067,7 +1068,9 @@ mod tests {
     #[test]
     fn recognizes_unsupported_ads_errors_for_fat32_and_exfat() {
         for code in [1, 50, 87, 123] {
-            assert!(is_unsupported_ads_error(&io::Error::from_raw_os_error(code)));
+            assert!(is_unsupported_ads_error(&io::Error::from_raw_os_error(
+                code
+            )));
         }
         assert!(is_unsupported_ads_error(&io::Error::new(
             io::ErrorKind::Unsupported,

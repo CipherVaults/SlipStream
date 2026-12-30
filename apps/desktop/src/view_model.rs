@@ -649,9 +649,7 @@ pub fn is_known_video_page(url: &Url) -> bool {
 
     // Wikimedia Commons file description pages often end in .webm/.mp4/.ogg but are HTML pages.
     if host == "commons.wikimedia.org" {
-        return segments.len() >= 2
-            && segments[0] == "wiki"
-            && segments[1].starts_with("file:");
+        return segments.len() >= 2 && segments[0] == "wiki" && segments[1].starts_with("file:");
     }
 
     if has_direct_file_extension(&lower_path) {
@@ -695,7 +693,11 @@ pub fn is_known_video_page(url: &Url) -> bool {
     if host == "reddit.com"
         || matches!(
             host.as_str(),
-            "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "m.reddit.com" | "np.reddit.com"
+            "www.reddit.com"
+                | "old.reddit.com"
+                | "new.reddit.com"
+                | "m.reddit.com"
+                | "np.reddit.com"
         )
     {
         return (segments.first().copied() == Some("r")
@@ -705,7 +707,8 @@ pub fn is_known_video_page(url: &Url) -> bool {
                 && segments.len() >= 2);
     }
     if host == "archive.org" || host == "www.archive.org" {
-        return matches!(segments.first().copied(), Some("details" | "embed")) && segments.len() >= 2;
+        return matches!(segments.first().copied(), Some("details" | "embed"))
+            && segments.len() >= 2;
     }
     if matches!(
         host.as_str(),

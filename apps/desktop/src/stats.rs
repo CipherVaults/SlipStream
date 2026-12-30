@@ -69,6 +69,13 @@ impl StatsStore {
     }
 
     fn try_open(path: &Path) -> Result<Self, String> {
+        if let Ok(mut file) = std::fs::File::open(path) {
+            let mut header = [0u8; 16];
+            let read = std::io::Read::read(&mut file, &mut header).unwrap_or(0);
+            if read > 0 && &header[..read] != b"SQLite format 3\0" {
+                return Err("stats database header is corrupt".into());
+            }
+        }
         let conn =
             Connection::open(path).map_err(|e| format!("failed to open stats database: {e}"))?;
         Self::init(conn)
@@ -367,7 +374,10 @@ mod tests {
         let reset = store.get_statistics().unwrap();
         assert_eq!(reset, StatisticsSummary::default());
         store.record_peak_speed(12_000_000).unwrap();
-        assert_eq!(store.get_statistics().unwrap().peak_download_bps, 12_000_000);
+        assert_eq!(
+            store.get_statistics().unwrap().peak_download_bps,
+            12_000_000
+        );
     }
 
     #[test]
@@ -390,11 +400,15 @@ mod tests {
             .filter(|name| name.contains(".corrupt."))
             .collect();
         assert!(
-            quarantined.iter().any(|name| name.starts_with("stats.sqlite.corrupt.")),
+            quarantined
+                .iter()
+                .any(|name| name.starts_with("stats.sqlite.corrupt.")),
             "expected quarantined stats.sqlite in {quarantined:?}"
         );
         assert!(
-            quarantined.iter().any(|name| name.starts_with("stats.sqlite-wal.corrupt.")),
+            quarantined
+                .iter()
+                .any(|name| name.starts_with("stats.sqlite-wal.corrupt.")),
             "expected quarantined stats.sqlite-wal in {quarantined:?}"
         );
     }

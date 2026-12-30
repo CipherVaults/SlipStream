@@ -14,8 +14,8 @@ use slipstream_desktop_lib::{
     win32, AppState, DaemonOptions, UiBridge,
 };
 use slipstream_protocol::{
-    AppSettings, PostQueueAction, SettingsBackupBundle, ThemeMode, TransferKind, TransferSnapshot,
-    TransferStatus, UI_SEGMENT_COUNT,
+    AppSettings, PostQueueAction, SegmentSnapshot, SegmentState, SettingsBackupBundle, ThemeMode,
+    TransferKind, TransferSnapshot, TransferStatus, UI_SEGMENT_COUNT,
 };
 use std::fs;
 use std::path::Path;
@@ -76,7 +76,14 @@ fn sample_snapshot(save_dir: &Path, filename: &str, status: TransferStatus) -> T
         format_tags: vec![],
         ui_segments: [0.0; UI_SEGMENT_COUNT],
         media_phase: None,
-        segments: vec![],
+        segments: vec![SegmentSnapshot {
+            index: 0,
+            start_byte: 0,
+            end_byte: 4096,
+            downloaded_bytes: 2048,
+            speed_bps: 0,
+            state: SegmentState::Paused,
+        }],
         sha256_verified: None,
         output_superseded: false,
         resumable: true,
@@ -427,6 +434,14 @@ async fn sspart_export_import_resumes_from_partial_offset_without_redownloading_
     snap.source_url = format!("http://{addr}/resume_me.bin");
     snap.total_bytes = Some(total_len);
     snap.downloaded_bytes = prefix_len;
+    snap.segments = vec![SegmentSnapshot {
+        index: 0,
+        start_byte: 0,
+        end_byte: total_len,
+        downloaded_bytes: prefix_len,
+        speed_bps: 0,
+        state: SegmentState::Paused,
+    }];
     let sspart_path = dir.path().join("resume_me.sspart");
     slipstream_desktop_lib::transfer_backup::export_sspart_package_with_validators(
         &snap,

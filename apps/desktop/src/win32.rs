@@ -127,7 +127,9 @@ fn match_adapter_ip(adapters: &[ActiveNetworkAdapter], pattern: &str) -> Option<
         let exact = adapter.friendly_name.eq_ignore_ascii_case(target)
             || adapter.description.eq_ignore_ascii_case(target)
             || adapter.adapter_name.eq_ignore_ascii_case(target);
-        exact.then(|| preferred_unicast_ip(&adapter.unicast_ips)).flatten()
+        exact
+            .then(|| preferred_unicast_ip(&adapter.unicast_ips))
+            .flatten()
     })
 }
 
@@ -135,8 +137,7 @@ fn active_network_adapters() -> Vec<ActiveNetworkAdapter> {
     const MAX_BYTES: usize = 4 * 1024 * 1024;
     const MAX_ADAPTERS: usize = 4096;
     const MAX_UNICAST_PER_ADAPTER: usize = 256;
-    const FLAGS: u32 =
-        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    const FLAGS: u32 = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     type Adapter = IP_ADAPTER_ADDRESSES_LH;
     type Unicast = IP_ADAPTER_UNICAST_ADDRESS_LH;
     const _: () = assert!(align_of::<u64>() >= align_of::<Adapter>());
@@ -205,7 +206,8 @@ fn active_network_adapters() -> Vec<ActiveNetworkAdapter> {
                     }
                     let unicast = unsafe { &*unicast_ptr };
                     let sockaddr = unicast.Address.lpSockaddr;
-                    let sockaddr_len = usize::try_from(unicast.Address.iSockaddrLength).unwrap_or(0);
+                    let sockaddr_len =
+                        usize::try_from(unicast.Address.iSockaddrLength).unwrap_or(0);
                     if !sockaddr.is_null()
                         && sockaddr_len >= size_of::<u16>()
                         && contains(sockaddr.addr(), sockaddr_len)
@@ -297,13 +299,7 @@ impl IpInterfaceChangeWatcher {
         let ctx = Box::into_raw(Box::new(notify));
         let mut handle: HANDLE = null_mut();
         let status = unsafe {
-            NotifyIpInterfaceChange(
-                AF_UNSPEC,
-                Some(callback),
-                ctx.cast(),
-                0,
-                &mut handle,
-            )
+            NotifyIpInterfaceChange(AF_UNSPEC, Some(callback), ctx.cast(), 0, &mut handle)
         };
         if status != ERROR_SUCCESS || handle.is_null() {
             unsafe { drop(Box::from_raw(ctx)) };

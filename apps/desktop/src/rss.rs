@@ -706,7 +706,8 @@ pub fn feed_http_client_with_proxy(
     proxy: Option<&slipstream_engine::EngineProxyConfig>,
     allow_loopback: bool,
 ) -> Result<FeedHttpClient, String> {
-    let uses_proxy = proxy.is_some_and(|config| !matches!(config, slipstream_engine::EngineProxyConfig::Direct));
+    let uses_proxy =
+        proxy.is_some_and(|config| !matches!(config, slipstream_engine::EngineProxyConfig::Direct));
     if uses_proxy {
         let client = slipstream_engine::listing_client_with_proxy(proxy, allow_loopback)
             .map_err(|error| error.to_string())?;
