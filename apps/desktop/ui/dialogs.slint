@@ -3902,7 +3902,7 @@ export component StatisticsOverlay inherits Rectangle {
                                 PillBadge {
                                     y: (parent.height - self.height) / 2;
                                     text: row.reliability-text;
-                                    tone: 2;
+                                    tone: row.failed-text == "0" ? 2 : 3;
                                 }
                             }
                         }
