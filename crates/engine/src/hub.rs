@@ -3,7 +3,8 @@ use crate::folder::{
     decoded_component, read_listing, safe_relative_path, FilePackage, ListedFile, MAX_FILES,
     MAX_FOLDERS,
 };
-use crate::http::listing_client;
+use crate::http::listing_client_with_proxy;
+use crate::proxy::EngineProxyConfig;
 use crate::sites::form::tags;
 use futures_util::{stream, StreamExt};
 use reqwest::{
@@ -157,9 +158,17 @@ fn next_link(response: &Response, scope: &Url) -> Result<Option<Url>, String> {
 }
 
 pub async fn resolve(raw: &str, hf_token: Option<&str>) -> Result<Option<FilePackage>, String> {
+    resolve_with_proxy(raw, hf_token, None).await
+}
+
+pub async fn resolve_with_proxy(
+    raw: &str,
+    hf_token: Option<&str>,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<Option<FilePackage>, String> {
     let url = validate_http_url(raw).map_err(|err| err.to_string())?;
     let parts = path(&url);
-    let client = || listing_client(false).map_err(|err| err.to_string());
+    let client = || listing_client_with_proxy(proxy, false).map_err(|err| err.to_string());
     if provider_url(&url, HF) {
         if let Some(repo) = HfRepo::parse(&parts) {
             return hugging_face(&client()?, HF, repo, hf_token).await.map(Some);
@@ -524,7 +533,8 @@ fn drive_item<'a>(url: &Url, parts: &[&'a str]) -> Option<DriveItem<'a>> {
                 "document" => "docx",
                 "spreadsheets" => "xlsx",
                 "presentation" => "pptx",
-                _ => "pdf",
+                "drawings" => "png",
+                _ => return None,
             };
             return Some(DriveItem::Export(value, kind, format));
         }
@@ -692,10 +702,17 @@ async fn drive_folder(
                     if !name.ends_with(&format!(".{format}")) {
                         relative.push_str(&format!(".{format}"));
                     }
-                    let mut download =
-                        endpoint("https://docs.google.com", &[kind, "d", value, "export"]);
-                    download.query_pairs_mut().append_pair("format", format);
-                    download
+                    if matches!(kind, "presentation" | "drawings") {
+                        endpoint(
+                            "https://docs.google.com",
+                            &[kind, "d", value, "export", format],
+                        )
+                    } else {
+                        let mut download =
+                            endpoint("https://docs.google.com", &[kind, "d", value, "export"]);
+                        download.query_pairs_mut().append_pair("format", format);
+                        download
+                    }
                 }
             };
             if !safe_relative_path(&relative) {
@@ -723,6 +740,7 @@ async fn drive_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::listing_client;
     use crate::tests::listing_fixture;
     use serde_json::json;
 
@@ -919,5 +937,49 @@ mod tests {
         assert_eq!(resolved.files[0].sha256.as_deref(), Some(HASH));
         assert!(resolved.files[1..].iter().all(|file| file.sha256.is_none()));
         assert_eq!(requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn drive_folder_exports_google_drawings_as_png_matching_gdrive_resolver() {
+        let (url, _requests, _server) = listing_fixture(|path| {
+            let body = match path {
+                "/embeddedfolderview?id=drawroot" => {
+                    r#"<title>Diagrams - Google Drive</title>
+                    <a href="https://docs.google.com/drawings/d/draw01/edit">Architecture</a>
+                    <a href="https://docs.google.com/presentation/d/deck01/edit">Slides</a>"#
+                }
+                _ => panic!("unexpected request {path}"),
+            };
+            ("200 OK", vec![], body.into())
+        })
+        .await;
+        let client = listing_client(true).unwrap();
+        let resolved = drive_folder(&client, &url, "drawroot", None).await.unwrap();
+        let files = resolved
+            .files
+            .iter()
+            .map(|file| (file.relative_path.as_str(), file.url.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            [
+                (
+                    "Architecture.png",
+                    "https://docs.google.com/drawings/d/draw01/export/png"
+                ),
+                (
+                    "Slides.pptx",
+                    "https://docs.google.com/presentation/d/deck01/export/pptx"
+                ),
+            ]
+        );
+        // Existing /export URLs must not be rewritten by gdrive::download_url.
+        for file in &resolved.files {
+            assert!(
+                crate::sites::gdrive::download_url(&Url::parse(&file.url).unwrap()).is_none(),
+                "already-exported URL should not be rewritten: {}",
+                file.url
+            );
+        }
     }
 }

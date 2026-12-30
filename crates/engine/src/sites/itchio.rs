@@ -368,19 +368,31 @@ pub fn extract_download_action(
 }
 
 fn build_upload_post_url(base: &Url, upload_id: &str, allow_loopback: bool) -> Result<Option<Url>> {
+    let Some(raw_host) = base.host_str() else {
+        return Ok(None);
+    };
+    let host = host_key(raw_host);
     let segments: Vec<&str> = base
         .path()
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect();
-    let (path, key) = match segments.as_slice() {
-        [game, "download", token] if is_safe_slug(game) && is_safe_token(token) => {
-            (format!("/{game}/file/{upload_id}"), Some(*token))
+    let (path, key) = if matches!(host.as_str(), "itch.io" | "www.itch.io") {
+        match segments.as_slice() {
+            ["game", "download", token] if is_safe_token(token) => {
+                (format!("/file/{upload_id}"), Some(*token))
+            }
+            _ => return Ok(None),
         }
-        ["game", "download", token] if is_safe_token(token) => {
-            (format!("/file/{upload_id}"), Some(*token))
+    } else if host.ends_with(".itch.io") && host.len() > ".itch.io".len() {
+        match segments.as_slice() {
+            [game, "download", token] if is_safe_slug(game) && is_safe_token(token) => {
+                (format!("/{game}/file/{upload_id}"), Some(*token))
+            }
+            _ => return Ok(None),
         }
-        _ => return Ok(None),
+    } else {
+        return Ok(None);
     };
     let mut url = base
         .join(&path)
@@ -488,12 +500,11 @@ async fn post_upload_for_direct_url(
     profile: FetchProfile,
     posts: &mut usize,
 ) -> Result<Source> {
-    if *posts >= MAX_FORM_POSTS {
-        return Err(EngineError::InvalidResponse(
-            "download form exceeded its POST retry limit",
-        ));
-    }
-    *posts += 1;
+    let exhausted = || EngineError::InvalidResponse("download form exceeded its POST retry limit");
+    let wrap_post_error = |error: EngineError| match error {
+        EngineError::Status { .. } | EngineError::Http(_) => EngineError::Form(Box::new(error)),
+        other => other,
+    };
 
     let mut post_source = page_source.follow_page(page, upload_url, http.allow_loopback)?;
     post_source.headers.insert(
@@ -503,33 +514,83 @@ async fn post_upload_for_direct_url(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .finish();
-    let mut response = http
-        .request(
-            &post_source,
-            profile,
-            RequestMethod::Form(&body),
-            None,
-            None,
-        )
-        .await?;
-    let bytes = read_bounded_body(&mut response, MAX_API_BYTES, API_READ_TIMEOUT).await?;
-    let status = response.status();
-    if status == StatusCode::GONE {
-        return Err(SiteRefusal::ItchLinkExpired.into());
-    }
-    if status == StatusCode::NOT_FOUND {
-        return Err(SiteRefusal::ItchUnavailable.into());
-    }
-    if !status.is_success() {
-        if let Err(EngineError::Site(refusal)) =
-            parse_download_json(page.url(), &bytes, http.allow_loopback)
-        {
-            return Err(refusal.into());
+
+    loop {
+        if *posts >= MAX_FORM_POSTS {
+            return Err(exhausted());
         }
-        return Err(status_error(&response));
+        if *posts > 0 {
+            tokio::time::sleep(Duration::from_millis(250 << (*posts - 1))).await;
+        }
+        *posts += 1;
+
+        let mut response = match http
+            .request(
+                &post_source,
+                profile,
+                RequestMethod::Form(&body),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.is_transient() => {
+                if *posts >= MAX_FORM_POSTS {
+                    return Err(exhausted());
+                }
+                tokio::time::sleep(error.retry_after()).await;
+                continue;
+            }
+            Err(error) => return Err(wrap_post_error(error)),
+        };
+
+        let status = response.status();
+        if status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+            )
+        {
+            let retry_after = status_error(&response).retry_after();
+            post_source =
+                post_source.follow_page(&response, &post_source.url, http.allow_loopback)?;
+            if *posts >= MAX_FORM_POSTS {
+                return Err(exhausted());
+            }
+            tokio::time::sleep(retry_after).await;
+            continue;
+        }
+
+        let bytes = match read_bounded_body(&mut response, MAX_API_BYTES, API_READ_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.is_transient() => {
+                if *posts >= MAX_FORM_POSTS {
+                    return Err(exhausted());
+                }
+                tokio::time::sleep(error.retry_after()).await;
+                continue;
+            }
+            Err(error) => return Err(wrap_post_error(error)),
+        };
+
+        if status == StatusCode::GONE {
+            return Err(SiteRefusal::ItchLinkExpired.into());
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(SiteRefusal::ItchUnavailable.into());
+        }
+        if !status.is_success() {
+            if let Err(EngineError::Site(refusal)) =
+                parse_download_json(page.url(), &bytes, http.allow_loopback)
+            {
+                return Err(refusal.into());
+            }
+            return Err(wrap_post_error(status_error(&response)));
+        }
+        let direct = parse_download_json(page.url(), &bytes, http.allow_loopback)?;
+        return page_source.for_isolated_mirror(direct.as_str(), http.allow_loopback);
     }
-    let direct = parse_download_json(page.url(), &bytes, http.allow_loopback)?;
-    page_source.for_isolated_mirror(direct.as_str(), http.allow_loopback)
 }
 
 fn is_numeric_id(value: &str) -> bool {

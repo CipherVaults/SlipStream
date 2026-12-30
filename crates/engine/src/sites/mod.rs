@@ -5,14 +5,15 @@ pub mod mediafire;
 pub mod wetransfer;
 
 use crate::http::{
-    full_metadata, is_html, request_error, status_error, ContentCoding, FetchProfile, Http,
-    Metadata, ProbeMode, RequestMethod, Source,
+    full_metadata, is_html, ranged_metadata_from_ok, request_error, status_error, ContentCoding,
+    FetchProfile, Http, Metadata, ProbeMode, RequestMethod, Source,
 };
 use crate::{EngineError, Result};
 use form::{PageAction, MAX_FORM_POSTS};
 use reqwest::{Response, StatusCode};
 use std::{io::Cursor, time::Duration};
 use tokio::io::{AsyncReadExt, BufReader};
+use url::Url;
 
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_ACTIONS: usize = 8;
@@ -49,6 +50,19 @@ pub(crate) struct ResolvedProbe {
     pub resolved: bool,
 }
 
+/// Returns `true` when `url` is handled by one of the HTTP engine's built-in
+/// file-host resolvers (Google Drive/Docs, MediaFire, WeTransfer, or itch.io).
+pub fn is_supported_file_host_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    gdrive::handles(url)
+        || mediafire::handles(url)
+        || mediafire::is_download_host(url)
+        || wetransfer::handles(url)
+        || itchio::handles(url)
+}
+
 pub(crate) fn known_site(source: &Source) -> bool {
     gdrive::handles(&source.url)
         || mediafire::handles(&source.url)
@@ -62,13 +76,13 @@ pub(crate) async fn probe(
     profile: FetchProfile,
     mode: ProbeMode,
 ) -> Result<ResolvedProbe> {
-    let mut posts = 0;
-    let result = resolve(http, seed, profile, mode, &mut posts).await;
-    if posts == 0 {
+    let mut form_posts = 0;
+    let result = resolve(http, seed, profile, mode, &mut form_posts).await;
+    if form_posts == 0 {
         return result;
     }
-    // A response or transport error after submitting a form must not restart
-    // the whole resolver with a new POST budget.
+    // A response or transport error after submitting a generic HTML form must
+    // not restart the whole resolver with a new POST budget.
     result.map_err(|error| match error {
         EngineError::Status { .. } | EngineError::Http(_) => EngineError::Form(Box::new(error)),
         other => other,
@@ -80,12 +94,13 @@ async fn resolve(
     seed: &Source,
     profile: FetchProfile,
     mode: ProbeMode,
-    posts: &mut usize,
+    form_posts: &mut usize,
 ) -> Result<ResolvedProbe> {
     let drive = gdrive::handles(&seed.url);
     let mediafire = mediafire::handles(&seed.url);
     let wetransfer = wetransfer::handles(&seed.url);
     let itchio = itchio::is_page_or_api(&seed.url);
+    let mut itch_posts = 0;
     let mapped = gdrive::download_url(&seed.url);
     let suggested_filename = mapped.as_ref().and_then(|mapped| mapped.filename.clone());
     let mut source = match mapped {
@@ -105,18 +120,24 @@ async fn resolve(
     }
     let mut metadata = None;
     let mut response = None;
+    let mut from_post = false;
     for step in 0..=MAX_PAGE_ACTIONS {
         let mut page = if let Some(response) = response.take() {
             response
-        } else if known_site(&source) {
+        } else if known_site(&source) && !gdrive::is_direct_download(&source.url) {
+            from_post = false;
             http.request(&source, profile, RequestMethod::Get, None, None)
                 .await?
         } else {
+            from_post = false;
             let mut probe = http.probe(&source, profile, mode).await?;
             if let Some(page) = probe.response.take() {
                 metadata = Some(probe);
                 page
             } else {
+                if probe.filename.is_none() {
+                    probe.filename = suggested_filename;
+                }
                 return Ok(ResolvedProbe {
                     metadata: probe,
                     source,
@@ -144,13 +165,20 @@ async fn resolve(
                 .await?;
             drop(page);
             metadata = None;
+            from_post = false;
             resolved = true;
             continue;
         }
         if itchio && itchio::is_site_host(page.url()) {
-            if let Some(next_source) =
-                itchio::resolve_response(http, &source, &mut page, html.as_deref(), profile, posts)
-                    .await?
+            if let Some(next_source) = itchio::resolve_response(
+                http,
+                &source,
+                &mut page,
+                html.as_deref(),
+                profile,
+                &mut itch_posts,
+            )
+            .await?
             {
                 if step == MAX_PAGE_ACTIONS {
                     return Err(EngineError::InvalidResponse("too many download page steps"));
@@ -158,6 +186,7 @@ async fn resolve(
                 source = next_source;
                 drop(page);
                 metadata = None;
+                from_post = false;
                 resolved = true;
                 continue;
             }
@@ -191,6 +220,15 @@ async fn resolve(
             let metadata = if let Some(mut metadata) = metadata.take() {
                 metadata.response = Some(page);
                 metadata
+            } else if !from_post && mode != ProbeMode::Full {
+                if let Some(ranged) =
+                    ranged_metadata_from_ok(&page, suggested_filename.clone(), None)?
+                {
+                    drop(page);
+                    ranged
+                } else {
+                    full_metadata(page, suggested_filename, None)?
+                }
             } else {
                 full_metadata(page, suggested_filename, None)?
             };
@@ -210,6 +248,7 @@ async fn resolve(
             PageAction::Follow { url, wait } => {
                 source = source.follow_page(&page, &url, http.allow_loopback)?;
                 drop(page);
+                from_post = false;
                 tokio::time::sleep(wait).await;
             }
             PageAction::Post { url, fields } => {
@@ -218,7 +257,8 @@ async fn resolve(
                 let body = url::form_urlencoded::Serializer::new(String::new())
                     .extend_pairs(fields)
                     .finish();
-                response = Some(post(http, &mut source, profile, &body, posts).await?);
+                response = Some(post(http, &mut source, profile, &body, form_posts).await?);
+                from_post = true;
             }
         }
     }

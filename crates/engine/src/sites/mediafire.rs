@@ -27,6 +27,12 @@ pub fn is_host(url: &Url) -> bool {
     matches!(url.host_str(), Some("mediafire.com" | "www.mediafire.com"))
 }
 
+pub(crate) fn is_download_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.ends_with(".mediafire.com") && host != "www.mediafire.com" && url.path().len() > 1
+    })
+}
+
 pub fn extract_quick_key(url: &Url) -> Option<String> {
     let segments: Vec<&str> = url
         .path()

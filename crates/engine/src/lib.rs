@@ -24,7 +24,7 @@ mod wildcard;
 pub use browserlike::HostConnectionMode;
 pub use download::{select_speed_weighted_split, SplitCandidate, SplitDecision};
 pub use hosts::{parse_retry_after, HostBackoffGate, HostLimits, LearnedHostLimit};
-pub use http::validate_redirect_target;
+pub use http::{listing_client_with_proxy, validate_redirect_target};
 pub use output::{
     available_space_after_reservations, check_disk_space_with_reservations, numbered_filename,
     storage_volume_key, DiskReservation,
@@ -33,6 +33,7 @@ pub use proxy::{system_http_proxy_for, EngineProxyConfig};
 pub use remotezip::{RemoteZipEntry, RemoteZipExtractOptions, RemoteZipPreview};
 pub use repair::ResumeMetadata;
 pub use site_rules::{site_rule_headers_for_url, EngineSiteRule, SiteRuleMatcher};
+pub use sites::is_supported_file_host_url;
 pub use slipstream_protocol::{
     AddHttpDownloadRequest, PostQueueAction, RefreshDownloadUrlRequest, SegmentSnapshot,
     SegmentState, SiteProxyMode, SiteRule, TelemetryBatch, TransferSnapshot, TransferStatus,
@@ -59,7 +60,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 use url::Url;
 use uuid::Uuid;
 
-type SiteAuthorization = dyn Fn(&Url) -> Option<reqwest::header::HeaderValue> + Send + Sync;
+pub(crate) type SiteAuthorization =
+    dyn Fn(&Url) -> Option<reqwest::header::HeaderValue> + Send + Sync;
 
 pub const DEFAULT_QUEUE: &str = "default";
 const TELEMETRY_PERIOD: Duration = Duration::from_millis(50);
@@ -302,6 +304,7 @@ struct RunControl {
 enum PauseReason {
     Manual,
     Queue,
+    Automation,
     None,
 }
 
@@ -652,6 +655,15 @@ impl DownloadEngine {
         ))
     }
 
+    /// Return the configured expected SHA-256 digest for a transfer, if any.
+    pub async fn expected_sha256(&self, id: &str) -> Option<String> {
+        let state = self.inner.lock();
+        state
+            .jobs
+            .get(id)
+            .and_then(|job| job.record.expected_sha256.clone())
+    }
+
     /// Import a partial HTTP transfer by attaching `part_path` as `.{new_id}.slipstream-part`
     /// (atomic same-volume move with copy+delete fallback) and seeding SQLite segment progress
     /// so resuming continues from `part_size_bytes` without re-downloading `0..part_size_bytes`.
@@ -665,11 +677,19 @@ impl DownloadEngine {
     ) -> Result<String> {
         request.start_paused = true;
         let mut record = self.new_http_record(request, ExtendedHttpOptions::default())?;
+        if record.total.is_some_and(|total| part_size_bytes > total) {
+            return Err(EngineError::InvalidRequest(
+                "partial file size exceeds expected total size".into(),
+            ));
+        }
         {
             let state = self.inner.lock();
             state.open()?;
             if !state.queues.contains_key(&record.queue_id) {
                 return Err(EngineError::NotFound(record.queue_id));
+            }
+            if state.jobs.contains_key(&record.id) {
+                return Ok(record.id);
             }
         }
         tokio::fs::create_dir_all(&record.save_dir).await?;
@@ -682,6 +702,44 @@ impl DownloadEngine {
         let seeded_bytes = total_opt
             .map(|total| part_size_bytes.min(total))
             .unwrap_or(part_size_bytes);
+
+        let src_len = tokio::task::spawn_blocking({
+            let src = src.clone();
+            move || output::regular_file_length(&src)
+        })
+        .await??
+        .ok_or_else(|| {
+            EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "partial file not found",
+            ))
+        })?;
+        if src_len < seeded_bytes {
+            return Err(EngineError::InvalidRequest(
+                "partial file on disk is shorter than declared partial size".into(),
+            ));
+        }
+        if total_opt.is_some_and(|total| src_len > total) {
+            return Err(EngineError::InvalidRequest(
+                "partial file on disk exceeds expected total size".into(),
+            ));
+        }
+
+        struct CleanupPartOnDrop(Option<PathBuf>);
+        impl CleanupPartOnDrop {
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+        impl Drop for CleanupPartOnDrop {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let mut cleanup = CleanupPartOnDrop((src != dst).then(|| dest_part.clone()));
 
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             if src != dst && std::fs::rename(&src, &dst).is_err() {
@@ -740,6 +798,7 @@ impl DownloadEngine {
         let mut state = self.inner.lock();
         state.open()?;
         if state.jobs.contains_key(&record.id) {
+            cleanup.disarm();
             return Ok(record.id);
         }
         state
@@ -747,6 +806,7 @@ impl DownloadEngine {
             .as_mut()
             .ok_or(EngineError::Closed)?
             .replace_segments(&record, &segments)?;
+        cleanup.disarm();
         let id = record.id.clone();
         let status = record.status;
         state.jobs.insert(
@@ -1570,6 +1630,13 @@ impl DownloadEngine {
             .await
     }
 
+    /// Pause a transfer on behalf of background automation (such as schedule
+    /// windows or bandwidth guards) without marking `manually_paused = true`.
+    pub async fn pause_transfer_for_automation(&self, id: &str) -> Result<()> {
+        self.stop_transfer_with_reason(id, TransferStatus::Paused, PauseReason::Automation)
+            .await
+    }
+
     pub async fn cancel_transfer(&self, id: &str) -> Result<()> {
         self.stop_transfer_with_reason(id, TransferStatus::Canceled, PauseReason::None)
             .await
@@ -1729,16 +1796,27 @@ impl DownloadEngine {
                 .values()
                 .map(|segment| segment.cursor.saturating_sub(segment.start))
                 .sum();
+            let part_path = job.record.paths().map(|(part, _)| part).ok();
             job.record
                 .total
-                .map(|total| total.saturating_sub(downloaded))
-                .filter(|&needed| needed > 0)
-                .map(|needed| (job.record.save_dir.clone(), needed))
+                .map(|total| (job.record.save_dir.clone(), part_path, total, downloaded))
         };
-        if let Some((save_dir, needed)) = disk_check {
-            self.inner
-                .check_disk_space_for_transfer(Some(id), &save_dir, needed)
-                .await?;
+        if let Some((save_dir, part_path, total, downloaded)) = disk_check {
+            let part_len = if let Some(path) = part_path {
+                tokio::task::spawn_blocking(move || {
+                    output::regular_file_length(&path).ok().flatten()
+                })
+                .await?
+            } else {
+                None
+            };
+            let needed =
+                output::additional_bytes_needed(total, downloaded, part_len, cfg!(windows));
+            if needed > 0 {
+                self.inner
+                    .check_disk_space_for_transfer(Some(id), &save_dir, needed)
+                    .await?;
+            }
         }
         let mut state = self.inner.lock();
         state.open()?;
@@ -1941,48 +2019,74 @@ fn scrub_record_credentials(record: &mut Record) {
     }
 }
 
+struct ReservationInput {
+    save_dir: PathBuf,
+    part_path: Option<PathBuf>,
+    total: u64,
+    downloaded: u64,
+}
+
+fn build_disk_reservations(inputs: Vec<ReservationInput>) -> Vec<output::DiskReservation> {
+    inputs
+        .into_iter()
+        .filter_map(|input| {
+            let part_len = input
+                .part_path
+                .as_deref()
+                .and_then(|path| output::regular_file_length(path).ok().flatten());
+            let remaining_bytes = output::additional_bytes_needed(
+                input.total,
+                input.downloaded,
+                part_len,
+                cfg!(windows),
+            );
+            (remaining_bytes > 0).then(|| output::DiskReservation {
+                volume_key: output::storage_volume_key(&input.save_dir),
+                remaining_bytes,
+            })
+        })
+        .collect()
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+
+    fn collect_reservation_inputs(&self, exclude_id: Option<&str>) -> Vec<ReservationInput> {
+        let state = self.lock();
+        state
+            .jobs
+            .values()
+            .filter(|job| {
+                exclude_id != Some(job.record.id.as_str())
+                    && matches!(
+                        job.record.status,
+                        TransferStatus::Queued | TransferStatus::Probing | TransferStatus::Active
+                    )
+            })
+            .filter_map(|job| {
+                let total = job.record.total?;
+                let downloaded: u64 = job
+                    .segments
+                    .values()
+                    .map(|segment| segment.cursor.saturating_sub(segment.start))
+                    .sum();
+                Some(ReservationInput {
+                    save_dir: job.record.save_dir.clone(),
+                    part_path: job.record.paths().map(|(part, _)| part).ok(),
+                    total,
+                    downloaded,
+                })
+            })
+            .collect()
     }
 
     fn collect_active_reservations(
         &self,
         exclude_id: Option<&str>,
     ) -> Vec<output::DiskReservation> {
-        let other_dirs: Vec<(PathBuf, u64)> = {
-            let state = self.lock();
-            state
-                .jobs
-                .values()
-                .filter(|job| {
-                    exclude_id != Some(job.record.id.as_str())
-                        && matches!(
-                            job.record.status,
-                            TransferStatus::Queued
-                                | TransferStatus::Probing
-                                | TransferStatus::Active
-                        )
-                })
-                .filter_map(|job| {
-                    let total = job.record.total?;
-                    let downloaded: u64 = job
-                        .segments
-                        .values()
-                        .map(|segment| segment.cursor.saturating_sub(segment.start))
-                        .sum();
-                    let remaining = total.saturating_sub(downloaded);
-                    (remaining > 0).then(|| (job.record.save_dir.clone(), remaining))
-                })
-                .collect()
-        };
-        other_dirs
-            .into_iter()
-            .map(|(dir, remaining_bytes)| output::DiskReservation {
-                volume_key: output::storage_volume_key(&dir),
-                remaining_bytes,
-            })
-            .collect()
+        build_disk_reservations(self.collect_reservation_inputs(exclude_id))
     }
 
     pub(crate) async fn check_disk_space_for_transfer(
@@ -1994,32 +2098,7 @@ impl Inner {
         if needed_bytes == 0 {
             return Ok(());
         }
-        let other_dirs: Vec<(PathBuf, u64)> = {
-            let state = self.lock();
-            state
-                .jobs
-                .values()
-                .filter(|job| {
-                    exclude_id != Some(job.record.id.as_str())
-                        && matches!(
-                            job.record.status,
-                            TransferStatus::Queued
-                                | TransferStatus::Probing
-                                | TransferStatus::Active
-                        )
-                })
-                .filter_map(|job| {
-                    let total = job.record.total?;
-                    let downloaded: u64 = job
-                        .segments
-                        .values()
-                        .map(|segment| segment.cursor.saturating_sub(segment.start))
-                        .sum();
-                    let remaining = total.saturating_sub(downloaded);
-                    (remaining > 0).then(|| (job.record.save_dir.clone(), remaining))
-                })
-                .collect()
-        };
+        let inputs = self.collect_reservation_inputs(exclude_id);
         let target_dir = save_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let free_bytes = match output::available_disk_space(&target_dir) {
@@ -2028,13 +2107,7 @@ impl Inner {
                 Err(error) => return Err(EngineError::Io(error)),
             };
             let target_volume = output::storage_volume_key(&target_dir);
-            let reservations: Vec<output::DiskReservation> = other_dirs
-                .into_iter()
-                .map(|(dir, remaining_bytes)| output::DiskReservation {
-                    volume_key: output::storage_volume_key(&dir),
-                    remaining_bytes,
-                })
-                .collect();
+            let reservations = build_disk_reservations(inputs);
             output::check_disk_space_with_reservations(
                 free_bytes,
                 &target_volume,
@@ -2262,6 +2335,10 @@ impl Inner {
                 let moved = segment.cursor.saturating_sub(segment.sample_cursor);
                 segment.sample_cursor = segment.cursor;
                 if segment.state == SegmentState::Active {
+                    segment.active_samples = segment.active_samples.saturating_add(1);
+                    if moved > 0 {
+                        segment.speed_measured = true;
+                    }
                     let rate = moved as f64 / seconds;
                     segment.speed = (segment.speed as f64 * 0.7 + rate * 0.3) as u64;
                 }

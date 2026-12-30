@@ -338,6 +338,33 @@ pub(crate) fn listing_client(allow_loopback: bool) -> reqwest::Result<Client> {
         .build()
 }
 
+/// Build an SSRF-safe HTTP client for directory listings, hub resolution, site
+/// grabbing, and RSS feeds while honoring an optional [`EngineProxyConfig`].
+pub fn listing_client_with_proxy(
+    proxy: Option<&EngineProxyConfig>,
+    allow_loopback: bool,
+) -> Result<Client> {
+    let Some(config) = proxy.filter(|config| !matches!(config, EngineProxyConfig::Direct)) else {
+        return listing_client(allow_loopback).map_err(EngineError::Http);
+    };
+    let proxies = config.proxies()?;
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .dns_resolver(Arc::new(CheckedDns {
+            allow_loopback,
+            ipv4_only: false,
+            proxy_hosts: Arc::new(proxies.hosts),
+        }))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("SlipStream")
+        .timeout(Duration::from_secs(12));
+    for rule in proxies.rules {
+        builder = builder.proxy(rule);
+    }
+    builder.build().map_err(EngineError::Http)
+}
+
 fn check_ip(ip: IpAddr, allow_loopback: bool) -> Result<()> {
     let mapped = matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
     if mapped || (is_private_or_loopback_ip(ip) && !(allow_loopback && ip.is_loopback())) {
@@ -934,17 +961,7 @@ impl Http {
             }) {
                 head_name = filename(&response);
                 let total = length(&response)?;
-                let range_hint = response
-                    .headers()
-                    .get_all("accept-ranges")
-                    .iter()
-                    .any(|value| {
-                        value.to_str().is_ok_and(|value| {
-                            value
-                                .split(',')
-                                .any(|unit| unit.trim().eq_ignore_ascii_case("bytes"))
-                        })
-                    });
+                let range_hint = accepts_bytes_range(&response);
                 if total == Some(0) || (total.is_some() && range_hint) {
                     return Ok(Metadata {
                         url: response.url().clone(),
@@ -1322,6 +1339,50 @@ fn full_length(response: &Response) -> Result<Option<u64>> {
         }
         _ => Err(status_error(response)),
     }
+}
+
+pub(crate) fn accepts_bytes_range(response: &Response) -> bool {
+    response
+        .headers()
+        .get_all("accept-ranges")
+        .iter()
+        .any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|unit| unit.trim().eq_ignore_ascii_case("bytes"))
+            })
+        })
+}
+
+pub(crate) fn ranged_metadata_from_ok(
+    response: &Response,
+    head_name: Option<String>,
+    initial_rtt: Option<u32>,
+) -> Result<Option<Metadata>> {
+    if response.status() != StatusCode::OK
+        || response.headers().contains_key(CONTENT_RANGE)
+        || is_html(response)
+        || browserlike::is_refusal(response)
+        || ensure_identity(response).is_err()
+        || !accepts_bytes_range(response)
+    {
+        return Ok(None);
+    }
+    let Some(total) = length(response)?.filter(|&total| total > 0) else {
+        return Ok(None);
+    };
+    Ok(Some(Metadata {
+        url: response.url().clone(),
+        total: Some(total),
+        ranges: true,
+        validators: Validators::from_response(response),
+        filename: filename(response).or(head_name),
+        protocol: protocol(response),
+        connect_rtt_ms: initial_rtt.or_else(|| connect_rtt_ms(response)),
+        connection: observed_connection(response),
+        response: None,
+    }))
 }
 
 pub(crate) fn full_metadata(

@@ -668,8 +668,66 @@ async fn drive_and_mediafire_resolve_on_the_local_proxy() {
             .await
             .unwrap();
         completed(&engine, &id).await;
+        assert!(
+            engine.snapshot(&id).unwrap().resumable,
+            "{name} should preserve byte-range resumability"
+        );
         dir.assert_output(name, &data).await;
     }
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|req| req.path.contains("confirm=t&uuid=x%26y") && req.range().is_some()),
+        "Google Drive confirmed download should issue ranged requests"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn google_drive_direct_redirect_without_confirmation_enables_ranges_and_resume() {
+    let data = payload(4 * CHUNK, 156);
+    let content = data.clone();
+    let server = Server::new(move |req| {
+        if req.path.contains("drive.google.com/uc?") {
+            return Reply::redirect("http://drive.usercontent.google.com/download?id=Direct123");
+        }
+        assert!(req
+            .path
+            .contains("drive.usercontent.google.com/download?id=Direct123"));
+        Reply::resource(req, &content, "\"gdrive-direct\"")
+    })
+    .await;
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new_with_proxy(
+        dir.config(),
+        EngineProxyConfig::Manual {
+            url: server.url.clone(),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let id = engine
+        .add_http_download(request(
+            "http://drive.google.com/file/d/Direct123/view".into(),
+            Some("direct-drive.bin"),
+            2,
+        ))
+        .await
+        .unwrap();
+    completed(&engine, &id).await;
+    assert!(engine.snapshot(&id).unwrap().resumable);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|req| req.path.contains("Direct123") && req.range().is_some()),
+        "direct Google Drive download should use byte ranges"
+    );
+    dir.assert_output("direct-drive.bin", &data).await;
     engine.shutdown().await.unwrap();
 }
 
@@ -693,6 +751,17 @@ fn drive_exports_and_classifies_site_refusals() {
         assert_eq!(
             export.url.as_str(),
             format!("https://docs.google.com/{kind}/d/abc_123/export{suffix}")
+        );
+    }
+    // Explicit /export URLs must not be rewritten to a different format.
+    for already_exported in [
+        "https://docs.google.com/drawings/d/abc_123/export?format=pdf",
+        "https://docs.google.com/drawings/d/abc_123/export/png",
+        "https://docs.google.com/document/d/abc_123/export?format=pdf&resourcekey=rk",
+    ] {
+        assert!(
+            gdrive::download_url(&Url::parse(already_exported).unwrap()).is_none(),
+            "explicit export URL should be preserved: {already_exported}"
         );
     }
     let open = Url::parse("https://drive.google.com/open?id=abc&resourcekey=r").unwrap();

@@ -3195,9 +3195,21 @@ fn v42_mirror_pool_health_and_sample_ranges_unit() {
     drop(lease_a);
     drop(lease_b);
 
+    pool.record_failure(0, false);
+    assert!(
+        !pool.has_other_healthy(1),
+        "primary in 500ms cooldown should not be reported healthy"
+    );
+    assert!(
+        pool.has_other_enabled(1),
+        "primary in cooldown must still be reported enabled so broken mirrors fail over"
+    );
+    pool.record_success(0);
+
     pool.record_failure(1, true);
     let snap = pool.health_snapshot();
     assert!(snap[1].disabled);
+    assert!(!pool.has_other_enabled(0));
     assert!(!pool.has_other_healthy(0));
     let lease_after = pool.acquire(None);
     assert_eq!(lease_after.index, 0);
@@ -3635,14 +3647,14 @@ fn v42_speed_weighted_tail_segment_splitting_selects_longest_eta_and_splits_prop
             cursor: 0,
             reserved_end: 0,
             end: 4 * mib,
-            speed_bps: 100 * 1024,
+            speed_bps: Some(100 * 1024),
         },
         SplitCandidate {
             index: 1,
             cursor: 0,
             reserved_end: 0,
             end: 10 * mib,
-            speed_bps: 2 * mib,
+            speed_bps: Some(2 * mib),
         },
     ];
     // Idle worker was running at 900 KiB/s -> should steal from Segment 0 (longest ETA)
@@ -3654,9 +3666,9 @@ fn v42_speed_weighted_tail_segment_splitting_selects_longest_eta_and_splits_prop
     let expected = (4 * mib * 100) / 1000;
     assert_eq!(decision.split_point, expected);
 
-    // Unmeasured donor uses average active speed as default:
-    // Segment 0: 2 MiB left, unmeasured (0) -> default = avg(2 MiB/s) = 2 MiB/s -> ETA 1s.
-    // Segment 1: 4 MiB left, unmeasured (0) -> default = 2 MiB/s -> ETA 2s (selected!).
+    // Unmeasured donor (`None`) uses average active speed as default:
+    // Segment 0: 2 MiB left, unmeasured -> default = avg(2 MiB/s) = 2 MiB/s -> ETA 1s.
+    // Segment 1: 4 MiB left, unmeasured -> default = 2 MiB/s -> ETA 2s (selected!).
     // With stealing speed unmeasured (None), splits 50/50.
     let unmeasured = vec![
         SplitCandidate {
@@ -3664,19 +3676,71 @@ fn v42_speed_weighted_tail_segment_splitting_selects_longest_eta_and_splits_prop
             cursor: 0,
             reserved_end: 0,
             end: 2 * mib,
-            speed_bps: 0,
+            speed_bps: None,
         },
         SplitCandidate {
             index: 1,
             cursor: 0,
             reserved_end: 0,
             end: 4 * mib,
-            speed_bps: 0,
+            speed_bps: None,
         },
     ];
     let decision = select_speed_weighted_split(&unmeasured, &[2 * mib], None).unwrap();
     assert_eq!(decision.donor_index, 1);
     assert_eq!(decision.split_point, 2 * mib);
+
+    // Measured stalled worker (`Some(0)`) is treated as 1 B/s (NOT average speed),
+    // beating both fast and unmeasured workers and yielding maximum clamped steal.
+    let with_stalled = vec![
+        SplitCandidate {
+            index: 0,
+            cursor: 0,
+            reserved_end: 0,
+            end: 10 * mib,
+            speed_bps: None,
+        },
+        SplitCandidate {
+            index: 1,
+            cursor: 0,
+            reserved_end: 0,
+            end: 10 * mib,
+            speed_bps: Some(2 * mib),
+        },
+        SplitCandidate {
+            index: 2,
+            cursor: 0,
+            reserved_end: 0,
+            end: mib,
+            speed_bps: Some(0),
+        },
+    ];
+    let decision = select_speed_weighted_split(&with_stalled, &[2 * mib], Some(2 * mib)).unwrap();
+    assert_eq!(decision.donor_index, 2);
+    assert_eq!(decision.split_point, 16 * 1024);
+
+    // Unsplittable donor (`reserved_end > end - WRITE_SIZE`) is skipped before donor selection,
+    // falling back to the next eligible donor instead of returning `None`.
+    let with_unsplittable = vec![
+        SplitCandidate {
+            index: 0,
+            cursor: 0,
+            reserved_end: 4 * mib - 8 * 1024,
+            end: 4 * mib,
+            speed_bps: Some(0),
+        },
+        SplitCandidate {
+            index: 1,
+            cursor: 0,
+            reserved_end: 0,
+            end: 2 * mib,
+            speed_bps: Some(2 * mib),
+        },
+    ];
+    let decision =
+        select_speed_weighted_split(&with_unsplittable, &[2 * mib], Some(2 * mib)).unwrap();
+    assert_eq!(decision.donor_index, 1);
+    assert_eq!(decision.split_point, mib);
 
     // Extreme speed ratio clamping: existing 1 B/s vs stealing 100 MiB/s must still respect
     // in-flight write reservation (`reserved_end`) and keep >= WRITE_SIZE for both halves.
@@ -3685,12 +3749,22 @@ fn v42_speed_weighted_tail_segment_splitting_selects_longest_eta_and_splits_prop
         cursor: 1024,
         reserved_end: 1024 + 16 * 1024,
         end: 1024 + mib,
-        speed_bps: 1,
+        speed_bps: Some(1),
     }];
     let decision = select_speed_weighted_split(&clamped, &[1], Some(100 * mib)).unwrap();
     assert_eq!(decision.donor_index, 3);
     assert!(decision.split_point >= 1024 + 16 * 1024);
     assert!(decision.split_point <= 1024 + mib - 16 * 1024);
+
+    // Segment::measured_speed distinguishes freshly active (None) from stalled (Some(0)).
+    let mut seg = storage::Segment::new(0, 0, Some(mib), SegmentState::Active);
+    assert_eq!(seg.measured_speed(), None);
+    seg.speed_measured = true;
+    assert_eq!(seg.measured_speed(), Some(0));
+    seg.reset_speed_tracking();
+    assert_eq!(seg.measured_speed(), None);
+    seg.active_samples = storage::Segment::STALL_MEASURED_SAMPLES;
+    assert_eq!(seg.measured_speed(), Some(0));
 }
 
 #[tokio::test]
@@ -4236,4 +4310,832 @@ async fn v42_batch_enqueue_and_queue_resume_preserve_manually_paused_transfers()
     completed(&engine, &id_b).await;
 
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p0_4_live_connections_during_mid_download_refresh_never_deadlocks() {
+    let data = payload(128 * KIB, 204);
+    let content = Arc::clone(&data);
+    let (refresh_entered_tx, mut refresh_entered_rx) = watch::channel(false);
+    let (release_refresh, hold_refresh) = watch::channel(false);
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/old" if req.method == "HEAD" => Reply::resource(req, &content, "\"refresh-lock\""),
+        "/old" if req.range().is_some_and(|range| range.start == 0) => {
+            let mut reply = Reply::resource(req, &content, "\"refresh-lock\"");
+            reply.cutoff = Some(CHUNK);
+            reply
+        }
+        "/old" => Reply::empty("403 Forbidden"),
+        "/origin" => {
+            let doc = b"<meta http-equiv=refresh content='0;url=/new'>".to_vec();
+            let len = doc.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((Arc::new(doc), 0..len));
+            if req.method == "GET" {
+                let _ = refresh_entered_tx.send(true);
+                reply.body_gate = Some(hold_refresh.clone());
+            }
+            reply
+        }
+        "/new" => Reply::resource(req, &content, "\"refresh-lock\""),
+        _ => Reply::empty("404 Not Found"),
+    })
+    .await;
+
+    // Phase 1: Adjust live connections (+ and -) while refresh holds active_source, then release.
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let mut req = request(server.url("/old"), Some("refresh-live.bin"), 1);
+    req.origin_page_url = Some(server.url("/origin"));
+    let id = engine.add_http_download(req).await.unwrap();
+
+    timeout(WAIT, refresh_entered_rx.wait_for(|entered| *entered))
+        .await
+        .expect("worker should enter mid-download refresh")
+        .unwrap();
+
+    engine.set_transfer_connections(&id, 4).unwrap();
+    sleep(Duration::from_millis(40)).await;
+    engine.set_transfer_connections(&id, 2).unwrap();
+    sleep(Duration::from_millis(40)).await;
+
+    release_refresh.send_replace(true);
+    completed(&engine, &id).await;
+    dir.assert_output("refresh-live.bin", &data).await;
+    engine.shutdown().await.unwrap();
+
+    // Phase 2: Adjust live connections while refresh is blocked, then pause_transfer & shutdown
+    // must still complete immediately without hanging!
+    let content2 = Arc::clone(&data);
+    let (entered2_tx, mut entered2_rx) = watch::channel(false);
+    let (_release2, hold2) = watch::channel(false);
+    let server2 = Server::new(move |req| match req.path.as_str() {
+        "/old" if req.method == "HEAD" => Reply::resource(req, &content2, "\"refresh-pause\""),
+        "/old" if req.range().is_some_and(|range| range.start == 0) => {
+            let mut reply = Reply::resource(req, &content2, "\"refresh-pause\"");
+            reply.cutoff = Some(CHUNK);
+            reply
+        }
+        "/old" => Reply::empty("410 Gone"),
+        "/origin" => {
+            let doc = b"<meta http-equiv=refresh content='0;url=/new'>".to_vec();
+            let len = doc.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((Arc::new(doc), 0..len));
+            if req.method == "GET" {
+                let _ = entered2_tx.send(true);
+                reply.body_gate = Some(hold2.clone());
+            }
+            reply
+        }
+        _ => Reply::empty("404 Not Found"),
+    })
+    .await;
+
+    let dir2 = TestDir::new().await;
+    let engine2 = DownloadEngine::new(dir2.config()).await.unwrap();
+    let mut req2 = request(server2.url("/old"), Some("refresh-pause.bin"), 1);
+    req2.origin_page_url = Some(server2.url("/origin"));
+    let id2 = engine2.add_http_download(req2).await.unwrap();
+
+    timeout(WAIT, entered2_rx.wait_for(|entered| *entered))
+        .await
+        .expect("worker should enter refresh before pause")
+        .unwrap();
+    engine2.set_transfer_connections(&id2, 3).unwrap();
+    sleep(Duration::from_millis(40)).await;
+    timeout(Duration::from_secs(5), engine2.pause_transfer(&id2))
+        .await
+        .expect("pause_transfer must not hang after live_connections change during refresh")
+        .unwrap();
+    assert_eq!(
+        engine2.snapshot(&id2).unwrap().status,
+        TransferStatus::Paused
+    );
+    timeout(Duration::from_secs(5), engine2.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn p0_5_windows_preallocated_part_does_not_double_count_reservations_or_resume() {
+    let data = payload(256 * KIB, 205);
+    let source = Arc::clone(&data);
+    let (release, hold) = watch::channel(false);
+    let server = Server::new(move |req| {
+        let mut reply = Reply::resource(req, &source, "\"win-prealloc\"");
+        if req.method == "GET" {
+            reply.body_gate = Some(hold.clone());
+        }
+        reply
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let id = engine
+        .add_http_download(request(
+            server.url("/prealloc.bin"),
+            Some("prealloc.bin"),
+            1,
+        ))
+        .await
+        .unwrap();
+    wait_for(&engine, &id, |s| s.status == TransferStatus::Active).await;
+
+    let part_path = dir
+        .config()
+        .default_download_dir
+        .join(format!(".{id}.slipstream-part"));
+    assert_eq!(
+        tokio::fs::metadata(&part_path).await.unwrap().len(),
+        data.len() as u64
+    );
+
+    if cfg!(windows) {
+        // Preallocated non-sparse `.slipstream-part` already deducted `total` from OS free space.
+        assert_eq!(
+            engine.reserved_bytes_on_volume(&dir.config().default_download_dir),
+            0
+        );
+    }
+
+    // An unallocated Queued sibling still reserves its full expected size.
+    engine.set_scheduling_paused(true);
+    let mut queued = request(server.url("/queued.bin"), Some("queued.bin"), 1);
+    queued.expected_size_bytes = Some(128 * KIB as u64);
+    let _queued_id = engine.add_http_download(queued).await.unwrap();
+    if cfg!(windows) {
+        assert_eq!(
+            engine.reserved_bytes_on_volume(&dir.config().default_download_dir),
+            128 * KIB as u64
+        );
+    }
+
+    engine.pause_transfer(&id).await.unwrap();
+    engine.set_scheduling_paused(false);
+    release.send_replace(true);
+    engine.resume_transfer(&id).await.unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("prealloc.bin", &data).await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p1_12_decreasing_live_connections_after_403_backdown_never_spawns_more_workers() {
+    let data = payload(4 * 1024 * KIB, 212);
+    let source = Arc::clone(&data);
+    let (release, hold) = watch::channel(false);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let rejected_403 = Arc::new(AtomicUsize::new(0));
+    let requests_after_decrease = Arc::new(AtomicUsize::new(0));
+    let decreased = Arc::new(AtomicBool::new(false));
+
+    let accepted_c = Arc::clone(&accepted);
+    let rejected_c = Arc::clone(&rejected_403);
+    let after_dec_c = Arc::clone(&requests_after_decrease);
+    let dec_flag = Arc::clone(&decreased);
+    let server = Server::new(move |req| {
+        if req.method == "HEAD" {
+            return Reply::resource(req, &source, "\"backdown-403\"");
+        }
+        if dec_flag.load(Ordering::SeqCst) {
+            after_dec_c.fetch_add(1, Ordering::SeqCst);
+            return Reply::resource(req, &source, "\"backdown-403\"");
+        }
+        let n = accepted_c.fetch_add(1, Ordering::SeqCst);
+        if n >= 2 {
+            rejected_c.fetch_add(1, Ordering::SeqCst);
+            return Reply::empty("403 Forbidden");
+        }
+        let mut reply = Reply::resource(req, &source, "\"backdown-403\"");
+        reply.body_gate = Some(hold.clone());
+        reply
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+    let id = engine
+        .add_http_download(request(server.url("/cap.bin"), Some("cap.bin"), 8))
+        .await
+        .unwrap();
+
+    // Wait until parallel workers hit 403 and retire down to <= 2 active workers.
+    wait_for(&engine, &id, |s| {
+        s.status == TransferStatus::Active
+            && rejected_403.load(Ordering::SeqCst) >= 2
+            && s.active_connections <= 2
+    })
+    .await;
+    // Confirm 403 did NOT learn a host cap (so worker_cap(_, 7) would return 7).
+    assert!(engine.learned_host_limits().is_empty());
+
+    // Clicking `- Conn` (8 -> 7) must NOT spawn additional workers!
+    decreased.store(true, Ordering::SeqCst);
+    let applied = engine.set_transfer_connections(&id, 7).unwrap();
+    assert_eq!(applied, 7);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        requests_after_decrease.load(Ordering::SeqCst),
+        0,
+        "decreasing live connections after 403 backdown must never spawn extra workers"
+    );
+    assert!(engine.snapshot(&id).unwrap().active_connections <= 2);
+
+    release.send_replace(true);
+    completed(&engine, &id).await;
+    dir.assert_output("cap.bin", &data).await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p1_14_import_partial_validates_bounds_cleans_up_on_error_and_splits_on_resume() {
+    let total_size = 4 * 1024 * KIB;
+    let data = payload(total_size, 214);
+    let partial_bytes = 512 * KIB;
+    let source = Arc::clone(&data);
+    let server = Server::new(move |req| Reply::resource(req, &source, "\"sspart-resume\"")).await;
+
+    let dir = TestDir::new().await;
+    tokio::fs::create_dir_all(&dir.config().default_download_dir)
+        .await
+        .unwrap();
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+
+    // 1. Reject part_size_bytes > total_bytes without moving source or leaving a .slipstream-part.
+    let bad_part = dir.config().default_download_dir.join("oversized.part");
+    tokio::fs::write(&bad_part, &data[..partial_bytes])
+        .await
+        .unwrap();
+    let mut bad_req = request(server.url("/file.bin"), Some("oversized.bin"), 4);
+    bad_req.expected_size_bytes = Some((partial_bytes - 1) as u64);
+    let err = engine
+        .import_partial_http_download(
+            bad_req,
+            &bad_part,
+            partial_bytes as u64,
+            Some("\"e\"".into()),
+            None,
+        )
+        .await
+        .expect_err("part_size_bytes > total_bytes must be rejected");
+    assert!(matches!(err, EngineError::InvalidRequest(_)));
+    assert!(
+        bad_part.exists(),
+        "source part should remain untouched on validation failure"
+    );
+
+    // 2. Clean up dest_part if SQLite insert fails after moving the file.
+    let db_fail_dir = TestDir::new().await;
+    tokio::fs::create_dir_all(&db_fail_dir.config().default_download_dir)
+        .await
+        .unwrap();
+    let db_fail_engine = DownloadEngine::new(db_fail_dir.config()).await.unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_fail_dir.config().db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_segment_insert BEFORE INSERT ON segments
+             BEGIN SELECT RAISE(ABORT, 'injected db failure'); END;",
+        )
+        .unwrap();
+    }
+    let doomed_part = db_fail_dir
+        .config()
+        .default_download_dir
+        .join("doomed.part");
+    tokio::fs::write(&doomed_part, &data[..partial_bytes])
+        .await
+        .unwrap();
+    let mut doomed_req = request(server.url("/file.bin"), Some("doomed.bin"), 4);
+    doomed_req.expected_size_bytes = Some(total_size as u64);
+    let db_err = db_fail_engine
+        .import_partial_http_download(
+            doomed_req,
+            &doomed_part,
+            partial_bytes as u64,
+            Some("\"sspart-resume\"".into()),
+            None,
+        )
+        .await
+        .expect_err("DB trigger should fail import");
+    assert!(matches!(db_err, EngineError::Database(_)));
+    let leftover_parts: Vec<_> = std::fs::read_dir(&db_fail_dir.config().default_download_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".slipstream-part")
+        })
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "dest_part must be cleaned up on DB insert error, found: {leftover_parts:?}"
+    );
+    db_fail_engine.shutdown().await.unwrap();
+
+    // 3. Valid 1-segment .sspart import with max_connections = 4 splits at startup on resume!
+    let good_part = dir.config().default_download_dir.join("valid.part");
+    tokio::fs::write(&good_part, &data[..partial_bytes])
+        .await
+        .unwrap();
+    let mut good_req = request(server.url("/file.bin"), Some("resumed-sspart.bin"), 4);
+    good_req.expected_size_bytes = Some(total_size as u64);
+    let id = engine
+        .import_partial_http_download(
+            good_req,
+            &good_part,
+            partial_bytes as u64,
+            Some("\"sspart-resume\"".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.snapshot(&id).unwrap().segments.len(), 1);
+
+    let mut events = engine.subscribe_events();
+    engine.resume_transfer(&id).await.unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("resumed-sspart.bin", &data).await;
+
+    let splits = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, EngineEvent::SegmentSplit { transfer_id, .. } if transfer_id == &id))
+        .count();
+    assert!(
+        splits >= 3,
+        "resuming a 1-segment .sspart with max_connections=4 should split into 4 workers at startup (got {splits} splits)"
+    );
+    let range_starts: Vec<usize> = server
+        .requests()
+        .iter()
+        .filter_map(|req| req.range().map(|range| range.start))
+        .collect();
+    assert!(
+        range_starts.iter().all(|&start| start >= partial_bytes),
+        "resumed transfer must not re-download imported bytes 0..{partial_bytes}: {range_starts:?}"
+    );
+    assert!(
+        range_starts.len() >= 4,
+        "expected >= 4 ranged requests after startup split, got: {range_starts:?}"
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p1_15_mirror_striping_isolates_primary_429_and_survives_secondary_error_during_cooldown() {
+    let data = payload(256 * KIB, 215);
+
+    // Part A: Primary returns 429 Retry-After: 5 on ranged GETs while mirror on a distinct host
+    // is healthy. Healthy mirror workers must NOT stall 5s on primary's backoff!
+    let content_a = Arc::clone(&data);
+    let primary_ranges_a = Arc::new(AtomicUsize::new(0));
+    let mirror_ranges_a = Arc::new(AtomicUsize::new(0));
+    let pr_a = Arc::clone(&primary_ranges_a);
+    let mr_a = Arc::clone(&mirror_ranges_a);
+    let proxy_a = Server::new(move |req| {
+        if req.path.contains("primary.example/file.bin") {
+            if req.method == "HEAD" {
+                return Reply::resource(req, &content_a, "\"m-429\"");
+            }
+            if req.range().is_some() {
+                pr_a.fetch_add(1, Ordering::SeqCst);
+                let mut reply = Reply::empty("429 Too Many Requests");
+                reply.headers.push(("Retry-After", "5".into()));
+                return reply;
+            }
+        }
+        if req.path.contains("mirror.example/file.bin") {
+            if req.range().is_some() {
+                mr_a.fetch_add(1, Ordering::SeqCst);
+            }
+            return Reply::resource(req, &content_a, "\"m-429\"");
+        }
+        Reply::empty("404 Not Found")
+    })
+    .await;
+
+    let dir_a = TestDir::new().await;
+    let engine_a = DownloadEngine::new_with_proxy(
+        dir_a.config(),
+        EngineProxyConfig::Manual {
+            url: proxy_a.url.clone(),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut req_a = request(
+        "http://primary.example/file.bin".into(),
+        Some("striped-429.bin"),
+        4,
+    );
+    req_a.mirror_urls = vec!["http://mirror.example/file.bin".into()];
+    let started = Instant::now();
+    let id_a = engine_a.add_http_download(req_a).await.unwrap();
+    completed(&engine_a, &id_a).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "healthy mirror stalled on primary 5s 429 Retry-After (elapsed: {elapsed:?})"
+    );
+    assert!(mirror_ranges_a.load(Ordering::SeqCst) > 0);
+    dir_a.assert_output("striped-429.bin", &data).await;
+    engine_a.shutdown().await.unwrap();
+
+    // Part B: Primary takes 1 transient 503 (entering 500ms cooldown), and during that cooldown
+    // Mirror 1 returns 404 (case 1) or 200 OK / RestartRequired (case 2). Mirror 1 must be
+    // disabled and transfer must succeed via primary without failing or wiping progress!
+    for mirror_failure_mode in ["404", "200-restart"] {
+        let content_b = Arc::clone(&data);
+        let primary_get_count = Arc::new(AtomicUsize::new(0));
+        let mirror_get_count = Arc::new(AtomicUsize::new(0));
+        let pg = Arc::clone(&primary_get_count);
+        let mg = Arc::clone(&mirror_get_count);
+        let mode = mirror_failure_mode;
+        let proxy_b = Server::new(move |req| {
+            if req.path.contains("primary.example/cool.bin") {
+                if req.method == "HEAD" {
+                    return Reply::resource(req, &content_b, "\"m-cool\"");
+                }
+                let n = pg.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Reply::empty("503 Service Unavailable");
+                }
+                return Reply::resource(req, &content_b, "\"m-cool\"");
+            }
+            if req.path.contains("mirror.example/cool.bin") {
+                if req.method == "HEAD" {
+                    return Reply::resource(req, &content_b, "\"m-cool\"");
+                }
+                mg.fetch_add(1, Ordering::SeqCst);
+                return match mode {
+                    "404" => Reply::empty("404 Not Found"),
+                    _ => {
+                        // Return 200 OK for a Range request -> GetOutcome::Restart (RestartRequired)
+                        let mut reply = Reply::empty("200 OK");
+                        reply.headers = vec![
+                            ("Content-Length", content_b.len().to_string()),
+                            ("ETag", "\"m-cool\"".into()),
+                        ];
+                        reply.content = Some((Arc::clone(&content_b), 0..content_b.len()));
+                        reply
+                    }
+                };
+            }
+            Reply::empty("404 Not Found")
+        })
+        .await;
+
+        let dir_b = TestDir::new().await;
+        let engine_b = DownloadEngine::new_with_proxy(
+            dir_b.config(),
+            EngineProxyConfig::Manual {
+                url: proxy_b.url.clone(),
+                username: None,
+                password: None,
+                bypass_hosts: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut req_b = request(
+            "http://primary.example/cool.bin".into(),
+            Some("cool-failover.bin"),
+            2,
+        );
+        req_b.mirror_urls = vec!["http://mirror.example/cool.bin".into()];
+        let id_b = engine_b.add_http_download(req_b).await.unwrap();
+        completed(&engine_b, &id_b).await;
+        dir_b.assert_output("cool-failover.bin", &data).await;
+        assert!(
+            mirror_get_count.load(Ordering::SeqCst) >= 1,
+            "mirror should have been tried for mode {mode}"
+        );
+        assert!(
+            primary_get_count.load(Ordering::SeqCst) >= 2,
+            "primary should recover and finish transfer for mode {mode}"
+        );
+        engine_b.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn p1_16_itchio_root_host_post_retry_cdn_probe_retry_and_file_host_classifier() {
+    use crate::sites::itchio;
+
+    // 1. Supported file-host URL classifier covers all sites/* resolvers cleanly.
+    for supported in [
+        "https://drive.google.com/file/d/abc123/view",
+        "https://drive.usercontent.google.com/download?id=abc123&confirm=t",
+        "https://docs.google.com/document/d/abc123/edit",
+        "https://www.mediafire.com/file/abcdef1234/archive.zip/file",
+        "https://download1234.mediafire.com/token/archive.zip",
+        "https://wetransfer.com/downloads/abc12345/def67890",
+        "https://we.tl/t-AbCdEf1234",
+        "https://itch.io/game/download/AbC123_xy",
+        "https://indie.itch.io/cool-game/download/tok_98765",
+        "https://indie.itch.io/cool-game/file/4242",
+        "https://cdn.itch.zone/upload2/game/11/4242/game.zip?sig=fresh",
+    ] {
+        let url = Url::parse(supported).unwrap();
+        assert!(
+            is_supported_file_host_url(&url),
+            "expected supported file host URL: {supported}"
+        );
+        assert!(sites::is_supported_file_host_url(&url));
+    }
+    for unsupported in [
+        "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+        "https://vimeo.com/123456789",
+        "https://indie.itch.io/cool-game",
+        "https://www.mediafire.com/",
+        "ftp://drive.google.com/file/d/abc123/view",
+    ] {
+        let url = Url::parse(unsupported).unwrap();
+        assert!(
+            !is_supported_file_host_url(&url),
+            "expected unsupported URL: {unsupported}"
+        );
+    }
+
+    // 2. Root `itch.io/game/download/<token>` builds `/file/<id>` (NOT `/game/file/<id>`).
+    let root_base = Url::parse("https://itch.io/game/download/AbC123_xy").unwrap();
+    let html = r#"<html><head><meta name="csrf_token" value="tok123" /></head>
+        <body><button data-upload_id="42">Download</button></body></html>"#;
+    match itchio::extract_download_action(&root_base, html, false)
+        .unwrap()
+        .unwrap()
+    {
+        itchio::ItchAction::PostUpload { url, csrf_token } => {
+            assert_eq!(
+                url.as_str(),
+                "https://itch.io/file/42?source=game_download&key=AbC123_xy"
+            );
+            assert_eq!(csrf_token.as_deref(), Some("tok123"));
+        }
+        other => panic!("expected PostUpload, got {other:?}"),
+    }
+
+    // 3. End-to-end: root `itch.io/game/download/<token>`, transient 503 on POST `/file/42`
+    //    retries within MAX_FORM_POSTS, AND transient 503 on `cdn.itch.zone` probe retries
+    //    instead of failing non-transiently with EngineError::Form!
+    let data = payload(64 * KIB, 216);
+    let content = Arc::clone(&data);
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_hits = Arc::new(AtomicUsize::new(0));
+    let posts_c = Arc::clone(&post_hits);
+    let cdn_c = Arc::clone(&cdn_hits);
+    let proxy = Server::new(move |req| {
+        if req.path.contains("itch.io/game/download/AbC123_xy") {
+            let doc = r#"<html><head><meta name="csrf_token" value="root-csrf" /></head>
+                <body><a class="button" data-upload_id="42">Download</a></body></html>"#;
+            let bytes = Arc::new(doc.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        if req
+            .path
+            .contains("itch.io/file/42?source=game_download&key=AbC123_xy")
+            && req.method == "POST"
+        {
+            assert!(!req.path.contains("/game/file/42"));
+            let n = posts_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Reply::empty("503 Service Unavailable");
+            }
+            let json = r#"{"url":"http://cdn.itch.zone/upload2/game/11/42/game.bin?sig=ok"}"#;
+            let bytes = Arc::new(json.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "application/json".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        if req
+            .path
+            .contains("cdn.itch.zone/upload2/game/11/42/game.bin?sig=ok")
+        {
+            let n = cdn_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Reply::empty("503 Service Unavailable");
+            }
+            return Reply::resource(req, &content, "\"itch-root\"");
+        }
+        Reply::empty("404 Not Found")
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new_with_proxy(
+        dir.config(),
+        EngineProxyConfig::Manual {
+            url: proxy.url.clone(),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let id = engine
+        .add_http_download(request(
+            "http://itch.io/game/download/AbC123_xy".into(),
+            Some("itch-root.bin"),
+            1,
+        ))
+        .await
+        .unwrap();
+    completed(&engine, &id).await;
+    dir.assert_output("itch-root.bin", &data).await;
+    assert!(post_hits.load(Ordering::SeqCst) >= 2);
+    assert!(cdn_hits.load(Ordering::SeqCst) >= 2);
+    engine.shutdown().await.unwrap();
+
+    // 4. Persistent 503 on itch.io POST stops at MAX_FORM_POSTS.
+    let fail_posts = Arc::new(AtomicUsize::new(0));
+    let fail_posts_c = Arc::clone(&fail_posts);
+    let fail_proxy = Server::new(move |req| {
+        if req.path.contains("itch.io/game/download/FailTok99") {
+            let doc = r#"<html><body><button data-upload_id="99">Download</button></body></html>"#;
+            let bytes = Arc::new(doc.as_bytes().to_vec());
+            let len = bytes.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/html; charset=utf-8".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((bytes, 0..len));
+            return reply;
+        }
+        if req.path.contains("itch.io/file/99") && req.method == "POST" {
+            fail_posts_c.fetch_add(1, Ordering::SeqCst);
+            return Reply::empty("503 Service Unavailable");
+        }
+        Reply::empty("404 Not Found")
+    })
+    .await;
+
+    let fail_dir = TestDir::new().await;
+    let fail_engine = DownloadEngine::new_with_proxy(
+        fail_dir.config(),
+        EngineProxyConfig::Manual {
+            url: fail_proxy.url.clone(),
+            username: None,
+            password: None,
+            bypass_hosts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let fail_id = fail_engine
+        .add_http_download(request(
+            "http://itch.io/game/download/FailTok99".into(),
+            Some("itch-fail.bin"),
+            1,
+        ))
+        .await
+        .unwrap();
+    let done = failed(&fail_engine, &fail_id).await;
+    assert!(done.error_message.unwrap().contains("POST retry limit"));
+    assert_eq!(
+        fail_posts.load(Ordering::SeqCst),
+        sites::form::MAX_FORM_POSTS
+    );
+    fail_engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p2_expected_sha256_automation_pause_and_listing_client_with_proxy() {
+    let data = payload(128 * KIB, 218);
+    let expected_hash = hex::encode(Sha256::digest(&*data));
+    let source = Arc::clone(&data);
+    let (release, hold) = watch::channel(false);
+    let server = Server::new(move |req| {
+        if req.path.contains("proxy-target.example/list") {
+            let body = Arc::new(b"proxied-listing-ok".to_vec());
+            let len = body.len();
+            let mut reply = Reply::empty("200 OK");
+            reply.headers = vec![
+                ("Content-Type", "text/plain".into()),
+                ("Content-Length", len.to_string()),
+            ];
+            reply.content = Some((body, 0..len));
+            return reply;
+        }
+        let mut reply = Reply::resource(req, &source, "\"auto-pause\"");
+        if req.method == "GET" {
+            reply.body_gate = Some(hold.clone());
+        }
+        reply
+    })
+    .await;
+
+    let dir = TestDir::new().await;
+    let engine = DownloadEngine::new(dir.config()).await.unwrap();
+
+    // 1. expected_sha256 accessor returns normalized digest when set and None when absent/unknown.
+    let mut hashed_req = request(server.url("/auto-active.bin"), Some("auto-active.bin"), 1);
+    hashed_req.expected_sha256 = Some(expected_hash.to_ascii_uppercase());
+    let id_active = engine.add_http_download(hashed_req).await.unwrap();
+    assert_eq!(
+        engine.expected_sha256(&id_active).await.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(engine.expected_sha256("missing-id").await, None);
+
+    wait_for(&engine, &id_active, |s| s.status == TransferStatus::Active).await;
+
+    // Also add a manually paused transfer to ensure automation pause & resume_queue don't disturb it.
+    let mut manual_req = request(server.url("/manual.bin"), Some("manual.bin"), 1);
+    manual_req.start_paused = true;
+    let id_manual = engine.add_http_download(manual_req).await.unwrap();
+    assert_eq!(engine.expected_sha256(&id_manual).await, None);
+
+    // 2. pause_transfer_for_automation pauses without setting manually_paused = true
+    //    and persists across restart so resume_queue resumes it cleanly.
+    engine
+        .pause_transfer_for_automation(&id_active)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.snapshot(&id_active).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(!engine.is_manually_paused(&id_active).unwrap());
+    // Calling pause_transfer_for_automation on an already manually-paused transfer preserves manual pause.
+    engine
+        .pause_transfer_for_automation(&id_manual)
+        .await
+        .unwrap();
+    assert!(engine.is_manually_paused(&id_manual).unwrap());
+
+    engine.shutdown().await.unwrap();
+
+    // Reopen from SQLite and verify state persisted accurately.
+    let reopened = DownloadEngine::new(dir.config()).await.unwrap();
+    assert_eq!(
+        reopened.snapshot(&id_active).unwrap().status,
+        TransferStatus::Paused
+    );
+    assert!(!reopened.is_manually_paused(&id_active).unwrap());
+    assert!(reopened.is_manually_paused(&id_manual).unwrap());
+
+    release.send_replace(true);
+    reopened.resume_queue(DEFAULT_QUEUE).await.unwrap();
+    completed(&reopened, &id_active).await;
+    assert_eq!(
+        reopened.snapshot(&id_manual).unwrap().status,
+        TransferStatus::Paused
+    );
+    dir.assert_output("auto-active.bin", &data).await;
+    reopened.shutdown().await.unwrap();
+
+    // 3. listing_client_with_proxy honors EngineProxyConfig::Manual and rejects invalid proxy URLs.
+    let proxy_cfg = EngineProxyConfig::Manual {
+        url: server.url.clone(),
+        username: None,
+        password: None,
+        bypass_hosts: Vec::new(),
+    };
+    let client = listing_client_with_proxy(Some(&proxy_cfg), false).unwrap();
+    let resp = client
+        .get("http://proxy-target.example/list")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "proxied-listing-ok");
+
+    let bad_proxy = EngineProxyConfig::Manual {
+        url: "http://user:pass@localhost:8080".into(),
+        username: None,
+        password: None,
+        bypass_hosts: Vec::new(),
+    };
+    assert!(matches!(
+        listing_client_with_proxy(Some(&bad_proxy), false),
+        Err(EngineError::InvalidRequest(_))
+    ));
 }

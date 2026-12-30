@@ -121,9 +121,13 @@ pub(crate) struct Segment {
     pub state: SegmentState,
     pub sample_cursor: u64,
     pub speed: u64,
+    pub speed_measured: bool,
+    pub active_samples: u32,
 }
 
 impl Segment {
+    pub(crate) const STALL_MEASURED_SAMPLES: u32 = 40;
+
     pub(crate) fn new(index: u8, start: u64, end: Option<u64>, state: SegmentState) -> Self {
         Self {
             index,
@@ -135,6 +139,8 @@ impl Segment {
             state,
             sample_cursor: start,
             speed: 0,
+            speed_measured: false,
+            active_samples: 0,
         }
     }
 
@@ -144,11 +150,28 @@ impl Segment {
             .map_or(self.start, |progress| progress.latest.cursor)
     }
 
+    pub(crate) fn reset_speed_tracking(&mut self) {
+        self.speed = 0;
+        self.speed_measured = false;
+        self.active_samples = 0;
+    }
+
+    pub(crate) fn measured_speed(&self) -> Option<u64> {
+        if self.speed > 0
+            || self.speed_measured
+            || self.active_samples >= Self::STALL_MEASURED_SAMPLES
+        {
+            Some(self.speed)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn settled(&mut self, state: SegmentState) {
         if self.state != SegmentState::Completed {
             self.state = state;
         }
-        self.speed = 0;
+        self.reset_speed_tracking();
         self.reserved_end = self.cursor;
     }
 }
