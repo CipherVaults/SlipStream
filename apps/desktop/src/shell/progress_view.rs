@@ -42,6 +42,16 @@ pub fn populate_progress_window(
     t: &TransferSnapshot,
     update_speed_fields: bool,
 ) {
+    populate_progress_window_with_unit(models, win, t, update_speed_fields, false);
+}
+
+pub fn populate_progress_window_with_unit(
+    models: &ProgressModels,
+    win: &DownloadProgressWindow,
+    t: &TransferSnapshot,
+    update_speed_fields: bool,
+    speed_unit_bits: bool,
+) {
     let (pct, _) = format_transfer_percent(t);
     win.set_title_bar_text(if t.total_bytes.is_some() {
         format!("{pct:.0}% {}", t.filename).into()
@@ -101,7 +111,7 @@ pub fn populate_progress_window(
         format_bytes(t.downloaded_bytes)
     };
     win.set_downloaded_text(downloaded_str.into());
-    win.set_speed_text(format_speed(t.download_speed_bps).into());
+    win.set_speed_text(format_speed_with_unit(t.download_speed_bps, speed_unit_bits).into());
     win.set_eta_text(
         t.eta_seconds
             .map_or_else(|| "—".into(), |seconds| format_eta(Some(seconds)))
@@ -131,6 +141,18 @@ pub fn populate_progress_window(
     });
     win.set_is_paused(t.status == TransferStatus::Paused);
     win.set_is_completed(t.status == TransferStatus::Completed);
+    win.set_kind(
+        match t.kind {
+            TransferKind::Http => "http",
+            TransferKind::Media => "media",
+            TransferKind::Torrent => "torrent",
+        }
+        .into(),
+    );
+    win.set_status(format!("{:?}", t.status).to_ascii_lowercase().into());
+    if t.kind == TransferKind::Media && win.get_active_tab() == 1 {
+        win.set_active_tab(0);
+    }
     win.set_can_pause_resume(
         t.status != TransferStatus::Completed && t.status != TransferStatus::Canceled,
     );
@@ -148,7 +170,7 @@ pub fn populate_progress_window(
             && matches!(t.status, TransferStatus::Active | TransferStatus::Paused)
             && t.downloaded_bytes > 0,
     );
-    win.set_upload_speed_text(format_speed(t.upload_speed_bps).into());
+    win.set_upload_speed_text(format_speed_with_unit(t.upload_speed_bps, speed_unit_bits).into());
     sync_vec_model_by(
         &models.segments_model,
         t.ui_segments.to_vec(),
@@ -169,7 +191,10 @@ pub fn populate_progress_window(
             let info = match s.state {
                 SegmentState::Active => {
                     if s.speed_bps > 0 {
-                        format!("Receiving data ({})", format_speed(s.speed_bps))
+                        format!(
+                            "Receiving data ({})",
+                            format_speed_with_unit(s.speed_bps, speed_unit_bits)
+                        )
                     } else {
                         "Receiving data...".into()
                     }

@@ -701,3 +701,49 @@ async fn media_mode_validation_and_quick_mode_enqueue_work_cleanly() {
 
     state.shutdown().await.unwrap();
 }
+
+#[test]
+fn v421_slint_ui_fixes_grabber_seeds_settings_media_progress_and_thumbnails() {
+    let dialogs = include_str!("../ui/dialogs.slint").replace("\r\n", "\n");
+    let floating = include_str!("../ui/floating_windows.slint").replace("\r\n", "\n");
+    let main_win = include_str!("../ui/main_window.slint").replace("\r\n", "\n");
+    let widgets = include_str!("../ui/widgets.slint").replace("\r\n", "\n");
+
+    // P1-4: Link Grabber safe defaults (depth 1, same-origin only) and Clear Inbox action
+    assert!(dialogs.contains("in-out property <int> depth-index: 1;"));
+    assert!(dialogs.contains("in-out property <bool> same-origin-only: true;"));
+    assert!(dialogs.contains("\"1 (Default)\""));
+    assert!(dialogs.contains("label: \"Clear Inbox\";"));
+    assert!(dialogs.contains("callback clear-inbox-clicked();"));
+    assert!(main_win.contains("in-out property <int> grabber-depth-index: 1;"));
+    assert!(main_win.contains("in-out property <bool> grabber-same-origin-only: true;"));
+    assert!(main_win.contains("callback grabber-clear-inbox-clicked();"));
+
+    // P1-27: Seeds column header is clickable and sorts by "seeds"
+    assert!(widgets.contains("root.sort-column == \"seeds\""));
+    assert!(widgets.contains("clicked => { root.sort(\"seeds\"); }"));
+
+    // P2: Settings modal has fixed consistent height across all 5 tabs, wraps metered label, and keeps FocusScope
+    assert!(!dialogs.contains("Math.min(810px"));
+    assert!(dialogs.contains("height: Math.min(642px, parent.height - 24px);"));
+    assert!(dialogs.contains("settings-focus := FocusScope"));
+    assert!(dialogs.contains(
+        "label: \"Defer helper updates on metered connections\";\n                                        wrap-label: true;"
+    ));
+
+    // P1-12: Progress window hides Speed limit tab for media and gates Connections -/+ strictly to active/paused HTTP
+    assert!(floating.contains("if root.kind != \"media\" : Rectangle"));
+    assert!(floating.contains("if root.active-tab == 1 && root.kind != \"media\" : VerticalLayout"));
+    assert!(floating.contains(
+        "if root.kind == \"http\" && !root.is-completed && root.status != \"canceled\" : HorizontalLayout"
+    ));
+    assert!(main_win.contains(
+        "if root.inspector.kind == \"http\" && !root.inspector.is-completed && root.inspector.status != \"canceled\" && root.inspector.connections-count > 0 : HorizontalLayout"
+    ));
+
+    // P2: Video preview artwork property binding in AddDownloadOverlay & MainWindow
+    assert!(dialogs.contains("in property <image> probe-thumbnail;"));
+    assert!(dialogs.contains("in property <bool> has-probe-thumbnail: false;"));
+    assert!(main_win.contains("in property <image> add-probe-thumbnail;"));
+    assert!(main_win.contains("in property <bool> add-has-probe-thumbnail: false;"));
+}

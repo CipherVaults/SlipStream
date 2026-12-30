@@ -3043,6 +3043,15 @@ impl AppState {
             .ok_or_else(|| PENDING_UNAVAILABLE.to_owned())
     }
 
+    pub fn get_pending_download_url(&self, id: &str) -> Result<String> {
+        self.pending_downloads
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|entry| entry.request.url.clone())
+            .ok_or_else(|| PENDING_UNAVAILABLE.to_owned())
+    }
+
     fn take_pending_download(&self, id: &str) -> Result<PendingHttpEntry> {
         self.pending_downloads
             .lock()
@@ -4110,6 +4119,16 @@ impl AppState {
             .manager
             .set_max_other_seeds(id, max_other_seeds.filter(|&cap| cap > 0))
             .await
+            .map_err(message)
+    }
+
+    pub async fn can_export_torrent_file(&self, id: &str) -> Result<()> {
+        self.torrent
+            .read()
+            .await
+            .manager
+            .export_torrent_bytes(id)
+            .map(|_| ())
             .map_err(message)
     }
 
