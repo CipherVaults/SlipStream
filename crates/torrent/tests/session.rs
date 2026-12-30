@@ -36,8 +36,18 @@ fn local_config(path: &Path) -> TorrentManagerConfig {
 async fn claims_cover_writes_and_moves_even_when_payload_is_absent() {
     let dir = tempdir().unwrap();
     let manager = TorrentManager::new(local_config(dir.path())).await.unwrap();
-    let first = build_v1_single_file_torrent("data.bin", b"first", PIECE as u32).unwrap();
-    let second = build_v1_single_file_torrent("data.bin", b"second", PIECE as u32).unwrap();
+    let first = build_v1_multi_file_torrent(
+        "shared",
+        &[("keep.bin", &b"keep"[..]), ("data.bin", &b"first"[..])],
+        PIECE as u32,
+    )
+    .unwrap();
+    let second = build_v1_multi_file_torrent(
+        "shared",
+        &[("other.bin", &b"other"[..]), ("data.bin", &b"second"[..])],
+        PIECE as u32,
+    )
+    .unwrap();
     let paused = TorrentAddOptions {
         start_paused: true,
         ..Default::default()
@@ -46,13 +56,13 @@ async fn claims_cover_writes_and_moves_even_when_payload_is_absent() {
         .add_torrent_bytes(
             &first,
             TorrentAddOptions {
-                selected_file_indices: Some(vec![]),
+                selected_file_indices: Some(vec![0]),
                 ..paused.clone()
             },
         )
         .await
         .unwrap();
-    assert!(!dir.path().join("data.bin").exists());
+    assert!(!dir.path().join("shared/data.bin").exists());
     assert!(matches!(
         manager
             .add_torrent_bytes(
@@ -79,12 +89,12 @@ async fn claims_cover_writes_and_moves_even_when_payload_is_absent() {
         manager.move_storage(&other_id, dir.path()).await,
         Err(TorrentError::InvalidState(_))
     ));
-    assert!(dir.path().join("other/data.bin").is_file());
-    assert!(!dir.path().join("data.bin").exists());
+    assert!(dir.path().join("other/shared/data.bin").is_file());
+    assert!(!dir.path().join("shared/data.bin").exists());
     manager.remove(&id, false).await.unwrap();
     manager.move_storage(&other_id, dir.path()).await.unwrap();
     manager.remove(&other_id, true).await.unwrap();
-    assert!(!dir.path().join("data.bin").exists());
+    assert!(!dir.path().join("shared/data.bin").exists());
     manager.shutdown().await;
 }
 
@@ -144,7 +154,8 @@ async fn delete_preserves_unselected_and_preexisting_files_and_default_add_reuse
     manager.set_file_selected(&id, 2, false).await.unwrap();
     manager.remove(&id, true).await.unwrap();
     assert!(!output.join("owned.bin").exists());
-    assert!(output.join("untouched.bin").is_file());
+    // Previously-owned deselected files created by SlipStream are also cleaned up on delete.
+    assert!(!output.join("untouched.bin").exists());
     assert_eq!(fs::read(output.join("existing.bin")).unwrap(), b"existing");
     assert_eq!(fs::read(output.join("skip.bin")).unwrap(), b"user data");
     manager.shutdown().await;
@@ -202,15 +213,18 @@ async fn remove_with_deleter_preserves_preexisting_files_and_cleans_created_dirs
         .unwrap();
 
     let recycled_paths = recycled.lock().unwrap().clone();
-    assert_eq!(recycled_paths.len(), 1);
-    assert_eq!(recycled_paths[0], output.join("nested").join("owned.bin"));
+    // Both SlipStream-created files (owned.bin and deselected untouched.bin) are recycled.
+    assert_eq!(recycled_paths.len(), 2);
+    assert!(recycled_paths.contains(&output.join("nested").join("owned.bin")));
+    assert!(recycled_paths.contains(&output.join("untouched.bin")));
     // SlipStream-created empty subdirectory must be cleaned up after custom deleter runs.
     assert!(!output.join("nested").exists());
-    // Pre-existing and unselected files must NEVER be passed to the deleter or removed.
+    // Pre-existing user files must NEVER be passed to the deleter or removed.
     assert_eq!(fs::read(output.join("existing.bin")).unwrap(), b"existing");
     assert_eq!(fs::read(output.join("skip.bin")).unwrap(), b"user data");
-    assert!(output.join("untouched.bin").is_file());
+    assert!(!output.join("untouched.bin").exists());
     assert!(skipped.contains(&output.join("existing.bin")));
+    assert!(skipped.contains(&output.join("skip.bin")));
     manager.shutdown().await;
 }
 
@@ -970,11 +984,11 @@ async fn add_torrent_from_disk_and_hybrid_metadata_and_empty_selection() {
     assert!(snap.format_tags.iter().any(|t| t == "sequential"));
     assert_eq!(snap.total_bytes, Some(3));
 
-    // Empty file selection and re-selection should work cleanly without panicking.
-    manager.set_selected_files(&id, &[]).await.unwrap();
-    assert!(manager.list_files(&id).unwrap().iter().all(|f| !f.selected));
-    assert_eq!(manager.snapshot(&id).unwrap().total_bytes, Some(0));
-    manager.set_selected_files(&id, &[0]).await.unwrap();
+    // Empty file selection must be rejected cleanly without corrupting selection.
+    assert!(matches!(
+        manager.set_selected_files(&id, &[]).await,
+        Err(TorrentError::InvalidState(_))
+    ));
     assert!(manager.list_files(&id).unwrap()[0].selected);
     assert_eq!(manager.snapshot(&id).unwrap().total_bytes, Some(3));
 
@@ -1440,7 +1454,8 @@ async fn real_tcp_transfer_and_magnet_selection() {
     leech.resume(&id).await.unwrap();
     leech.wait_until_completed(&id, WAIT).await.unwrap();
     let report = leech.stats(&id).unwrap();
-    assert_eq!(report.snapshot.status, TransferStatus::Completed);
+    // Live finished partial-selection torrents still seed and announce, so they report Seeding.
+    assert_eq!(report.snapshot.status, TransferStatus::Seeding);
     assert_eq!(report.snapshot.ui_segments[0], 0.0);
     assert_eq!(report.snapshot.ui_segments[15], 1.0);
     assert_eq!(report.snapshot.downloaded_bytes, files[1].1.len() as u64);
@@ -2525,7 +2540,8 @@ async fn bep19_web_seed_fetches_verified_pieces_and_mse_pe_reports_honestly() {
                 slice[0] ^= 0xFF;
             }
             let resp = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_data.len(),
                 slice.len()
             );
             socket.write_all(resp.as_bytes()).await.unwrap();

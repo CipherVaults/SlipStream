@@ -94,7 +94,7 @@ pub fn normalize_torrent_source(raw: &str) -> Result<String, TorrentError> {
 }
 
 /// Returns `true` when `source` is a `magnet:` URI or a raw/prefixed BitTorrent info-hash.
-pub(crate) fn is_magnet_or_info_hash_source(source: &str) -> bool {
+pub fn is_magnet_or_info_hash_source(source: &str) -> bool {
     let trimmed = source.trim();
     has_magnet_scheme(trimmed) || parse_raw_or_prefixed_info_hash(trimmed).is_some()
 }

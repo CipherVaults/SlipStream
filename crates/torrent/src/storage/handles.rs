@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock, RwLockWriteGuard,
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     time::{Duration, Instant},
 };
@@ -112,6 +112,10 @@ impl TorrentAccess {
         guard
     }
 
+    pub(super) fn read_io_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.rename_lock.read().unwrap()
+    }
+
     pub(crate) fn seeding_time(&self) -> Duration {
         let policy = self.policy.lock().unwrap();
         policy.seeded.saturating_add(
@@ -130,9 +134,31 @@ impl TorrentAccess {
         open: impl FnOnce() -> anyhow::Result<File>,
         operation: impl FnOnce(&File) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        let io_guard = self.read_io_guard();
+        self.with_file_under_guard(
+            &io_guard,
+            index,
+            writable,
+            transient,
+            payload_write,
+            open,
+            operation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_file_under_guard<T>(
+        &self,
+        _io_guard: &RwLockReadGuard<'_, ()>,
+        index: usize,
+        writable: bool,
+        transient: bool,
+        payload_write: bool,
+        open: impl FnOnce() -> anyhow::Result<File>,
+        operation: impl FnOnce(&File) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         // Keep the lease inside the lock, including transient handles, so concurrent
         // opens cannot raise the number of descriptors above the configured cap.
-        let _io_guard = self.rename_lock.read().unwrap();
         let policy = self.policy.lock().unwrap();
         if policy.read_only && payload_write {
             return Err(io::Error::new(

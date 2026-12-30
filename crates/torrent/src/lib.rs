@@ -21,8 +21,8 @@ pub use creator::create_v1_torrent;
 pub use error::TorrentError;
 pub use exclude::{ExcludedFilePatterns, FileExclusionEvaluation, RECOMMENDED_EXCLUDED_PATTERNS};
 pub use magnet::{
-    extract_labeled_info_hash, extract_labeled_magnet_uri, normalize_torrent_source,
-    parse_magnet_uri, parse_raw_info_hash, ParsedMagnet,
+    extract_labeled_info_hash, extract_labeled_magnet_uri, is_magnet_or_info_hash_source,
+    normalize_torrent_source, parse_magnet_uri, parse_raw_info_hash, ParsedMagnet,
 };
 pub use manager::{
     seeding_limit_reached, should_stop_seeding_for_seed_cap, FilePriority, ProtocolEncryptionMode,

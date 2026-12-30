@@ -16,11 +16,11 @@ use std::{
     fs, io,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, Mutex as AsyncMutex},
     task::JoinHandle,
     time,
 };
@@ -159,6 +159,8 @@ enum WatchSignal {
 }
 
 struct FolderWorker {
+    key: String,
+    config: Arc<RwLock<WatchFolderConfig>>,
     cancel: CancellationToken,
     rescan_tx: mpsc::UnboundedSender<WatchSignal>,
     task: JoinHandle<()>,
@@ -174,6 +176,7 @@ pub struct WatchFolderService {
     options: WatchFolderServiceOptions,
     events_tx: broadcast::Sender<WatchFolderEvent>,
     workers: Mutex<Vec<FolderWorker>>,
+    update_lock: AsyncMutex<()>,
 }
 
 impl WatchFolderService {
@@ -200,8 +203,9 @@ impl WatchFolderService {
             options,
             events_tx,
             workers: Mutex::new(Vec::new()),
+            update_lock: AsyncMutex::new(()),
         };
-        service.replace_workers(folders)?;
+        service.replace_workers(folders);
         Ok((service, events_rx))
     }
 
@@ -218,23 +222,60 @@ impl WatchFolderService {
         }
     }
 
-    /// Replaces the active watch-folder configuration, cancelling removed workers
-    /// and starting workers for the new configuration.
+    /// Diffs the active watch-folder configuration, preserving running workers
+    /// (and their processed-file tracking) for still-configured folders, updating
+    /// per-folder settings in place, starting newly added folders, and cancelling
+    /// only removed or disabled workers.
     pub async fn update_folders(
         &self,
         folders: Vec<WatchFolderConfig>,
     ) -> Result<(), TorrentError> {
-        let old_workers = {
+        let _update = self.update_lock.lock().await;
+        let desired = self.validate_folders(folders);
+        let removed = {
             let mut guard = self.workers.lock().unwrap();
-            for worker in guard.iter() {
+            let existing = std::mem::take(&mut *guard);
+            let mut existing_by_key: HashMap<String, FolderWorker> = existing
+                .into_iter()
+                .map(|worker| (worker.key.clone(), worker))
+                .collect();
+            let mut next_workers = Vec::with_capacity(desired.len());
+            for (key, cfg) in desired {
+                if let Some(worker) = existing_by_key.remove(&key) {
+                    let changed = {
+                        let mut current = worker.config.write().unwrap();
+                        if *current != cfg {
+                            *current = cfg;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = worker.rescan_tx.send(WatchSignal::Rescan);
+                    }
+                    next_workers.push(worker);
+                } else {
+                    next_workers.push(spawn_folder_worker(
+                        self.manager.clone(),
+                        key,
+                        cfg,
+                        self.options.clone(),
+                        self.events_tx.clone(),
+                    ));
+                }
+            }
+            let removed: Vec<FolderWorker> = existing_by_key.into_values().collect();
+            for worker in &removed {
                 worker.cancel.cancel();
             }
-            std::mem::take(&mut *guard)
+            *guard = next_workers;
+            removed
         };
-        for worker in old_workers {
+        for worker in removed {
             let _ = worker.task.await;
         }
-        self.replace_workers(folders)
+        Ok(())
     }
 
     /// Cancels all watch-folder tasks and Windows directory listeners cleanly.
@@ -251,35 +292,55 @@ impl WatchFolderService {
         }
     }
 
-    fn replace_workers(&self, folders: Vec<WatchFolderConfig>) -> Result<(), TorrentError> {
+    fn validate_folders(
+        &self,
+        folders: Vec<WatchFolderConfig>,
+    ) -> Vec<(String, WatchFolderConfig)> {
         let mut validated = Vec::new();
         let mut seen_dirs = HashSet::new();
         for mut cfg in folders {
             if !cfg.enabled || cfg.watch_dir.as_os_str().is_empty() {
                 continue;
             }
-            validate_local_path(&cfg.watch_dir)?;
-            let abs_dir = std::path::absolute(&cfg.watch_dir)?;
-            validate_save_directory(&abs_dir)?;
+            let abs_dir = match validate_watch_dir(&cfg.watch_dir) {
+                Ok(abs_dir) => abs_dir,
+                Err(error) => {
+                    tracing::warn!(
+                        dir = %cfg.watch_dir.display(),
+                        %error,
+                        "skipping invalid or unavailable watch folder"
+                    );
+                    let _ = self.events_tx.send(WatchFolderEvent::Failed {
+                        watch_dir: cfg.watch_dir.clone(),
+                        torrent_path: cfg.watch_dir.clone(),
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             let key = normalize_dir_key(&abs_dir);
-            if !seen_dirs.insert(key) {
+            if !seen_dirs.insert(key.clone()) {
                 continue;
             }
             cfg.watch_dir = abs_dir;
-            validated.push(cfg);
+            validated.push((key, cfg));
         }
+        validated
+    }
 
+    fn replace_workers(&self, folders: Vec<WatchFolderConfig>) {
+        let validated = self.validate_folders(folders);
         let mut new_workers = Vec::with_capacity(validated.len());
-        for cfg in validated {
+        for (key, cfg) in validated {
             new_workers.push(spawn_folder_worker(
                 self.manager.clone(),
+                key,
                 cfg,
                 self.options.clone(),
                 self.events_tx.clone(),
             ));
         }
         *self.workers.lock().unwrap() = new_workers;
-        Ok(())
     }
 }
 
@@ -293,18 +354,40 @@ impl Drop for WatchFolderService {
     }
 }
 
+fn validate_watch_dir(dir: &Path) -> Result<PathBuf, TorrentError> {
+    validate_local_path(dir)?;
+    let abs_dir = std::path::absolute(dir)?;
+    validate_save_directory(&abs_dir)?;
+    Ok(abs_dir)
+}
+
 fn normalize_dir_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    if cfg!(windows) {
-        raw.to_ascii_lowercase()
-    } else {
-        raw.into_owned()
+    #[cfg(windows)]
+    {
+        let normalized = raw.replace('/', "\\");
+        let trimmed = if normalized.len() > 3 {
+            normalized.trim_end_matches('\\')
+        } else {
+            normalized.as_str()
+        };
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = if raw.len() > 1 {
+            raw.trim_end_matches('/')
+        } else {
+            raw.as_ref()
+        };
+        trimmed.to_owned()
     }
 }
 
 fn spawn_folder_worker(
     manager: Arc<TorrentManager>,
-    config: WatchFolderConfig,
+    key: String,
+    initial_config: WatchFolderConfig,
     options: WatchFolderServiceOptions,
     events_tx: broadcast::Sender<WatchFolderEvent>,
 ) -> FolderWorker {
@@ -312,13 +395,13 @@ fn spawn_folder_worker(
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let rescan_tx = signal_tx.clone();
     let worker_cancel = cancel.clone();
+    let watch_dir = initial_config.watch_dir.clone();
+    let shared_config = Arc::new(RwLock::new(initial_config));
+    let task_config = Arc::clone(&shared_config);
 
     let task = tokio::spawn(async move {
-        let os_listener = spawn_os_directory_listener(
-            config.watch_dir.clone(),
-            signal_tx.clone(),
-            worker_cancel.clone(),
-        );
+        let os_listener =
+            spawn_os_directory_listener(watch_dir, signal_tx.clone(), worker_cancel.clone());
 
         let mut processed: HashMap<PathBuf, (u64, SystemTime)> = HashMap::new();
         let mut rescan_interval = time::interval(
@@ -329,9 +412,10 @@ fn spawn_folder_worker(
         rescan_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
         // Initial scan picks up `.torrent` files already present before startup.
+        let cfg = task_config.read().unwrap().clone();
         scan_directory_once(
             &manager,
-            &config,
+            &cfg,
             &options,
             &events_tx,
             &mut processed,
@@ -347,9 +431,10 @@ fn spawn_folder_worker(
                     match signal {
                         Some(WatchSignal::Candidate(path)) => {
                             if is_torrent_file_path(&path) {
+                                let cfg = task_config.read().unwrap().clone();
                                 process_candidate(
                                     &manager,
-                                    &config,
+                                    &cfg,
                                     &options,
                                     &events_tx,
                                     &mut processed,
@@ -360,9 +445,10 @@ fn spawn_folder_worker(
                             }
                         }
                         Some(WatchSignal::Rescan) => {
+                            let cfg = task_config.read().unwrap().clone();
                             scan_directory_once(
                                 &manager,
-                                &config,
+                                &cfg,
                                 &options,
                                 &events_tx,
                                 &mut processed,
@@ -374,9 +460,10 @@ fn spawn_folder_worker(
                     }
                 }
                 _ = rescan_interval.tick() => {
+                    let cfg = task_config.read().unwrap().clone();
                     scan_directory_once(
                         &manager,
-                        &config,
+                        &cfg,
                         &options,
                         &events_tx,
                         &mut processed,
@@ -393,6 +480,8 @@ fn spawn_folder_worker(
     });
 
     FolderWorker {
+        key,
+        config: shared_config,
         cancel,
         rescan_tx,
         task,
@@ -453,8 +542,7 @@ async fn process_candidate(
 ) {
     if let Some(&(prev_size, prev_modified)) = processed.get(path) {
         if let Ok(meta) = fs::symlink_metadata(path) {
-            if !is_link(&meta)
-                && meta.is_file()
+            if (meta.is_file() || is_link(&meta))
                 && meta.len() == prev_size
                 && meta.modified().ok() == Some(prev_modified)
             {
@@ -463,7 +551,7 @@ async fn process_candidate(
         }
     }
 
-    let ready = match wait_for_torrent_file_ready(
+    let ready = match wait_for_torrent_file_ready_classified(
         path,
         options.stability_poll_interval,
         options.max_stability_attempts,
@@ -473,7 +561,20 @@ async fn process_candidate(
     {
         Ok(Some(ready)) => ready,
         Ok(None) => return, // File disappeared or cancelled before read.
-        Err(error) => {
+        Err(WatchProbeError::Fatal(error)) => {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if let Ok(modified) = meta.modified() {
+                    processed.insert(path.to_path_buf(), (meta.len(), modified));
+                }
+            }
+            let _ = events_tx.send(WatchFolderEvent::Failed {
+                watch_dir: config.watch_dir.clone(),
+                torrent_path: path.to_path_buf(),
+                error: error.to_string(),
+            });
+            return;
+        }
+        Err(WatchProbeError::Unstable(error)) => {
             let _ = events_tx.send(WatchFolderEvent::Failed {
                 watch_dir: config.watch_dir.clone(),
                 torrent_path: path.to_path_buf(),
@@ -517,8 +618,19 @@ async fn process_candidate(
         .await
     {
         Ok(torrent_id) => {
-            let post_add_result =
-                apply_post_add_action(&ready, config.post_add_action, options.deleter.as_ref());
+            let post_add_result = {
+                let ready = ready.clone();
+                let action = config.post_add_action;
+                let deleter = options.deleter.clone();
+                tokio::task::spawn_blocking(move || {
+                    apply_post_add_action(&ready, action, deleter.as_ref())
+                })
+                .await
+                .map_err(|error| {
+                    TorrentError::Session(format!("watch folder post-add task failed: {error}"))
+                })
+                .and_then(|res| res)
+            };
             let post_add_target = match post_add_result {
                 Ok(target) => {
                     if config.post_add_action == WatchPostAddAction::Keep {
@@ -567,6 +679,19 @@ async fn process_candidate(
     }
 }
 
+enum WatchProbeError {
+    Fatal(TorrentError),
+    Unstable(TorrentError),
+}
+
+impl WatchProbeError {
+    fn into_error(self) -> TorrentError {
+        match self {
+            Self::Fatal(error) | Self::Unstable(error) => error,
+        }
+    }
+}
+
 /// Waits with bounded retries until a newly dropped `.torrent` file finishes copying:
 /// non-link regular file, readable without sharing violation (no active writer),
 /// non-zero size within [`MAX_TORRENT_BYTES`], and stable `(size, modified)` across
@@ -577,6 +702,17 @@ pub async fn wait_for_torrent_file_ready(
     max_attempts: usize,
     cancel: &CancellationToken,
 ) -> Result<Option<ReadyTorrentFile>, TorrentError> {
+    wait_for_torrent_file_ready_classified(path, poll_interval, max_attempts, cancel)
+        .await
+        .map_err(WatchProbeError::into_error)
+}
+
+async fn wait_for_torrent_file_ready_classified(
+    path: &Path,
+    poll_interval: Duration,
+    max_attempts: usize,
+    cancel: &CancellationToken,
+) -> Result<Option<ReadyTorrentFile>, WatchProbeError> {
     let attempts = max_attempts.max(2);
     let interval = poll_interval.max(Duration::from_millis(5));
     let mut previous: Option<(u64, SystemTime)> = None;
@@ -588,14 +724,18 @@ pub async fn wait_for_torrent_file_ready(
         let probe_path = path.to_path_buf();
         let probe = tokio::task::spawn_blocking(move || probe_file_snapshot(&probe_path))
             .await
-            .map_err(|e| TorrentError::Session(format!("watch file probe failed: {e}")))?;
+            .map_err(|e| {
+                WatchProbeError::Unstable(TorrentError::Session(format!(
+                    "watch file probe failed: {e}"
+                )))
+            })?;
 
         match probe {
             ProbeOutcome::Disappeared => return Ok(None),
             ProbeOutcome::Busy | ProbeOutcome::Empty => {
                 previous = None;
             }
-            ProbeOutcome::Fatal(error) => return Err(error),
+            ProbeOutcome::Fatal(error) => return Err(WatchProbeError::Fatal(error)),
             ProbeOutcome::Snapshot {
                 size,
                 modified,
@@ -607,7 +747,11 @@ pub async fn wait_for_torrent_file_ready(
                         read_verified_file(&read_path, size, modified, identity)
                     })
                     .await
-                    .map_err(|e| TorrentError::Session(format!("watch file read failed: {e}")))?;
+                    .map_err(|e| {
+                        WatchProbeError::Unstable(TorrentError::Session(format!(
+                            "watch file read failed: {e}"
+                        )))
+                    })?;
 
                     match read_result {
                         ReadOutcome::Ready(ready) => return Ok(Some(ready)),
@@ -615,7 +759,7 @@ pub async fn wait_for_torrent_file_ready(
                         ReadOutcome::ChangedOrBusy => {
                             previous = None;
                         }
-                        ReadOutcome::Fatal(error) => return Err(error),
+                        ReadOutcome::Fatal(error) => return Err(WatchProbeError::Fatal(error)),
                     }
                 } else {
                     previous = Some((size, modified));
@@ -632,9 +776,11 @@ pub async fn wait_for_torrent_file_ready(
         }
     }
 
-    Err(TorrentError::InvalidState(format!(
-        "watch folder file did not stabilize within {attempts} probes: {}",
-        path.display()
+    Err(WatchProbeError::Unstable(TorrentError::InvalidState(
+        format!(
+            "watch folder file did not stabilize within {attempts} probes: {}",
+            path.display()
+        ),
     )))
 }
 
@@ -683,7 +829,6 @@ fn is_sharing_or_lock_violation(error: &io::Error) -> bool {
     #[cfg(windows)]
     {
         matches!(error.raw_os_error(), Some(32 | 33))
-            || error.kind() == io::ErrorKind::PermissionDenied
     }
     #[cfg(not(windows))]
     {
@@ -917,16 +1062,50 @@ pub(crate) fn parse_notify_information_buffer(buf: &[u8]) -> Vec<(u32, String)> 
     results
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum OverlappedErrorAction {
+    Stop,
+    RescanAndContinue,
+    RescanAndStop,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_overlapped_error(win32_error: u32) -> OverlappedErrorAction {
+    const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+    const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3;
+    const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+    const WIN32_ERROR_INVALID_HANDLE: u32 = 6;
+    const WIN32_ERROR_NETNAME_DELETED: u32 = 64;
+    const WIN32_ERROR_BAD_NET_NAME: u32 = 67;
+    const WIN32_ERROR_OPERATION_ABORTED: u32 = 995;
+
+    match win32_error {
+        WIN32_ERROR_OPERATION_ABORTED => OverlappedErrorAction::Stop,
+        WIN32_ERROR_FILE_NOT_FOUND
+        | WIN32_ERROR_PATH_NOT_FOUND
+        | WIN32_ERROR_ACCESS_DENIED
+        | WIN32_ERROR_INVALID_HANDLE
+        | WIN32_ERROR_NETNAME_DELETED
+        | WIN32_ERROR_BAD_NET_NAME => OverlappedErrorAction::RescanAndStop,
+        // Includes ERROR_NOTIFY_ENUM_DIR (1022) and transient errors: trigger rescan and keep watching.
+        _ => OverlappedErrorAction::RescanAndContinue,
+    }
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{is_torrent_file_path, parse_notify_information_buffer, WatchSignal};
+    use super::{
+        classify_overlapped_error, is_torrent_file_path, parse_notify_information_buffer,
+        OverlappedErrorAction, WatchSignal,
+    };
     use std::{os::windows::ffi::OsStrExt, path::PathBuf, ptr, sync::Arc};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE,
-            INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
@@ -1128,11 +1307,24 @@ mod platform {
                     };
                     if ok == 0 {
                         let err = unsafe { GetLastError() };
-                        if err == ERROR_OPERATION_ABORTED {
-                            break 'outer;
+                        match classify_overlapped_error(err) {
+                            OverlappedErrorAction::Stop => break 'outer,
+                            OverlappedErrorAction::RescanAndStop => {
+                                let _ = signal_tx.send(WatchSignal::Rescan);
+                                break 'outer;
+                            }
+                            OverlappedErrorAction::RescanAndContinue => {
+                                tracing::debug!(
+                                    dir = %watch_dir.display(),
+                                    win32_error = err,
+                                    "ReadDirectoryChangesW overlapped error; rescanning and continuing"
+                                );
+                                if signal_tx.send(WatchSignal::Rescan).is_err() {
+                                    break 'outer;
+                                }
+                                continue 'outer;
+                            }
                         }
-                        let _ = signal_tx.send(WatchSignal::Rescan);
-                        break 'outer;
                     }
                     if transferred == 0 {
                         // Kernel notification buffer overflowed: trigger full rescan.
@@ -1256,5 +1448,43 @@ mod tests {
         fs::write(&first, b"existing").unwrap();
         let second = unique_added_path(&src).unwrap();
         assert_eq!(second, dir.path().join("release.torrent.added.1"));
+    }
+
+    #[test]
+    fn classify_overlapped_error_continues_on_notify_enum_dir_and_stops_on_fatal_errors() {
+        assert_eq!(
+            classify_overlapped_error(1022), // ERROR_NOTIFY_ENUM_DIR
+            OverlappedErrorAction::RescanAndContinue
+        );
+        assert_eq!(
+            classify_overlapped_error(995), // ERROR_OPERATION_ABORTED
+            OverlappedErrorAction::Stop
+        );
+        assert_eq!(
+            classify_overlapped_error(6), // ERROR_INVALID_HANDLE
+            OverlappedErrorAction::RescanAndStop
+        );
+        assert_eq!(
+            classify_overlapped_error(5), // ERROR_ACCESS_DENIED
+            OverlappedErrorAction::RescanAndStop
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_excludes_generic_permission_denied() {
+        assert!(is_sharing_or_lock_violation(&io::Error::from_raw_os_error(
+            32
+        )));
+        assert!(is_sharing_or_lock_violation(&io::Error::from_raw_os_error(
+            33
+        )));
+        assert!(!is_sharing_or_lock_violation(
+            &io::Error::from_raw_os_error(5)
+        ));
+        assert!(!is_sharing_or_lock_violation(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied"
+        )));
     }
 }

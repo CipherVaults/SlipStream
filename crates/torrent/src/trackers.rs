@@ -190,6 +190,14 @@ pub(crate) fn http_client(
     allow_loopback: bool,
     proxy: Option<&str>,
 ) -> Result<Client, TorrentError> {
+    http_client_bound(allow_loopback, proxy, None)
+}
+
+pub(crate) fn http_client_bound(
+    allow_loopback: bool,
+    proxy: Option<&str>,
+    bind_ip: Option<IpAddr>,
+) -> Result<Client, TorrentError> {
     let mut client = Client::builder()
         .no_proxy()
         // A private tracker's announce path or query can contain the user's passkey.
@@ -207,6 +215,9 @@ pub(crate) fn http_client(
             }
         }))
         .timeout(Duration::from_secs(15));
+    if let Some(ip) = bind_ip {
+        client = client.local_address(ip.to_canonical());
+    }
     if let Some(proxy) = proxy {
         // socks5 uses the local, checked resolver. socks5h would hand DNS to the proxy.
         client = client.proxy(
@@ -286,5 +297,41 @@ mod tests {
             .unwrap_err()
             .is_redirect());
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_client_bound_uses_specified_local_address() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let client = http_client_bound(true, None, Some(IpAddr::V4(Ipv4Addr::LOCALHOST))).unwrap();
+        let body = client
+            .get(format!("http://{addr}/announce"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        server.await.unwrap();
     }
 }

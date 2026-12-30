@@ -12,4 +12,10 @@ the first and last pieces of selected files ahead of file interiors. The
 storage backend receives a notification when the selected data is ready to seed.
 Torrent initialization checks honor per-torrent cancellation tokens so pausing,
 stopping, or removing an initializing torrent aborts promptly without leaking
-background tasks.
+background tasks, and `Session::delete` awaits initialization teardown before
+returning. `SessionOptions` also supports `bind_ip` (binding TCP listener,
+outgoing peer sockets, UDP/HTTP trackers, and DHT to a specific interface IP)
+and `offline_mode` (disabling listeners, DHT, UPnP, UDP trackers, and outgoing
+connects). Manual peer additions are stored behind a lock and applied on
+unpause / live transitions, and peer bans clean up in-flight requests and PEX
+state.

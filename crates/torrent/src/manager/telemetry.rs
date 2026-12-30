@@ -1,6 +1,6 @@
 use super::{
-    effective_file_priority, torrent_trackers, Entry, EntryState, FilePriority, ManagerInner,
-    TorrentFileSnapshot,
+    effective_file_priority, normalize_max_other_seeds, torrent_trackers, Entry, EntryState,
+    FilePriority, ManagerInner, TorrentFileSnapshot,
 };
 use crate::{TorrentError, TorrentVersion};
 use chrono::Utc;
@@ -185,17 +185,6 @@ impl Entry {
         if initialized && !state.bitmap_synced {
             self.sync_bitmap(manager, state, stats.unwrap());
         }
-        let finished = initialized && stats.is_some_and(|stats| stats.finished);
-        if initialized && state.reset_completion_after_recheck {
-            if !finished {
-                state.completed_at = None;
-            }
-            state.reset_completion_after_recheck = false;
-        }
-        if finished {
-            state.completed_at.get_or_insert_with(Utc::now);
-        }
-        let seeding_seconds = state.seeding_time().as_secs();
         let metadata = state.metadata.as_ref();
         let (total_bytes, downloaded_bytes) = metadata.map_or_else(
             || {
@@ -218,6 +207,21 @@ impl Entry {
                 (Some(total), downloaded)
             },
         );
+        let empty_selection_on_nonempty =
+            metadata.is_some_and(|meta| meta.total_bytes > 0 && total_bytes == Some(0));
+        let finished = initialized
+            && !empty_selection_on_nonempty
+            && stats.is_some_and(|stats| stats.finished);
+        if initialized && state.reset_completion_after_recheck {
+            if !finished {
+                state.completed_at = None;
+            }
+            state.reset_completion_after_recheck = false;
+        }
+        if finished {
+            state.completed_at.get_or_insert_with(Utc::now);
+        }
+        let seeding_seconds = state.seeding_time().as_secs();
         let error_message = state
             .error
             .clone()
@@ -227,12 +231,7 @@ impl Entry {
             TransferStatus::Failed
         } else {
             match engine_state {
-                Some(TorrentStatsState::Live)
-                    if finished && bitmap.completed_pieces() == bitmap.total_pieces() =>
-                {
-                    TransferStatus::Seeding
-                }
-                Some(TorrentStatsState::Live) if finished => TransferStatus::Completed,
+                Some(TorrentStatsState::Live) if finished => TransferStatus::Seeding,
                 Some(TorrentStatsState::Live) => TransferStatus::Active,
                 Some(TorrentStatsState::Paused) => TransferStatus::Paused,
                 Some(TorrentStatsState::Error) => TransferStatus::Failed,
@@ -317,6 +316,10 @@ impl Entry {
                 (download_speed_bps > 0).then(|| remaining.div_ceil(download_speed_bps))
             })
             .flatten();
+        let seed_count = state
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.other_seed_count());
         let snapshot = TransferSnapshot {
             id: self.id.clone(),
             kind: TransferKind::Torrent,
@@ -334,7 +337,7 @@ impl Entry {
             active_connections: u16::try_from(active_peers).unwrap_or(u16::MAX),
             max_connections: 0,
             active_peers,
-            seed_count: None,
+            seed_count,
             protocol_label: "BitTorrent".into(),
             format_tags,
             media_phase: None,
@@ -361,14 +364,8 @@ impl Entry {
             updated_at: state.updated_at,
         };
         state.seen_peers = seen_peers;
-        let seed_count = state
-            .handle
-            .as_ref()
-            .and_then(|handle| handle.other_seed_count());
-        let max_other_seeds = state
-            .options
-            .max_other_seeds
-            .or_else(|| *manager.global_max_other_seeds.read().unwrap());
+        let max_other_seeds = normalize_max_other_seeds(state.options.max_other_seeds)
+            .or_else(|| normalize_max_other_seeds(*manager.global_max_other_seeds.read().unwrap()));
         let web_seeds = metadata
             .map(|metadata| metadata.web_seeds.clone())
             .unwrap_or_default();

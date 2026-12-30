@@ -587,6 +587,7 @@ impl TorrentStateLive {
 
             if is_blocked_ip {
                 info!("Outgoing ip {outgoing_ip} for peer is in blocklist skipping");
+                state.peers.drop_peer(addr);
                 continue;
             }
 
@@ -715,11 +716,14 @@ impl TorrentStateLive {
             .filter(|addr| addr.ip().to_canonical() == target)
             .collect();
         let mut count = 0;
-        for addr in matching {
-            if let Some(peer) = self.peers.drop_peer(addr) {
+        let mut pieces_to_cancel: Vec<ValidPieceIndex> = Vec::new();
+        for addr in &matching {
+            if let Some(peer) = self.peers.drop_peer(*addr) {
                 count += 1;
                 match peer.get_state() {
                     PeerState::Live(live) => {
+                        pieces_to_cancel
+                            .extend(live.inflight_requests.iter().map(|req| req.piece_index));
                         let _ = live
                             .tx
                             .send(WriterRequest::Disconnect(Err(anyhow::anyhow!("peer banned"))));
@@ -732,6 +736,29 @@ impl TorrentStateLive {
                     _ => {}
                 }
             }
+        }
+
+        // Release both in-flight chunk requests and reserved inflight_pieces owned by the banned IP.
+        let mut g = self.lock_write("disconnect_peer_ip_cancel_inflight");
+        let inflight_for_ip: Vec<ValidPieceIndex> = g
+            .inflight_pieces
+            .iter()
+            .filter(|(_, inflight)| inflight.peer.ip().to_canonical() == target)
+            .map(|(piece_id, _)| *piece_id)
+            .collect();
+        for piece_id in inflight_for_ip {
+            g.inflight_pieces.remove(&piece_id);
+            pieces_to_cancel.push(piece_id);
+        }
+        if !pieces_to_cancel.is_empty() {
+            pieces_to_cancel.sort_unstable_by_key(|piece| piece.get());
+            pieces_to_cancel.dedup();
+            if let Ok(chunks) = g.get_chunks_mut() {
+                for piece_id in pieces_to_cancel {
+                    chunks.mark_piece_broken_if_not_have(piece_id);
+                }
+            }
+            self.new_pieces_notify.notify_waiters();
         }
         count
     }
@@ -823,9 +850,8 @@ impl TorrentStateLive {
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
         let mut g = self.lock_write("update_only_files");
         let ct = g.get_chunks_mut()?;
-        let hns =
-            ct.update_only_files(self.metadata.file_infos.iter().map(|f| f.len), only_files)?;
-        if !hns.finished() {
+        ct.update_only_files(self.metadata.file_infos.iter().map(|f| f.len), only_files)?;
+        if !ct.is_finished() {
             self.reconnect_all_not_needed_peers();
         }
         Ok(())
@@ -833,7 +859,9 @@ impl TorrentStateLive {
 
     // If we have all selected pieces but not necessarily all pieces.
     pub(crate) fn is_finished(&self) -> bool {
-        self.get_hns().map(|h| h.finished()).unwrap_or_default()
+        self.get_hns()
+            .map(|h| h.finished() && !(h.selected_bytes == 0 && self.lengths.total_length() > 0))
+            .unwrap_or_default()
     }
 
     fn has_active_streams_unfinished_files(&self, state: &TorrentStateLocked) -> bool {
@@ -1202,7 +1230,27 @@ impl PeerHandler {
         let mut pe = match peers.states.get_mut(&handle) {
             Some(peer) => TimedExistence::new(peer, "on_peer_died"),
             None => {
-                warn!("bug: peer not found in table. Forgetting it forever");
+                // Peer may have been dropped concurrently by disconnect_peer_ip (ban).
+                // Ensure any pieces reserved in inflight_pieces right before drop are released.
+                let mut g = self.state.lock_write("on_peer_died_dropped_cleanup");
+                let orphaned: Vec<ValidPieceIndex> = g
+                    .inflight_pieces
+                    .iter()
+                    .filter(|(_, inflight)| inflight.peer == handle)
+                    .map(|(piece_id, _)| *piece_id)
+                    .collect();
+                if !orphaned.is_empty() {
+                    for piece_id in &orphaned {
+                        g.inflight_pieces.remove(piece_id);
+                    }
+                    if let Ok(chunks) = g.get_chunks_mut() {
+                        for piece_id in orphaned {
+                            chunks.mark_piece_broken_if_not_have(piece_id);
+                        }
+                    }
+                    self.state.new_pieces_notify.notify_waiters();
+                }
+                debug!(peer = %handle, "peer already removed from table during on_peer_died");
                 return Ok(());
             }
         };
@@ -1212,14 +1260,32 @@ impl PeerHandler {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
-                for req in live.inflight_requests {
-                    trace!(
-                        "peer dead, marking chunk request cancelled, index={}, chunk={}",
-                        req.piece_index.get(),
-                        req.chunk_index
-                    );
-                    g.get_chunks_mut()?
-                        .mark_piece_broken_if_not_have(req.piece_index);
+                let mut to_cancel: Vec<ValidPieceIndex> = live
+                    .inflight_requests
+                    .iter()
+                    .map(|req| req.piece_index)
+                    .collect();
+                let owned_inflight: Vec<ValidPieceIndex> = g
+                    .inflight_pieces
+                    .iter()
+                    .filter(|(_, inflight)| inflight.peer == handle)
+                    .map(|(piece_id, _)| *piece_id)
+                    .collect();
+                for piece_id in owned_inflight {
+                    g.inflight_pieces.remove(&piece_id);
+                    to_cancel.push(piece_id);
+                }
+                if !to_cancel.is_empty() {
+                    to_cancel.sort_unstable_by_key(|piece| piece.get());
+                    to_cancel.dedup();
+                    let chunks = g.get_chunks_mut()?;
+                    for piece_id in to_cancel {
+                        trace!(
+                            "peer dead, marking piece cancelled, index={}",
+                            piece_id.get()
+                        );
+                        chunks.mark_piece_broken_if_not_have(piece_id);
+                    }
                     self.state.new_pieces_notify.notify_waiters();
                 }
             }
@@ -1236,6 +1302,18 @@ impl PeerHandler {
                 return Ok(());
             }
         };
+
+        let is_blocked = self
+            .state
+            .shared
+            .session
+            .upgrade()
+            .is_some_and(|session| session.is_peer_blocked(handle.ip()));
+        if is_blocked {
+            drop(pe);
+            self.state.peers.drop_peer(handle);
+            return Ok(());
+        }
 
         let _error = match error {
             Some(e) => e,

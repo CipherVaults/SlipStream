@@ -417,7 +417,8 @@ impl ChunkTracker {
     }
 
     pub(crate) fn is_finished(&self) -> bool {
-        self.get_hns().finished()
+        let hns = self.get_hns();
+        hns.finished() && !(hns.selected_bytes == 0 && self.lengths.total_length() > 0)
     }
 
     pub fn per_file_have_bytes(&self) -> &[u64] {
@@ -673,5 +674,13 @@ mod tests {
         assert!(ct.queue_pieces[0]);
         assert!(ct.queue_pieces[1]);
         assert!(ct.queue_pieces[2]);
+
+        // Empty selection on a non-empty torrent must never report finished.
+        let empty_hns = ct
+            .update_only_files(all_files, &HashSet::new())
+            .unwrap();
+        assert_eq!(empty_hns.selected_bytes, 0);
+        assert_eq!(empty_hns.needed_bytes, 0);
+        assert!(!ct.is_finished());
     }
 }
