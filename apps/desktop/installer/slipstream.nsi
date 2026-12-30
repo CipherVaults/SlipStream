@@ -316,4 +316,5 @@ Section "Uninstall"
   ${EndIf}
   DeleteRegValue HKCU "Software\SlipStream" "PrevMagnetCommand"
   DeleteRegValue HKCU "Software\SlipStream" "MagnetAddedUrlProtocol"
+  DeleteRegKey /ifempty HKCU "Software\SlipStream"
 SectionEnd

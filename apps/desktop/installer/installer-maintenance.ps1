@@ -379,7 +379,8 @@ function Remove-AppData([string]$Root) {
     if ((Get-SafeItem $Root) -isnot [IO.DirectoryInfo]) { return }
     $files = @(
         'settings.json', 'settings.json.bak', 'slipstream.sqlite', 'slipstream.sqlite-wal',
-        'slipstream.sqlite-shm', 'slipstream.sqlite-journal', 'session.token', 'control.token',
+        'slipstream.sqlite-shm', 'slipstream.sqlite-journal', 'stats.sqlite', 'stats.sqlite-wal',
+        'stats.sqlite-shm', 'stats.sqlite-journal', 'session.token', 'control.token',
         'local-picker.token', 'vault.dat', 'vault.dat.bak', 'dht.json',
         'rss_seen.json', 'rss_seen.json.bak', 'transfer_meta.json', 'transfer_meta.json.bak',
         'dismissed-http.json', 'dismissed-http.json.bak'
@@ -387,7 +388,7 @@ function Remove-AppData([string]$Root) {
     foreach ($file in $files) { Remove-OwnedFile (Join-Path $Root $file) }
 
     foreach ($item in Get-ChildItem -LiteralPath $Root -File -Force) {
-        if ($item.Name -match '^(?:settings\.json|vault\.dat|rss_seen\.json|transfer_meta\.json|dismissed-http\.json)\.corrupt\.[^.].*$') {
+        if ($item.Name -match '^(?:settings\.json|vault\.dat|rss_seen\.json|transfer_meta\.json|dismissed-http\.json|stats\.sqlite(?:-(?:wal|shm|journal))?)\.corrupt\.[^.].*$') {
             Remove-OwnedFile $item.FullName
         }
     }
@@ -415,10 +416,11 @@ function Remove-OwnedCache([string]$Path, [string]$Kind) {
         $name = $item.Name
         if ($item -is [IO.FileInfo]) {
             $pattern = switch ($Kind) {
-                'dht-state' { '^dht(?:-state)?\.json(?:\.tmp)?$' }
-                'torrent-state' { '^(?:session\.json(?:\.tmp)?|[a-f0-9]{40}(?:\.torrent|\.bitv))$' }
+                'dht-state' { '^dht(?:-state)?\.json(?:\.tmp(?:\.\d+)?)?$' }
+                'torrent-state' { '^(?:session\.json(?:\.tmp)?|banned_ips\.json(?:\.tmp[A-Za-z0-9._-]*)?|[a-f0-9]{40}(?:\.torrent|\.bitv)|\.tmp[A-Za-z0-9]{6})$' }
+                'torrent-state entry' { '^(?:(?:active|ownership|usage)\.json(?:\.tmp[A-Za-z0-9._-]*)?|manifest\.torrent(?:\.tmp[A-Za-z0-9._-]*)?|[A-Za-z0-9._-]+\.tmp|\.tmp[A-Za-z0-9]{6})$' }
                 'yt-dlp-cache section' { '^[A-Za-z0-9._%+-]+\.json$' }
-                'updates transaction' { '^(?:SlipStream_[0-9.]+_x64-setup\.exe|installer\.exe)(?:\.sig)?$' }
+                'updates transaction' { '^(?:SlipStream-update\.exe|SlipStream_[0-9.]+_x64-setup\.exe|installer\.exe)(?:\.sig)?$' }
                 'helper' { '^(?:versions\.json|manifest-[a-f0-9-]{36}\.tmp)$' }
                 'helper version' { '^(?:(?:yt-dlp|ffmpeg|ffprobe|gallery-dl|node|deno|bun)\.exe|archive\.download)$' }
                 default { '^$' }
@@ -426,10 +428,11 @@ function Remove-OwnedCache([string]$Path, [string]$Kind) {
             if ($name -match $pattern) { Remove-OwnedFile $item.FullName }
         } elseif ($item -is [IO.DirectoryInfo]) {
             $child = switch ($Kind) {
+                'torrent-state' { if ($name -match '^[a-f0-9]{40}$') { 'torrent-state entry' } }
                 'yt-dlp-cache' {
                     if ($name -match '^(?:youtube-[a-z0-9_-]+|yt-dlp|youtubei|sponsorspace)$') { 'yt-dlp-cache section' }
                 }
-                'updates' { if ($name -match '^update-[a-f0-9-]{36}$') { 'updates transaction' } }
+                'updates' { if ($name -match '^update-(?:[a-f0-9-]{36}|\d+)$') { 'updates transaction' } }
                 'bin\versions' {
                     if ($name -match '^(?:yt-dlp|ffmpeg|gallery-dl|node|deno|bun)$') { 'helper' }
                 }
@@ -441,22 +444,41 @@ function Remove-OwnedCache([string]$Path, [string]$Kind) {
     Remove-EmptyDirectory $Path
 }
 
+function Get-DataRoots([string]$Root, [string]$LocalAppData = $env:LOCALAPPDATA) {
+    $normalizedRoot = Get-NormalPath $Root
+    $data = Get-NormalPath (Join-Path $LocalAppData 'SlipStream')
+    $unique = @($normalizedRoot, $data | Sort-Object -Unique)
+    return ,([string[]]$unique)
+}
+
+function Invoke-MaintenanceAction(
+    [string]$Action,
+    [string]$Root,
+    [string]$LocalAppData = $env:LOCALAPPDATA,
+    [string]$RegistryBase = 'Software'
+) {
+    $normalizedRoot = Get-NormalPath $Root
+    switch ($Action) {
+        Unlock { Wait-OwnedExecutables $normalizedRoot }
+        Record { Write-InstallManifest $normalizedRoot }
+        Remove {
+            $dataRoots = Get-DataRoots $normalizedRoot $LocalAppData
+            Remove-ProgramFiles $normalizedRoot
+            Remove-UserRegistrations $normalizedRoot $dataRoots $RegistryBase
+        }
+        Purge {
+            $dataRoots = Get-DataRoots $normalizedRoot $LocalAppData
+            Remove-UserRegistrations $normalizedRoot $dataRoots $RegistryBase
+            Remove-OwnedFile (Join-Path $normalizedRoot $programManifest)
+            foreach ($directory in $dataRoots) { Remove-AppData $directory }
+        }
+        default { throw 'Missing maintenance action.' }
+    }
+}
+
 if (-not $Library) {
     try {
-        $root = Get-NormalPath $env:SLIPSTREAM_INSTDIR
-        switch ($Action) {
-            Unlock { Wait-OwnedExecutables $root }
-            Record { Write-InstallManifest $root }
-            Remove { Remove-ProgramFiles $root }
-            Purge {
-                $data = Get-NormalPath (Join-Path $env:LOCALAPPDATA 'SlipStream')
-                $dataRoots = @($root, $data) | Sort-Object -Unique
-                Remove-UserRegistrations $root $dataRoots
-                foreach ($directory in $dataRoots) { Remove-AppData $directory }
-                Remove-OwnedFile (Join-Path $root $programManifest)
-            }
-            default { throw 'Missing maintenance action.' }
-        }
+        Invoke-MaintenanceAction -Action $Action -Root $env:SLIPSTREAM_INSTDIR
     } catch {
         [Console]::Error.WriteLine($_.Exception.Message)
         if ($_.InvocationInfo -and $_.InvocationInfo.PositionMessage) {
