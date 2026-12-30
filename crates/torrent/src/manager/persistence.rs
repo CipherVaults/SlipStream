@@ -5,7 +5,7 @@ use super::{
 use crate::{
     magnet::parse_magnet_uri_with_loopback,
     metadata::parse_wire_metadata_with_loopback,
-    ownership::{atomic_write, read_json, save_json},
+    ownership::{atomic_write, read_json, save_json, TorrentOwnershipStore},
     storage::{open_regular_file, payload_identity, validate_save_directory},
     TorrentError, MAX_TORRENT_BYTES,
 };
@@ -13,9 +13,10 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use slipstream_protocol::TransferStatus;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read, Write},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -39,7 +40,28 @@ pub(super) struct Usage {
     pub(super) seeding_millis: u64,
 }
 
+const BANNED_IPS_FILE: &str = "banned_ips.json";
+
+pub(super) fn load_banned_ips(
+    ownership: &TorrentOwnershipStore,
+) -> Result<HashSet<IpAddr>, TorrentError> {
+    let path = ownership.directory().join(BANNED_IPS_FILE);
+    let saved: Option<Vec<IpAddr>> = read_json(&path)?;
+    Ok(saved
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .collect())
+}
+
 impl ManagerInner {
+    pub(super) fn persist_banned_ips(&self) -> Result<(), TorrentError> {
+        let mut peers: Vec<IpAddr> = self.banned_ips.read().unwrap().iter().copied().collect();
+        peers.sort_unstable();
+        let path = self.ownership.directory().join(BANNED_IPS_FILE);
+        save_json(&path, &peers)
+    }
+
     pub(super) fn persist_registration(&self, entry: &Entry) -> Result<(), TorrentError> {
         self.persist_registration_in(entry, None)
     }

@@ -107,6 +107,7 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
     pub(crate) init_cancel: Option<CancellationToken>,
+    pub(crate) init_done: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[derive(Default)]
@@ -118,7 +119,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub output_folder: PathBuf,
     pub disk_write_queue: Option<DiskWorkQueueSender>,
     pub ratelimits: LimitsConfig,
-    pub initial_peers: Vec<SocketAddr>,
+    pub initial_peers: parking_lot::RwLock<Vec<SocketAddr>>,
     pub first_and_last_pieces_first: std::sync::atomic::AtomicBool,
     pub sequential_download: std::sync::atomic::AtomicBool,
     pub file_priorities: parking_lot::RwLock<Option<Vec<usize>>>,
@@ -238,13 +239,36 @@ impl ManagedTorrent {
     }
 
     pub fn add_peer(&self, addr: SocketAddr) -> anyhow::Result<bool> {
-        let Some(live) = self.live() else {
+        if self
+            .shared
+            .session
+            .upgrade()
+            .is_some_and(|session| session.is_peer_blocked(addr.ip()))
+        {
             return Ok(false);
+        }
+        let inserted = {
+            let mut peers = self.shared.options.initial_peers.write();
+            if peers.contains(&addr) {
+                false
+            } else {
+                peers.push(addr);
+                true
+            }
         };
-        live.add_peer(addr)
+        if let Some(live) = self.live() {
+            return live.add_peer(addr);
+        }
+        Ok(inserted)
     }
 
     pub fn disconnect_peer_ip(&self, ip: std::net::IpAddr) -> usize {
+        let target = ip.to_canonical();
+        self.shared
+            .options
+            .initial_peers
+            .write()
+            .retain(|peer| peer.ip().to_canonical() != target);
         self.live()
             .map_or(0, |live| live.disconnect_peer_ip(ip))
     }
@@ -365,16 +389,27 @@ impl ManagedTorrent {
                     bail!("torrent is already live");
                 }
                 ManagedTorrentState::Initializing(init) => {
+                    struct InitDoneGuard(tokio::sync::watch::Sender<bool>);
+                    impl Drop for InitDoneGuard {
+                        fn drop(&mut self) {
+                            let _ = self.0.send(true);
+                        }
+                    }
+
                     let init = init.clone();
                     let t = t.clone();
                     let span = t.shared().span.clone();
                     let token = token.clone();
+                    let (init_done_tx, init_done_rx) = tokio::sync::watch::channel(false);
+                    let init_done_guard = InitDoneGuard(init_done_tx);
                     g.init_cancel = Some(token.clone());
+                    g.init_done = Some(init_done_rx);
 
                     spawn_with_cancel(
                         error_span!(parent: span.clone(), "initialize_and_start"),
                         token.clone(),
                         async move {
+                            let _init_done_guard = init_done_guard;
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
                             let _permit = concurrent_init_semaphore
@@ -440,6 +475,10 @@ impl ManagedTorrent {
                     t.state_change_notify.notify_waiters();
 
                     spawn_fatal_errors_receiver(t, rx, token);
+                    let queued_peers: Vec<SocketAddr> = t.shared.options.initial_peers.read().clone();
+                    for peer in queued_peers {
+                        let _ = live.add_peer(peer);
+                    }
                     if let Some(peer_rx) = peer_rx {
                         spawn_peer_adder(&live, peer_rx);
                     }
@@ -508,6 +547,26 @@ impl ManagedTorrent {
         was_initializing
     }
 
+    /// Cancels any in-flight `Initializing` check/start task and awaits its full
+    /// completion (including any blocking hash-check or preallocation closure).
+    pub async fn cancel_and_wait_initialization(&self) {
+        let mut init_done = {
+            let mut g = self.locked.write();
+            g.paused = true;
+            let was_initializing = matches!(g.state, ManagedTorrentState::Initializing(_));
+            if let Some(cancel) = g.init_cancel.take() {
+                cancel.cancel();
+            }
+            if was_initializing {
+                self.state_change_notify.notify_waiters();
+            }
+            g.init_done.clone()
+        };
+        if let Some(rx) = init_done.as_mut() {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    }
+
     /// Pause the torrent if it's live.
     pub(crate) fn pause(&self) -> anyhow::Result<()> {
         let mut g = self.locked.write();
@@ -562,7 +621,7 @@ impl ManagedTorrent {
                     let hns = p.hns();
                     resp.total_bytes = hns.total();
                     resp.progress_bytes = hns.progress();
-                    resp.finished = hns.finished();
+                    resp.finished = p.chunk_tracker.is_finished();
                     resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
                 }
                 ManagedTorrentState::Live(l) => {
@@ -571,7 +630,7 @@ impl ManagedTorrent {
                     let hns = l.get_hns().unwrap_or_default();
                     resp.total_bytes = hns.total();
                     resp.progress_bytes = hns.progress();
-                    resp.finished = hns.finished();
+                    resp.finished = l.is_finished();
                     resp.uploaded_bytes = l.get_uploaded_bytes();
                     resp.file_progress = l
                         .lock_read("file_progress")

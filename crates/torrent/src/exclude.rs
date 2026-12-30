@@ -245,7 +245,6 @@ fn pattern_matches(pattern: &str, path: &str, basename: &str, case_insensitive: 
         match_path_segments(&pat_segments, &path_segments, case_insensitive)
     } else {
         match_segment_glob(pattern, basename, case_insensitive)
-            || match_segment_glob(pattern, path, case_insensitive)
     }
 }
 
@@ -451,5 +450,22 @@ mod tests {
         let pattern = ExcludedFilePatterns::new(["*a*a*a*a*a*a*a*a*a*a*b"]);
         let candidate = "a".repeat(200);
         assert!(!pattern.is_excluded(&candidate));
+    }
+
+    #[test]
+    fn basename_only_globs_do_not_match_across_directory_separators() {
+        let patterns = ExcludedFilePatterns::new(["sample*", "a?b"]).with_case_insensitive(true);
+
+        // Basename matches still work for root and nested files.
+        assert!(patterns.is_excluded("sample.mkv"));
+        assert!(patterns.is_excluded("extras/SampleClip.mkv"));
+        assert!(patterns.is_excluded("axb"));
+        assert!(patterns.is_excluded("nested/a1b"));
+
+        // Slash-less patterns must NEVER match across `/` directory boundaries.
+        assert!(!patterns.is_excluded("sample/movie.mkv"));
+        assert!(!patterns.is_excluded("Sample/nested/feature.mkv"));
+        assert!(!patterns.is_excluded("a/b"));
+        assert!(!patterns.is_excluded("dir/a/b"));
     }
 }

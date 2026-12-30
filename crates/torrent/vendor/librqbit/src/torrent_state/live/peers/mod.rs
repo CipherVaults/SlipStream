@@ -92,6 +92,13 @@ impl PeerStates {
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.peers.dec(s);
+        if matches!(s, PeerState::Live(..)) {
+            let mut live_outgoing = self.live_outgoing_peers.write();
+            live_outgoing.remove(&handle);
+            if let Some(addr) = p.outgoing_address {
+                live_outgoing.remove(&addr);
+            }
+        }
 
         Some(p)
     }
@@ -169,5 +176,38 @@ impl PeerStates {
                     })));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librqbit_core::hash_id::Id20;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn drop_peer_removes_live_peer_from_pex_live_outgoing_peers() {
+        let peers = PeerStates {
+            session_stats: Arc::new(AtomicSessionStats::default()),
+            live_outgoing_peers: RwLock::new(HashSet::new()),
+            stats: AggregatePeerStatsAtomic::default(),
+            states: DashMap::new(),
+        };
+        let addr = SocketAddr::new(Ipv4Addr::new(198, 51, 100, 10).into(), 6881);
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        let (_rx, _tx) = peers.mark_peer_connecting(addr).unwrap();
+        peers.with_peer_mut(addr, "test_live", |peer| {
+            peer.stats
+                .counters
+                .outgoing_connections
+                .fetch_add(1, Ordering::Relaxed);
+            peer.connecting_to_live(Id20::new([7u8; 20]), &peers);
+        });
+        assert!(peers.live_outgoing_peers.read().contains(&addr));
+
+        assert!(peers.drop_peer(addr).is_some());
+        assert!(!peers.live_outgoing_peers.read().contains(&addr));
+        assert_eq!(peers.stats().live, 0);
     }
 }

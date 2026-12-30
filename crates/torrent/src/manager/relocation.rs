@@ -144,13 +144,35 @@ pub(super) struct RenamePlanItem {
     pub(super) dst: PathBuf,
 }
 
+pub(super) struct UnrevertedRename {
+    pub(super) file_index: usize,
+    pub(super) new_relative: String,
+    pub(super) dst: PathBuf,
+    pub(super) identity: FileIdentity,
+}
+
+pub(super) struct RenameEntriesFailure {
+    pub(super) error: TorrentError,
+    pub(super) unreverted: Vec<UnrevertedRename>,
+}
+
 pub(super) fn rename_entries(
     save_dir: &Path,
     base_save_dir: &Path,
     items: &[RenamePlanItem],
     files: &PayloadFiles,
-) -> Result<Vec<(usize, PathBuf, FileIdentity)>, TorrentError> {
-    let mut completed: Vec<(usize, PathBuf, String, PathBuf, PayloadRecord)> = Vec::new();
+) -> Result<Vec<(usize, PathBuf, FileIdentity)>, RenameEntriesFailure> {
+    rename_entries_with_op(save_dir, base_save_dir, items, files, rename_noreplace)
+}
+
+fn rename_entries_with_op(
+    save_dir: &Path,
+    base_save_dir: &Path,
+    items: &[RenamePlanItem],
+    files: &PayloadFiles,
+    mut rename_op: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<Vec<(usize, PathBuf, FileIdentity)>, RenameEntriesFailure> {
+    let mut completed: Vec<(usize, PathBuf, String, String, PathBuf, PayloadRecord)> = Vec::new();
     let mut updated_identities: Vec<(usize, PathBuf, FileIdentity)> = Vec::new();
 
     for item in items {
@@ -158,16 +180,21 @@ pub(super) fn rename_entries(
             validate_output(save_dir, &item.src)?;
             let parent = item.dst.parent().ok_or(PathSecurityError::EscapesBaseDir)?;
             validate_output(save_dir, parent)?;
-            match fs::symlink_metadata(&item.dst) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        format!("rename destination exists: {}", item.dst.display()),
-                    )
-                    .into());
+            let src_key = path_key(&item.src)?;
+            let dst_key = path_key(&item.dst)?;
+            let is_case_only = src_key == dst_key;
+            if !is_case_only {
+                match fs::symlink_metadata(&item.dst) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            format!("rename destination exists: {}", item.dst.display()),
+                        )
+                        .into());
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
             }
             validate_output(save_dir, &item.dst)?;
 
@@ -181,7 +208,6 @@ pub(super) fn rename_entries(
             let identity = payload_identity(&source)?;
             drop(source);
 
-            let src_key = path_key(&item.src)?;
             let mut record = files
                 .lock()
                 .files
@@ -192,11 +218,11 @@ pub(super) fn rename_entries(
 
             create_payload_dirs(parent, base_save_dir, files)?;
             validate_output(save_dir, &item.dst)?;
-            rename_noreplace(&item.src, &item.dst)?;
+            rename_op(&item.src, &item.dst)?;
             let new_identity = published_identity(&item.dst, identity)?;
             record.identity = new_identity;
 
-            let dst_key = path_key(&item.dst)?;
+            let updated_dst_key = path_key(&item.dst)?;
             {
                 let mut state = files.lock();
                 let mut owned = state
@@ -205,7 +231,7 @@ pub(super) fn rename_entries(
                     .ok_or_else(|| replaced(&item.dst))?;
                 owned.relative_path = PathBuf::from(&item.new_relative);
                 owned.record = record;
-                state.files.insert(dst_key, owned);
+                state.files.insert(updated_dst_key, owned);
             }
 
             Ok(Some((record, new_identity)))
@@ -217,6 +243,7 @@ pub(super) fn rename_entries(
                     item.file_index,
                     item.src.clone(),
                     item.old_relative.clone(),
+                    item.new_relative.clone(),
                     item.dst.clone(),
                     record,
                 ));
@@ -224,31 +251,73 @@ pub(super) fn rename_entries(
             }
             Ok(None) => {}
             Err(error) => {
-                for (_, src, old_relative, dst, record) in completed.into_iter().rev() {
-                    if let (Ok(dst_key), Ok(src_key)) = (path_key(&dst), path_key(&src)) {
+                let mut rollback_errors = Vec::new();
+                let mut unreverted = Vec::new();
+                for (file_index, src, old_relative, new_relative, dst, record) in
+                    completed.into_iter().rev()
+                {
+                    let rollback_res = (|| -> Result<(), TorrentError> {
+                        let dst_key = path_key(&dst)?;
+                        let src_key = path_key(&src)?;
                         if let Some(parent) = src.parent() {
-                            let _ = create_payload_dirs(parent, base_save_dir, files);
+                            create_payload_dirs(parent, base_save_dir, files)?;
                         }
-                        if rename_noreplace(&dst, &src).is_ok() {
-                            if let Ok(restored_id) = published_identity(&src, record.identity) {
-                                let mut state = files.lock();
-                                if let Some(mut owned) = state.files.remove(&dst_key) {
-                                    owned.relative_path = PathBuf::from(old_relative);
-                                    owned.record.identity = restored_id;
-                                    state.files.insert(src_key, owned);
-                                }
-                            }
+                        rename_op(&dst, &src)?;
+                        let restored_id = published_identity(&src, record.identity)?;
+                        let mut state = files.lock();
+                        if let Some(mut owned) = state.files.remove(&dst_key) {
+                            owned.relative_path = PathBuf::from(old_relative);
+                            owned.record.identity = restored_id;
+                            state.files.insert(src_key, owned);
                         }
+                        Ok(())
+                    })();
+                    if let Err(rollback_err) = rollback_res {
+                        rollback_errors.push(format!("{}: {rollback_err}", dst.display()));
+                        unreverted.push(UnrevertedRename {
+                            file_index,
+                            new_relative,
+                            dst,
+                            identity: record.identity,
+                        });
                     }
                 }
-                let _ = files.save();
-                let _ = cleanup_created_dirs(base_save_dir, files);
-                return Err(error);
+                if let Err(save_err) = files.save() {
+                    rollback_errors.push(format!("ownership save: {save_err}"));
+                }
+                if let Err(cleanup_err) = cleanup_created_dirs(base_save_dir, files) {
+                    tracing::debug!(%cleanup_err, "could not clean up directories after rename rollback");
+                }
+                let final_error = if rollback_errors.is_empty() {
+                    error
+                } else {
+                    TorrentError::Session(format!(
+                        "{error}. Rename rollback failed for {}",
+                        rollback_errors.join(", ")
+                    ))
+                };
+                return Err(RenameEntriesFailure {
+                    error: final_error,
+                    unreverted,
+                });
             }
         }
     }
 
-    files.save()?;
+    if let Err(error) = files.save() {
+        let unreverted = completed
+            .into_iter()
+            .map(
+                |(file_index, _, _, new_relative, dst, record)| UnrevertedRename {
+                    file_index,
+                    new_relative,
+                    dst,
+                    identity: record.identity,
+                },
+            )
+            .collect();
+        return Err(RenameEntriesFailure { error, unreverted });
+    }
     if let Err(error) = cleanup_created_dirs(base_save_dir, files) {
         tracing::debug!(%error, "could not clean up empty directories after rename");
     }
@@ -424,6 +493,153 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"original payload");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rename_entries_collects_rollback_errors_and_reports_unreverted_paths() {
+        use crate::ownership::{OwnedFile, TorrentOwnershipStore};
+
+        let root = tempdir().unwrap();
+        let save_dir = root.path().join("pack");
+        fs::create_dir_all(&save_dir).unwrap();
+        let state_dir = root.path().join(".state");
+        let store = TorrentOwnershipStore::open(&state_dir).unwrap();
+        let files = store.load(&"b".repeat(40)).unwrap();
+
+        let src_a = save_dir.join("a.bin");
+        let src_b = save_dir.join("b.bin");
+        let dst_a = save_dir.join("moved_a.bin");
+        let dst_b = save_dir.join("moved_b.bin");
+        fs::write(&src_a, b"aaa").unwrap();
+        fs::write(&src_b, b"bbb").unwrap();
+        // Existing collision at dst_b triggers rollback of a.bin!
+        fs::write(&dst_b, b"blocker").unwrap();
+
+        let id_a = payload_identity(&open_regular_file(&src_a).unwrap()).unwrap();
+        let id_b = payload_identity(&open_regular_file(&src_b).unwrap()).unwrap();
+        {
+            let mut state = files.lock();
+            state.files.insert(
+                path_key(&src_a).unwrap(),
+                OwnedFile {
+                    file_index: 0,
+                    relative_path: PathBuf::from("a.bin"),
+                    record: PayloadRecord {
+                        identity: id_a,
+                        user_approved_existing: false,
+                    },
+                },
+            );
+            state.files.insert(
+                path_key(&src_b).unwrap(),
+                OwnedFile {
+                    file_index: 1,
+                    relative_path: PathBuf::from("b.bin"),
+                    record: PayloadRecord {
+                        identity: id_b,
+                        user_approved_existing: false,
+                    },
+                },
+            );
+        }
+
+        let plan = vec![
+            RenamePlanItem {
+                file_index: 0,
+                old_relative: "a.bin".into(),
+                new_relative: "moved_a.bin".into(),
+                src: src_a.clone(),
+                dst: dst_a.clone(),
+            },
+            RenamePlanItem {
+                file_index: 1,
+                old_relative: "b.bin".into(),
+                new_relative: "moved_b.bin".into(),
+                src: src_b.clone(),
+                dst: dst_b.clone(),
+            },
+        ];
+        // Clean rollback succeeds when dst_b already exists.
+        let clean_err = rename_entries(&save_dir, root.path(), &plan, &files)
+            .err()
+            .unwrap();
+        assert!(clean_err.unreverted.is_empty());
+        assert!(src_a.is_file());
+        assert!(!dst_a.exists());
+
+        // Simulated rollback failure on moved_a.bin -> a.bin must surface rollback error
+        // and report moved_a.bin as unreverted while keeping ownership aligned with disk.
+        let failure = rename_entries_with_op(&save_dir, root.path(), &plan, &files, |s, d| {
+            if s == dst_a && d == src_a {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "simulated rollback lock",
+                ));
+            }
+            rename_noreplace(s, d)
+        })
+        .err()
+        .unwrap();
+        let message = failure.error.to_string();
+        assert!(
+            message.contains("Rename rollback failed")
+                && message.contains("simulated rollback lock"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(failure.unreverted.len(), 1);
+        assert_eq!(failure.unreverted[0].file_index, 0);
+        assert_eq!(failure.unreverted[0].new_relative, "moved_a.bin");
+        assert_eq!(failure.unreverted[0].dst, dst_a);
+        assert!(dst_a.is_file());
+        assert!(files.lock().files.contains_key(&path_key(&dst_a).unwrap()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_entries_allows_case_only_rename_on_windows() {
+        use crate::ownership::{OwnedFile, TorrentOwnershipStore};
+
+        let root = tempdir().unwrap();
+        let save_dir = root.path().join("pack");
+        fs::create_dir_all(&save_dir).unwrap();
+        let state_dir = root.path().join(".state");
+        let store = TorrentOwnershipStore::open(&state_dir).unwrap();
+        let files = store.load(&"c".repeat(40)).unwrap();
+
+        let src = save_dir.join("movie.mkv");
+        let dst = save_dir.join("Movie.mkv");
+        fs::write(&src, b"cinema").unwrap();
+        let id = payload_identity(&open_regular_file(&src).unwrap()).unwrap();
+        files.lock().files.insert(
+            path_key(&src).unwrap(),
+            OwnedFile {
+                file_index: 0,
+                relative_path: PathBuf::from("movie.mkv"),
+                record: PayloadRecord {
+                    identity: id,
+                    user_approved_existing: false,
+                },
+            },
+        );
+
+        let plan = vec![RenamePlanItem {
+            file_index: 0,
+            old_relative: "movie.mkv".into(),
+            new_relative: "Movie.mkv".into(),
+            src: src.clone(),
+            dst: dst.clone(),
+        }];
+        let updated = rename_entries(&save_dir, root.path(), &plan, &files)
+            .ok()
+            .expect("case-only rename on Windows must succeed");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].1, dst);
+        let names: Vec<String> = fs::read_dir(&save_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["Movie.mkv".to_owned()]);
+        assert_eq!(fs::read(&dst).unwrap(), b"cinema");
     }
 }
 

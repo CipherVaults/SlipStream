@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{atomic::AtomicUsize, Arc},
     time::Duration,
@@ -12,6 +12,10 @@ use crate::{
     api::TorrentIdOrHash,
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
     blocklist,
+    bound_tracker_comms::{
+        BoundTrackerComms, BoundUdpTrackerClient, TorrentStatsProvider, TrackerCommsStats,
+        TrackerCommsStatsState,
+    },
     dht_utils::{read_metainfo_from_peer_receiver, ReadMetainfoResult},
     limits::{Limits, LimitsConfig},
     merge_streams::merge_streams,
@@ -62,7 +66,6 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, error_span, info, trace, warn, Instrument, Span};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -107,11 +110,14 @@ pub struct Session {
 
     // Network
     peer_id: Id20,
+    bind_ip: Option<IpAddr>,
+    offline_mode: bool,
+    tcp_listen_addr: Option<SocketAddr>,
     tcp_listen_port: Option<u16>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
-    udp_tracker_client: UdpTrackerClient,
+    udp_tracker_client: Option<BoundUdpTrackerClient>,
 
     // Lifecycle management
     cancellation_token: CancellationToken,
@@ -440,6 +446,14 @@ pub struct SessionOptions {
     pub metadata_paths: Option<MetadataPaths>,
     pub tracker_http_client: Option<reqwest::Client>,
 
+    /// Optional local unicast IP address to bind TCP listener, outgoing peer sockets,
+    /// UDP tracker socket, HTTP tracker client, and DHT socket (for VPN interface binding).
+    pub bind_ip: Option<IpAddr>,
+
+    /// Start the session in strict offline/blocked mode (no TCP listener, no DHT,
+    /// no UPnP, no UDP tracker socket, and outgoing peer connections rejected).
+    pub offline_mode: bool,
+
     // The list of tracker URLs to always use for each torrent.
     pub trackers: HashSet<url::Url>,
 
@@ -449,16 +463,26 @@ pub struct SessionOptions {
 
 async fn create_tcp_listener(
     port_range: std::ops::Range<u16>,
-) -> anyhow::Result<(TcpListener, u16)> {
+    bind_ip: Option<IpAddr>,
+) -> anyhow::Result<(TcpListener, SocketAddr, u16)> {
+    let bind_ip = bind_ip
+        .map(|ip| ip.to_canonical())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     for port in port_range.clone() {
-        match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(l) => return Ok((l, port)),
+        match TcpListener::bind((bind_ip, port)).await {
+            Ok(l) => {
+                let local_addr = l
+                    .local_addr()
+                    .unwrap_or_else(|_| SocketAddr::new(bind_ip, port));
+                let actual_port = local_addr.port();
+                return Ok((l, local_addr, actual_port));
+            }
             Err(e) => {
-                debug!("error listening on port {port}: {e:#}")
+                debug!("error listening on {bind_ip}:{port}: {e:#}")
             }
         }
     }
-    bail!("no free TCP ports in range {port_range:?}");
+    bail!("no free TCP ports in range {port_range:?} on {bind_ip}");
 }
 
 fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
@@ -524,21 +548,35 @@ impl Session {
                 warn!("uploading disabled");
             }
 
-            let (tcp_listener, tcp_listen_port) =
-                if let Some(port_range) = opts.listen_port_range.clone() {
-                    let (l, p) = create_tcp_listener(port_range)
-                        .await
-                        .context("error listening on TCP")?;
-                    info!("Listening on 0.0.0.0:{p} for incoming peer connections");
-                    (Some(l), Some(p))
-                } else {
-                    (None, None)
-                };
+            let bind_ip = opts.bind_ip.map(|ip| ip.to_canonical());
+            let offline_mode = opts.offline_mode;
 
-            let dht = if opts.disable_dht {
+            let (tcp_listener, tcp_listen_addr, tcp_listen_port) = if offline_mode {
+                (None, None, None)
+            } else if let Some(port_range) = opts.listen_port_range.clone() {
+                let (l, addr, p) = create_tcp_listener(port_range, bind_ip)
+                    .await
+                    .context("error listening on TCP")?;
+                info!("Listening on {addr} for incoming peer connections");
+                (Some(l), Some(addr), Some(p))
+            } else {
+                (None, None, None)
+            };
+
+            let dht = if offline_mode || opts.disable_dht {
                 None
             } else {
-                let dht = if opts.disable_dht_persistence {
+                let dht = if let Some(ip) = bind_ip {
+                    // Bind DHT strictly to the requested interface IP instead of a persisted
+                    // address that might point at 0.0.0.0 or a stale adapter.
+                    DhtBuilder::with_config(DhtConfig {
+                        listen_addr: Some(SocketAddr::new(ip, 0)),
+                        cancellation_token: Some(token.child_token()),
+                        ..Default::default()
+                    })
+                    .await
+                    .context("error initializing bound DHT")?
+                } else if opts.disable_dht_persistence {
                     DhtBuilder::with_config(DhtConfig {
                         cancellation_token: Some(token.child_token()),
                         ..Default::default()
@@ -624,18 +662,25 @@ impl Session {
             let reqwest_client = if let Some(client) = opts.tracker_http_client.clone() {
                 client
             } else {
-                let builder = if let Some(proxy_url) = opts.socks_proxy_url.as_ref() {
+                let mut builder = if let Some(proxy_url) = opts.socks_proxy_url.as_ref() {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {
                     reqwest::Client::builder()
                 };
+                if let Some(ip) = bind_ip {
+                    builder = builder.local_address(ip);
+                }
 
                 builder.build().context("error building HTTP(S) client")?
             };
 
-            let stream_connector = Arc::new(StreamConnector::from(proxy_config));
+            let stream_connector = Arc::new(StreamConnector::new(
+                proxy_config,
+                bind_ip,
+                offline_mode,
+            ));
 
             let blocklist: blocklist::Blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 blocklist::Blocklist::load_from_url(&blocklist_url)
@@ -646,14 +691,22 @@ impl Session {
                 blocklist::Blocklist::empty()
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_client = if offline_mode {
+                None
+            } else {
+                Some(
+                    BoundUdpTrackerClient::new(token.clone(), bind_ip)
+                        .await
+                        .context("error creating UDP tracker client")?,
+                )
+            };
 
             let session = Arc::new(Self {
                 persistence,
                 bitv_factory,
                 peer_id,
+                bind_ip,
+                offline_mode,
                 dht,
                 peer_opts,
                 spawner,
@@ -662,6 +715,7 @@ impl Session {
                 db: RwLock::new(Default::default()),
                 _cancellation_token_drop_guard: token.clone().drop_guard(),
                 cancellation_token: token,
+                tcp_listen_addr,
                 tcp_listen_port,
                 disk_write_tx,
                 default_storage_factory: opts.default_storage_factory,
@@ -703,7 +757,7 @@ impl Session {
             }
 
             if let Some(listen_port) = tcp_listen_port {
-                if opts.enable_upnp_port_forwarding {
+                if !offline_mode && opts.enable_upnp_port_forwarding {
                     session.spawn(
                         error_span!(parent: session.rs(), "upnp_forward", port = listen_port),
                         Self::task_upnp_port_forwarder(listen_port),
@@ -1186,7 +1240,9 @@ impl Session {
                     output_folder,
                     disk_write_queue: self.disk_write_tx.clone(),
                     ratelimits: opts.ratelimits,
-                    initial_peers: opts.initial_peers.clone().unwrap_or_default(),
+                    initial_peers: parking_lot::RwLock::new(
+                        opts.initial_peers.clone().unwrap_or_default(),
+                    ),
                     first_and_last_pieces_first: opts.first_and_last_pieces_first.unwrap_or(true).into(),
                     sequential_download: opts.sequential_download.into(),
                     file_priorities: parking_lot::RwLock::new(opts.file_priorities.clone()),
@@ -1211,6 +1267,7 @@ impl Session {
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
                     init_cancel: None,
+                    init_done: None,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1278,7 +1335,7 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {} did not exist", id))?;
 
-        removed.cancel_initialization();
+        removed.cancel_and_wait_initialization().await;
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
         }
@@ -1350,7 +1407,7 @@ impl Session {
             t.shared().trackers.iter().cloned().collect(),
             announce,
             t.shared().options.force_tracker_interval,
-            t.shared().options.initial_peers.clone(),
+            t.shared().options.initial_peers.read().clone(),
             is_private,
         )
     }
@@ -1365,6 +1422,9 @@ impl Session {
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
     ) -> Option<PeerStream> {
+        if self.offline_mode {
+            return None;
+        }
         let announce_port = if announce { self.tcp_listen_port } else { None };
         let dht_rx = if is_private {
             None
@@ -1385,7 +1445,7 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
+        let tracker_rx = BoundTrackerComms::start(
             info_hash,
             self.peer_id,
             trackers.into_iter().collect(),
@@ -1444,6 +1504,28 @@ impl Session {
 
     pub fn tcp_listen_port(&self) -> Option<u16> {
         self.tcp_listen_port
+    }
+
+    pub fn tcp_listen_addr(&self) -> Option<SocketAddr> {
+        self.tcp_listen_addr
+    }
+
+    pub fn bind_ip(&self) -> Option<IpAddr> {
+        self.bind_ip
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline_mode
+    }
+
+    pub fn dht_listen_addr(&self) -> Option<SocketAddr> {
+        self.dht.as_ref().map(|dht| dht.listen_addr())
+    }
+
+    pub fn udp_tracker_local_addr(&self) -> Option<SocketAddr> {
+        self.udp_tracker_client
+            .as_ref()
+            .map(|client| client.local_addr())
     }
 
     async fn resolve_magnet(
@@ -1543,8 +1625,8 @@ struct PeerRxTorrentInfo {
     session: Arc<Session>,
 }
 
-impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
-    fn get(&self) -> tracker_comms::TrackerCommsStats {
+impl TorrentStatsProvider for PeerRxTorrentInfo {
+    fn get(&self) -> TrackerCommsStats {
         let mt = self.session.with_torrents(|torrents| {
             for (_, mt) in torrents {
                 if mt.info_hash() == self.info_hash {
@@ -1563,9 +1645,9 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         let stats = mt.stats();
 
         use crate::torrent_state::stats::TorrentStatsState as TS;
-        use tracker_comms::TrackerCommsStatsState as S;
+        use TrackerCommsStatsState as S;
 
-        tracker_comms::TrackerCommsStats {
+        TrackerCommsStats {
             downloaded_bytes: stats.progress_bytes,
             total_bytes: stats.total_bytes,
             uploaded_bytes: stats.uploaded_bytes,
