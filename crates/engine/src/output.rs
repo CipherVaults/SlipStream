@@ -211,6 +211,30 @@ pub fn check_disk_space_with_reservations<'a>(
     Ok(())
 }
 
+/// Compute additional disk bytes required for a transfer whose target size is
+/// `total` and durable/reported downloaded progress is `downloaded`.
+///
+/// On Windows (`preallocated_on_disk == true`), `set_len(total)` allocates a
+/// non-sparse `.slipstream-part` file immediately and deducts `part_len` from
+/// OS free space, so only the unallocated delta `total - part_len` still needs
+/// additional disk space.
+pub(crate) fn additional_bytes_needed(
+    total: u64,
+    downloaded: u64,
+    part_len: Option<u64>,
+    preallocated_on_disk: bool,
+) -> u64 {
+    let remaining = total.saturating_sub(downloaded);
+    if preallocated_on_disk {
+        match part_len {
+            Some(allocated) => total.saturating_sub(allocated),
+            None => remaining,
+        }
+    } else {
+        remaining
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -510,22 +534,53 @@ pub(crate) fn move_file(part: &Path, final_path: &Path, overwrite: bool) -> Resu
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn is_unsupported_ads_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(1 | 50 | 87 | 123))
+}
+
 #[cfg(windows)]
 pub(crate) fn mark_of_the_web(path: &Path, host: &str, referrer: Option<&str>) -> Result<()> {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":Zone.Identifier");
-    let mut file = File::create(stream)?;
+    let mut file = match File::create(stream) {
+        Ok(file) => file,
+        Err(error) if is_unsupported_ads_error(&error) => {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "skipping Zone.Identifier on filesystem without ADS support"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let clean = |url: &str| {
         crate::http::sanitize_http_url_credentials(url)
             .unwrap_or_else(|| url.replace(['\r', '\n', '\0'], ""))
     };
-    write!(file, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
-    if let Some(referrer) = referrer.and_then(crate::http::sanitize_http_url_credentials) {
-        write!(file, "ReferrerUrl={referrer}\r\n")?;
+    let write_res: std::io::Result<()> = (|| {
+        write!(file, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        if let Some(referrer) = referrer.and_then(crate::http::sanitize_http_url_credentials) {
+            write!(file, "ReferrerUrl={referrer}\r\n")?;
+        }
+        write!(file, "HostUrl={}\r\n", clean(host))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    match write_res {
+        Ok(()) => Ok(()),
+        Err(error) if is_unsupported_ads_error(&error) => {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "skipping Zone.Identifier write on filesystem without ADS support"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
-    write!(file, "HostUrl={}\r\n", clean(host))?;
-    file.sync_all()?;
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -612,5 +667,54 @@ mod reservation_tests {
                 windows_prefix_volume_key(Path::new(r"D:\Downloads"))
             );
         }
+    }
+
+    #[test]
+    fn additional_bytes_needed_accounts_for_windows_preallocated_parts() {
+        // Windows non-sparse preallocation: full part already subtracted from OS free space.
+        assert_eq!(
+            additional_bytes_needed(10_000, 1_000, Some(10_000), true),
+            0
+        );
+        // Partially grown part only needs the unallocated delta.
+        assert_eq!(
+            additional_bytes_needed(10_000, 1_000, Some(4_000), true),
+            6_000
+        );
+        // Oversized part saturates safely at 0.
+        assert_eq!(
+            additional_bytes_needed(10_000, 1_000, Some(12_000), true),
+            0
+        );
+        // Unallocated queued/paused transfer without part file still needs total - downloaded.
+        assert_eq!(additional_bytes_needed(10_000, 0, None, true), 10_000);
+        assert_eq!(additional_bytes_needed(10_000, 2_500, None, true), 7_500);
+
+        // Non-Windows sparse files still need total - downloaded even when logical len == total.
+        assert_eq!(
+            additional_bytes_needed(10_000, 1_000, Some(10_000), false),
+            9_000
+        );
+    }
+
+    #[test]
+    fn motw_unsupported_ads_errors_match_only_unsupported_filesystems() {
+        assert!(is_unsupported_ads_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        for code in [1, 50, 87, 123] {
+            assert!(is_unsupported_ads_error(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!is_unsupported_ads_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_unsupported_ads_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_unsupported_ads_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
     }
 }

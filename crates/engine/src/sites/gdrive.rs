@@ -19,7 +19,10 @@ pub fn download_url(source: &Url) -> Option<DriveDownload> {
             }
             (file_url(source, &id), None)
         }
-        ("docs.google.com", [kind, "d", id, ..]) if valid_id(id) => {
+        ("docs.google.com", [kind, "d", id, rest @ ..]) if valid_id(id) => {
+            if matches!(rest.first(), Some(&"export")) {
+                return None;
+            }
             let extension = match *kind {
                 "document" => "docx",
                 "spreadsheets" => "xlsx",
@@ -72,6 +75,11 @@ pub(crate) fn handles(url: &Url) -> bool {
         url.host_str(),
         Some("drive.google.com" | "drive.usercontent.google.com" | "docs.google.com")
     )
+}
+
+pub(crate) fn is_direct_download(url: &Url) -> bool {
+    url.host_str() == Some("drive.usercontent.google.com")
+        && url.path().split('/').any(|part| part == "download")
 }
 
 pub fn confirmation(base: &Url, html: &str) -> Result<Option<PageAction>, SiteRefusal> {

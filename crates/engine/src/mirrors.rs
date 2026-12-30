@@ -316,6 +316,14 @@ impl MirrorPool {
             .any(|(idx, entry)| idx != exclude_index && entry.is_healthy(now))
     }
 
+    pub(crate) fn has_other_enabled(&self, exclude_index: usize) -> bool {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .iter()
+            .enumerate()
+            .any(|(idx, entry)| idx != exclude_index && !entry.disabled)
+    }
+
     pub(crate) fn acquire(&self, exclude_index: Option<usize>) -> MirrorLease<'_> {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap();

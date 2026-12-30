@@ -1,5 +1,6 @@
 //! Bounded crawler for server-generated HTTP directory indexes.
-use crate::http::{listing_client, validate_download_url};
+use crate::http::{listing_client_with_proxy, validate_download_url};
+use crate::proxy::EngineProxyConfig;
 use crate::sites::form::tags;
 use percent_encoding::percent_decode_str;
 use reqwest::{header::CONTENT_TYPE, Response};
@@ -126,7 +127,16 @@ pub async fn crawl(
     options: &CrawlOptions,
     allow_loopback: bool,
 ) -> Result<Option<FilePackage>, String> {
-    crawl_inner(raw, None, options, allow_loopback).await
+    crawl_with_proxy(raw, options, allow_loopback, None).await
+}
+
+pub async fn crawl_with_proxy(
+    raw: &str,
+    options: &CrawlOptions,
+    allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<Option<FilePackage>, String> {
+    crawl_inner(raw, None, options, allow_loopback, proxy).await
 }
 
 /// Recognize an index using the HTML already fetched by the caller.
@@ -136,10 +146,22 @@ pub async fn crawl_from_page(
     options: &CrawlOptions,
     allow_loopback: bool,
 ) -> Result<Option<FilePackage>, String> {
+    crawl_from_page_with_proxy(root, body, options, allow_loopback, None).await
+}
+
+/// Recognize an index using the HTML already fetched by the caller, routing any
+/// follow-up directory fetches through `proxy`.
+pub async fn crawl_from_page_with_proxy(
+    root: &Url,
+    body: &[u8],
+    options: &CrawlOptions,
+    allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
+) -> Result<Option<FilePackage>, String> {
     if body.len() > MAX_LISTING_BYTES {
         return Err("Listing response exceeds the size limit".into());
     }
-    crawl_inner(root.as_str(), Some(body), options, allow_loopback).await
+    crawl_inner(root.as_str(), Some(body), options, allow_loopback, proxy).await
 }
 
 async fn crawl_inner(
@@ -147,6 +169,7 @@ async fn crawl_inner(
     root_body: Option<&[u8]>,
     options: &CrawlOptions,
     allow_loopback: bool,
+    proxy: Option<&EngineProxyConfig>,
 ) -> Result<Option<FilePackage>, String> {
     let root = validate_download_url(raw, allow_loopback).map_err(|err| err.to_string())?;
     if root.query().is_some() || root.fragment().is_some() || !root.path().ends_with('/') {
@@ -161,7 +184,7 @@ async fn crawl_inner(
     {
         return Err("Unsafe directory path".into());
     }
-    let client = listing_client(allow_loopback).map_err(|err| err.to_string())?;
+    let client = listing_client_with_proxy(proxy, allow_loopback).map_err(|err| err.to_string())?;
     let max_folders = options.max_folders.clamp(1, MAX_FOLDERS);
     let max_files = options.max_files.clamp(1, MAX_FILES);
     let max_depth = options.max_depth.min(10);

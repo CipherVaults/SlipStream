@@ -41,7 +41,9 @@ pub struct SplitCandidate {
     pub cursor: u64,
     pub reserved_end: u64,
     pub end: u64,
-    pub speed_bps: u64,
+    /// Measured throughput in bytes/sec (`None` when not yet measured; `Some(0)`
+    /// indicates a measured stalled worker and is treated as `1 B/s`).
+    pub speed_bps: Option<u64>,
 }
 
 /// Selected donor segment and byte split offset for speed-weighted tail splitting.
@@ -53,12 +55,14 @@ pub struct SplitDecision {
 
 /// Select the active segment with the longest estimated time remaining
 /// (`ETA = remaining_bytes / effective_speed`, defaulting unmeasured segments to
-/// the average measured active worker speed) and compute a proportional split point
-/// weighted by `(existing_speed, stealing_speed)`.
+/// the average measured active worker speed and treating measured `0 B/s` as
+/// `1 B/s`) and compute a proportional split point weighted by
+/// `(existing_speed, stealing_speed)`.
 ///
 /// The split point is strictly clamped so the existing worker keeps at least its
 /// active write reservation and `WRITE_SIZE`, and the stealing worker receives at
-/// least `WRITE_SIZE`.
+/// least `WRITE_SIZE`. Donors whose active write reservation leaves no splittable
+/// room (`min_lower > max_lower`) are skipped before selecting the donor.
 pub fn select_speed_weighted_split(
     candidates: &[SplitCandidate],
     all_active_speeds: &[u64],
@@ -66,7 +70,21 @@ pub fn select_speed_weighted_split(
 ) -> Option<SplitDecision> {
     let eligible: Vec<&SplitCandidate> = candidates
         .iter()
-        .filter(|c| c.end > c.cursor && c.end - c.cursor >= SPLIT_THRESHOLD)
+        .filter(|c| {
+            if c.end <= c.cursor {
+                return false;
+            }
+            let remaining = c.end - c.cursor;
+            if remaining < SPLIT_THRESHOLD {
+                return false;
+            }
+            let min_lower = c
+                .reserved_end
+                .saturating_sub(c.cursor)
+                .max(WRITE_SIZE as u64);
+            let max_lower = remaining.saturating_sub(WRITE_SIZE as u64);
+            min_lower <= max_lower
+        })
         .collect();
     if eligible.is_empty() {
         return None;
@@ -83,23 +101,19 @@ pub fn select_speed_weighted_split(
         .checked_div(speed_count)
         .map(|avg| u64::try_from(avg.max(1)).unwrap_or(u64::MAX))
         .unwrap_or_else(|| stealing_speed_bps.filter(|&speed| speed > 0).unwrap_or(1));
+    let effective_speed = |candidate: &SplitCandidate| -> u64 {
+        match candidate.speed_bps {
+            Some(speed) => speed.max(1),
+            None => default_speed.max(1),
+        }
+    };
 
     // Select donor with maximum exact ETA = remaining / effective_speed using u128 cross-multiplication.
     let donor = eligible.into_iter().max_by(|a, b| {
         let rem_a = a.end - a.cursor;
         let rem_b = b.end - b.cursor;
-        let spd_a = if a.speed_bps > 0 {
-            a.speed_bps
-        } else {
-            default_speed
-        }
-        .max(1);
-        let spd_b = if b.speed_bps > 0 {
-            b.speed_bps
-        } else {
-            default_speed
-        }
-        .max(1);
+        let spd_a = effective_speed(a);
+        let spd_b = effective_speed(b);
         let lhs = u128::from(rem_a) * u128::from(spd_b);
         let rhs = u128::from(rem_b) * u128::from(spd_a);
         lhs.cmp(&rhs)
@@ -108,12 +122,7 @@ pub fn select_speed_weighted_split(
     })?;
 
     let remaining = donor.end - donor.cursor;
-    let existing_speed = if donor.speed_bps > 0 {
-        donor.speed_bps
-    } else {
-        default_speed
-    }
-    .max(1);
+    let existing_speed = effective_speed(donor);
     let stealing_speed = stealing_speed_bps
         .filter(|&speed| speed > 0)
         .unwrap_or(default_speed)
@@ -142,6 +151,8 @@ struct Run<'a> {
     id: &'a str,
     source: Source,
     active_source: AsyncMutex<ActiveSource>,
+    active_url: Mutex<Url>,
+    has_refresh_seed: AtomicBool,
     source_index: usize,
     expected_mirror_size: Option<u64>,
     more_sources: bool,
@@ -258,11 +269,7 @@ impl Inner {
         )?;
         let replay = browser_replay::prepare(&record, &mut primary, self.config.allow_loopback)?;
         let http = Arc::clone(&self.http.read().unwrap());
-        let authorization = if primary.headers.contains_key(AUTHORIZATION) {
-            None
-        } else {
-            self.site_authorization.read().unwrap().clone()
-        };
+        let authorization = self.site_authorization.read().unwrap().clone();
         let mut result = Err(EngineError::InvalidState("download has no source"));
         for (index, mirror) in std::iter::once(None)
             .chain(record.mirror_urls.iter().map(Some))
@@ -273,28 +280,14 @@ impl Inner {
                 Some(url) => primary.for_isolated_mirror(url, self.config.allow_loopback)?,
                 None => primary.clone(),
             };
-            if source.url.scheme() == "https" {
-                if let Some(header) = authorization
-                    .as_ref()
-                    .and_then(|lookup| lookup(&source.url))
-                {
-                    source.headers.insert(AUTHORIZATION, header);
-                }
-            }
+            apply_site_authorization(&mut source, authorization.as_ref());
             let mut candidate_mirrors = Vec::new();
             for candidate_url in record.mirror_urls.iter().skip(index) {
                 if let Ok(mut candidate) =
                     primary.for_isolated_mirror(candidate_url, self.config.allow_loopback)
                 {
                     if candidate.url != source.url {
-                        if candidate.url.scheme() == "https" {
-                            if let Some(header) = authorization
-                                .as_ref()
-                                .and_then(|lookup| lookup(&candidate.url))
-                            {
-                                candidate.headers.insert(AUTHORIZATION, header);
-                            }
-                        }
+                        apply_site_authorization(&mut candidate, authorization.as_ref());
                         candidate_mirrors.push(candidate);
                     }
                 }
@@ -325,9 +318,13 @@ impl Inner {
                 sites::known_site(&source).then(|| source.clone())
             };
             let mirror_pool = Arc::new(MirrorPool::new(source.clone(), record.validators.clone()));
+            let initial_host = source.url.host_str().unwrap_or_default().to_owned();
+            let has_refresh_seed = refresh_seed.is_some();
             let run = Run {
                 engine: self,
                 id,
+                active_url: Mutex::new(source.url.clone()),
+                has_refresh_seed: AtomicBool::new(has_refresh_seed),
                 active_source: AsyncMutex::new(ActiveSource {
                     source: source.clone(),
                     refresh_seed,
@@ -351,7 +348,7 @@ impl Inner {
                     retiring_workers: 0,
                     retry_at: None,
                     retired_on_congestion: false,
-                    host: record.source_domain.clone(),
+                    host: initial_host,
                 }),
                 concurrency_changed: watch::channel(()).0,
                 live_connections: live_connections.clone(),
@@ -366,6 +363,7 @@ impl Inner {
             let resumed = resume.is_some();
             if resumed && (record.resolved_page || sites::known_site(&run.source)) {
                 let resolved = run.probe(&mut stop, ProbeMode::HeadThenRange).await?;
+                run.set_active_url(resolved.source.url.clone());
                 run.active_source.lock().await.source = resolved.source;
             }
             result = run.download(&mut stop, resume).await;
@@ -392,6 +390,14 @@ impl Inner {
 }
 
 impl Run<'_> {
+    fn active_url(&self) -> Url {
+        self.active_url.lock().unwrap().clone()
+    }
+
+    fn set_active_url(&self, url: Url) {
+        *self.active_url.lock().unwrap() = url;
+    }
+
     async fn download(&self, stop: &mut Stop, resume: Option<Plan>) -> Result<OwnedMutexGuard<()>> {
         let mut plan = match resume {
             Some(plan) => plan,
@@ -461,7 +467,7 @@ impl Run<'_> {
             .values()
             .map(|segment| segment.cursor.saturating_sub(segment.start))
             .sum();
-        let remaining = total.saturating_sub(downloaded);
+        let remaining = output::additional_bytes_needed(total, downloaded, length, cfg!(windows));
         if remaining > 0 {
             self.engine
                 .check_disk_space_for_transfer(Some(self.id), &record.save_dir, remaining)
@@ -614,7 +620,9 @@ impl Run<'_> {
                     sites::probe(&self.http, &seed, profile, ProbeMode::HeadThenRange)
                 })
                 .await;
-            active.attempted.insert(source.url.clone());
+            if !matches!(&refreshed, Err(error) if error.is_transient()) {
+                active.attempted.insert(source.url.clone());
+            }
             let refreshed = refreshed?;
             let mut fresh_source = refreshed.source;
             if fresh_source.url == seed.url && refreshed.metadata.url != seed.url {
@@ -631,6 +639,7 @@ impl Run<'_> {
             if !refreshed.resolved && fresh_source.url == seed.url {
                 return result;
             }
+            self.set_active_url(fresh_source.url.clone());
             active.source = fresh_source;
             active.generation += 1;
         }
@@ -693,15 +702,21 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn wait_for_server(&self, stop: &mut Stop) -> Result<()> {
+    async fn wait_for_server(&self, stop: &mut Stop, target_host: Option<&str>) -> Result<()> {
         loop {
-            let (local_deadline, host) = {
+            let (local_deadline, primary_host) = {
                 let concurrency = self.concurrency.lock().unwrap();
                 (concurrency.retry_at, concurrency.host.clone())
             };
-            let local_delay =
-                local_deadline.and_then(|time| time.checked_duration_since(Instant::now()));
-            let host_delay = self.http.backoff.remaining(&host);
+            let effective_host = target_host.unwrap_or(&primary_host);
+            let matches_primary =
+                crate::hosts::host_key(effective_host) == crate::hosts::host_key(&primary_host);
+            let local_delay = if matches_primary {
+                local_deadline.and_then(|time| time.checked_duration_since(Instant::now()))
+            } else {
+                None
+            };
+            let host_delay = self.http.backoff.remaining(effective_host);
             let delay = match (local_delay, host_delay) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) => Some(a),
@@ -716,7 +731,8 @@ impl Run<'_> {
     }
 
     async fn probe(&self, stop: &mut Stop, mode: ProbeMode) -> Result<ResolvedProbe> {
-        self.wait_for_server(stop).await?;
+        let initial_url = self.active_url();
+        self.wait_for_server(stop, initial_url.host_str()).await?;
         let source = self.active_source.lock().await.source.clone();
         if let Some(replay) = &self.replay {
             let form = if replay.requires_form() {
@@ -776,6 +792,7 @@ impl Run<'_> {
                         }))
                         .await?;
                     let mut active = self.active_source.lock().await;
+                    self.set_active_url(refreshed.source.url.clone());
                     active.source = refreshed.source.clone();
                     active.generation += 1;
                     return Ok(refreshed);
@@ -831,16 +848,33 @@ impl Run<'_> {
         }
         stop.check()?;
         if let Some(total) = meta.total.filter(|&bytes| bytes > 0) {
-            let save_dir = self.engine.lock().job(self.id)?.record.save_dir.clone();
-            self.engine
-                .check_disk_space_for_transfer(Some(self.id), &save_dir, total)
-                .await?;
+            let (save_dir, part_path) = {
+                let state = self.engine.lock();
+                let record = &state.job(self.id)?.record;
+                (
+                    record.save_dir.clone(),
+                    record.paths().map(|(part, _)| part).ok(),
+                )
+            };
+            let part_len = if let Some(path) = part_path {
+                tokio::task::spawn_blocking(move || output::regular_file_length(&path)).await??
+            } else {
+                None
+            };
+            let needed = output::additional_bytes_needed(total, 0, part_len, cfg!(windows));
+            if needed > 0 {
+                self.engine
+                    .check_disk_space_for_transfer(Some(self.id), &save_dir, needed)
+                    .await?;
+            }
         }
         {
             let mut active = self.active_source.lock().await;
+            self.set_active_url(source.url.clone());
             active.source = source;
             if resolved && active.refresh_seed.is_none() {
                 active.refresh_seed = Some(self.source.clone());
+                self.has_refresh_seed.store(true, Ordering::Relaxed);
             }
         }
         let configured = self.engine.lock().job(self.id)?.record.max_connections;
@@ -917,19 +951,20 @@ impl Run<'_> {
         self.populate_mirror_pool(stop, plan).await?;
         let mut live_connections = self.live_connections.clone();
         let requested_connections = *live_connections.borrow_and_update();
-        let active_url = self.active_source.lock().await.source.url.clone();
+        let mut previous_requested = requested_connections;
+        let active_url = self.active_url();
         let live_cap = worker_cap(self.engine, &self.http, &active_url, requested_connections);
-        let worker_count = {
+        let (effective_max_workers, worker_count) = {
             let mut concurrency = self.concurrency.lock().unwrap();
             concurrency.effective_max_workers = concurrency.effective_max_workers.min(live_cap);
             let worker_count = plan.indices.len().min(concurrency.effective_max_workers);
             concurrency.active_workers = worker_count;
             concurrency.retiring_workers = 0;
             concurrency.retired_on_congestion = false;
-            worker_count
+            (concurrency.effective_max_workers, worker_count)
         };
-        let indices = &plan.indices[..worker_count];
-        self.activate(indices)?;
+        let mut active_indices = plan.indices[..worker_count].to_vec();
+        self.activate(&active_indices)?;
         if plan.indices.is_empty() {
             if plan.conditional && plan.total.is_some_and(|total| total > 0) {
                 // A paused transfer can already have all its bytes on disk.
@@ -951,11 +986,22 @@ impl Run<'_> {
             }
             return Ok(None);
         }
+        if plan.ranges && active_indices.len() < effective_max_workers {
+            let extra = effective_max_workers - active_indices.len();
+            for _ in 0..extra {
+                let Some(next_index) = self.claim_or_split_for_new_worker(true)? else {
+                    break;
+                };
+                active_indices.push(next_index);
+                let mut concurrency = self.concurrency.lock().unwrap();
+                concurrency.active_workers += 1;
+            }
+        }
         let mut response = plan.response.take();
         let restart = Mutex::new(None);
         let (group_stop, group) = watch::channel(false);
         let mut workers = FuturesUnordered::new();
-        for (worker_index, &index) in indices.iter().enumerate() {
+        for (worker_index, &index) in active_indices.iter().enumerate() {
             let stagger = if self.engine.config.allow_loopback {
                 Duration::ZERO
             } else {
@@ -1002,16 +1048,23 @@ impl Run<'_> {
                         continue;
                     }
                     let requested = *live_connections.borrow_and_update();
-                    let active_url = self.active_source.lock().await.source.url.clone();
+                    let increased = requested > previous_requested;
+                    previous_requested = requested;
+                    let active_url = self.active_url();
                     let new_cap = worker_cap(self.engine, &self.http, &active_url, requested);
                     let spawn_count = {
                         let mut concurrency = self.concurrency.lock().unwrap();
-                        concurrency.effective_max_workers = new_cap;
+                        let target_cap = if increased {
+                            new_cap
+                        } else {
+                            concurrency.effective_max_workers.min(new_cap)
+                        };
+                        concurrency.effective_max_workers = target_cap;
                         let live = concurrency
                             .active_workers
                             .saturating_sub(concurrency.retiring_workers);
-                        if plan.ranges && new_cap > live {
-                            new_cap - live
+                        if plan.ranges && target_cap > live {
+                            target_cap - live
                         } else {
                             0
                         }
@@ -1079,7 +1132,7 @@ impl Run<'_> {
             } else {
                 SegmentState::Pending
             };
-            segment.speed = 0;
+            segment.reset_speed_tracking();
         }
         for index in indices {
             let segment = segments.get_mut(index).unwrap();
@@ -1180,9 +1233,16 @@ impl Run<'_> {
                 {
                     (GetOutcome::Response(response), prefix)
                 } else {
-                    self.wait_for_server(stop).await?;
+                    let target_host = if let Some(lease) =
+                        lease.as_ref().filter(|lease| !lease.is_primary)
+                    {
+                        lease.source.url.host_str().map(str::to_owned)
+                    } else {
+                        self.active_url().host_str().map(str::to_owned)
+                    };
+                    self.wait_for_server(stop, target_host.as_deref()).await?;
                     let mut concurrency_changed = self.concurrency_changed.subscribe();
-                    let allow_rebalance = self.active_source.lock().await.refresh_seed.is_none();
+                    let allow_rebalance = !self.has_refresh_seed.load(Ordering::Relaxed);
                     let outcome = stop
                         .during(async {
                             tokio::select! {
@@ -1246,33 +1306,37 @@ impl Run<'_> {
             };
             drop(lease);
             stop.check()?;
+            let has_fallback = if using_mirror {
+                self.mirror_pool.has_other_enabled(lease_index)
+            } else {
+                self.mirror_pool.has_other_healthy(lease_index)
+            };
+            let permanent_mirror_error = using_mirror
+                && matches!(
+                    error,
+                    EngineError::RestartRequired
+                        | EngineError::InvalidResponse(_)
+                        | EngineError::BlockedAddress(_)
+                        | EngineError::Status {
+                            status: StatusCode::FORBIDDEN
+                                | StatusCode::NOT_FOUND
+                                | StatusCode::GONE
+                                | StatusCode::PRECONDITION_FAILED,
+                            ..
+                        }
+                );
             if plan.ranges
-                && mirror_failovers < 8
-                && self.mirror_pool.has_other_healthy(lease_index)
+                && has_fallback
+                && (permanent_mirror_error
+                    || (mirror_failovers < 8 && (using_mirror || error.is_transient())))
             {
-                let permanent = using_mirror
-                    && matches!(
-                        error,
-                        EngineError::RestartRequired
-                            | EngineError::InvalidResponse(_)
-                            | EngineError::BlockedAddress(_)
-                            | EngineError::Status {
-                                status: StatusCode::FORBIDDEN
-                                    | StatusCode::NOT_FOUND
-                                    | StatusCode::GONE
-                                    | StatusCode::PRECONDITION_FAILED,
-                                ..
-                            }
-                    );
-                if using_mirror || error.is_transient() {
-                    self.mirror_pool.record_failure(lease_index, permanent);
-                    last_failed_mirror = Some(lease_index);
+                self.mirror_pool
+                    .record_failure(lease_index, permanent_mirror_error);
+                last_failed_mirror = Some(lease_index);
+                if !permanent_mirror_error {
                     mirror_failovers += 1;
-                    continue;
                 }
-            }
-            if using_mirror && matches!(error, EngineError::RestartRequired) {
-                record_restart(restart, RestartReason::RepresentationChanged);
+                continue;
             }
             if let EngineError::Status {
                 status: StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE,
@@ -1503,6 +1567,7 @@ impl Run<'_> {
         }) {
             let mut active = pending.clone();
             active.state = SegmentState::Active;
+            active.reset_speed_tracking();
             let next_index = active.index;
             db.edit_segments(self.id, &[&active], None)?;
             job.segments.insert(next_index, active);
@@ -1521,7 +1586,7 @@ impl Run<'_> {
                     cursor: segment.cursor,
                     reserved_end: segment.reserved_end,
                     end: segment.end?,
-                    speed_bps: segment.speed,
+                    speed_bps: segment.measured_speed(),
                 })
             })
             .collect();
@@ -1581,6 +1646,7 @@ impl Run<'_> {
         };
         let mut next = pending.clone();
         next.state = SegmentState::Active;
+        next.reset_speed_tracking();
         let next_index = next.index;
         db.edit_segments(self.id, &[&current, &next], None)?;
         job.segments.insert(index, current);
@@ -1894,10 +1960,10 @@ impl Run<'_> {
         let (db, job) = state.job_mut(self.id)?;
         let mut complete = job.segments[&index].clone();
         debug_assert!(complete.end.is_none_or(|end| end == complete.cursor));
-        let stealing_speed = (complete.speed > 0).then_some(complete.speed);
+        let stealing_speed = complete.measured_speed().filter(|&speed| speed > 0);
         complete.end = Some(complete.cursor);
         complete.state = SegmentState::Completed;
-        complete.speed = 0;
+        complete.reset_speed_tracking();
         let mut record = job.record.clone();
         if record.total.is_none() {
             record.total = complete.end;
@@ -1915,6 +1981,7 @@ impl Run<'_> {
         {
             let mut pending = pending.clone();
             pending.state = SegmentState::Active;
+            pending.reset_speed_tracking();
             let next_index = pending.index;
             db.edit_segments(self.id, &[&complete, &pending], None)?;
             job.segments.insert(index, complete);
@@ -1936,7 +2003,7 @@ impl Run<'_> {
                             cursor: segment.cursor,
                             reserved_end: segment.reserved_end,
                             end: segment.end?,
-                            speed_bps: segment.speed,
+                            speed_bps: segment.measured_speed(),
                         })
                     })
                     .collect();
@@ -2090,7 +2157,7 @@ impl Run<'_> {
                 .ok_or(EngineError::InvalidState("stream has no saved segment"))?;
             segment.end = Some(segment.cursor);
             segment.state = SegmentState::Completed;
-            segment.speed = 0;
+            segment.reset_speed_tracking();
             record.total = segment.end;
             record.expected_sha256 = None;
             record.expected_md5 = None;
@@ -2104,6 +2171,17 @@ impl Run<'_> {
             transfer,
         })
         .await
+    }
+}
+
+fn apply_site_authorization(
+    source: &mut Source,
+    authorization: Option<&Arc<crate::SiteAuthorization>>,
+) {
+    if source.url.scheme() == "https" && !source.headers.contains_key(AUTHORIZATION) {
+        if let Some(header) = authorization.and_then(|lookup| lookup(&source.url)) {
+            source.headers.insert(AUTHORIZATION, header);
+        }
     }
 }
 
@@ -2143,7 +2221,7 @@ fn retry_delay(retry: u32, single_worker: bool, error: &EngineError) -> Duration
 fn pending_segment(segment: &Segment) -> Segment {
     let mut pending = segment.clone();
     pending.state = SegmentState::Pending;
-    pending.speed = 0;
+    pending.reset_speed_tracking();
     pending
 }
 
@@ -2351,5 +2429,60 @@ mod checkpoint_tests {
         eprintln!("durable checkpoint fixture: per-write {per_write:?}, 4 MiB batches {batched:?}");
         assert_eq!(per_write.0, blocks);
         assert_eq!(batched.0, 2);
+    }
+
+    #[test]
+    fn apply_site_authorization_preserves_explicit_primary_and_authorizes_cross_origin_https_mirrors(
+    ) {
+        use reqwest::header::HeaderValue;
+        use std::collections::HashMap;
+
+        let mut primary_headers = HashMap::new();
+        primary_headers.insert("Authorization".into(), "Bearer primary-explicit".into());
+        let primary = Source::new(
+            "https://primary.example/archive.bin",
+            &primary_headers,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let provider: Arc<crate::SiteAuthorization> = Arc::new(|url: &Url| match url.host_str() {
+            Some("primary.example") => Some(HeaderValue::from_static("Bearer primary-vault")),
+            Some("mirror.example") => Some(HeaderValue::from_static("Bearer mirror-vault")),
+            _ => None,
+        });
+
+        let mut primary_src = primary.clone();
+        apply_site_authorization(&mut primary_src, Some(&provider));
+        assert_eq!(
+            primary_src.headers.get(AUTHORIZATION).unwrap(),
+            "Bearer primary-explicit"
+        );
+
+        let mut same_origin_mirror = primary
+            .for_isolated_mirror("https://primary.example/alt/archive.bin", false)
+            .unwrap();
+        apply_site_authorization(&mut same_origin_mirror, Some(&provider));
+        assert_eq!(
+            same_origin_mirror.headers.get(AUTHORIZATION).unwrap(),
+            "Bearer primary-explicit"
+        );
+
+        let mut cross_origin_https = primary
+            .for_isolated_mirror("https://mirror.example/archive.bin", false)
+            .unwrap();
+        assert!(!cross_origin_https.headers.contains_key(AUTHORIZATION));
+        apply_site_authorization(&mut cross_origin_https, Some(&provider));
+        assert_eq!(
+            cross_origin_https.headers.get(AUTHORIZATION).unwrap(),
+            "Bearer mirror-vault"
+        );
+
+        let mut cross_origin_http = primary
+            .for_isolated_mirror("http://mirror.example/archive.bin", false)
+            .unwrap();
+        apply_site_authorization(&mut cross_origin_http, Some(&provider));
+        assert!(!cross_origin_http.headers.contains_key(AUTHORIZATION));
     }
 }
