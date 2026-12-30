@@ -401,6 +401,11 @@ pub(crate) fn parse_hls_master_playlist_with_loopback(
             pending_attrs = None;
             continue;
         }
+        if let Some(rest) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
+            let attrs = parse_hls_attributes(rest);
+            reject_drm_hls_key(&attrs)?;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let attrs = parse_hls_attributes(rest);
             let is_trick = attrs.iter().any(|(k, v)| {
@@ -496,6 +501,7 @@ pub(crate) fn parse_hls_media_playlist_with_loopback(
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let attrs = parse_hls_attributes(rest);
+            reject_drm_hls_key(&attrs)?;
             let method = attr_value(&attrs, "METHOD").unwrap_or("NONE").to_owned();
             if method.eq_ignore_ascii_case("NONE") {
                 current_key = None;
@@ -901,6 +907,56 @@ fn parse_hls_attributes(input: &str) -> Vec<(String, String)> {
     attrs
 }
 
+fn reject_drm_hls_key(attrs: &[(String, String)]) -> Result<(), MediaError> {
+    let method = attr_value(attrs, "METHOD")
+        .unwrap_or("NONE")
+        .trim()
+        .to_ascii_uppercase();
+    if method == "SAMPLE-AES"
+        || method == "SAMPLE-AES-CTR"
+        || method == "SAMPLE-AES-CENC"
+        || method.starts_with("SAMPLE-AES")
+    {
+        return Err(MediaError::drm_protected(&format!(
+            "HLS encryption METHOD={method}"
+        )));
+    }
+    if let Some(raw_keyformat) = attr_value(attrs, "KEYFORMAT") {
+        let keyformat = raw_keyformat.trim().to_ascii_lowercase();
+        if !keyformat.is_empty() && keyformat != "identity" {
+            const DRM_KEYFORMATS: &[&str] = &[
+                "com.apple.streamingkeydelivery",
+                "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "com.microsoft.playready",
+                "9a04f079-9840-4286-ab92-e65be0885f95",
+                "94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
+                "29701fe4-3cc7-4a34-8c5b-ae90c7439a47",
+                "e2719d58-a985-b3c9-781a-b030af78d30e",
+                "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+                "5e629af5-38da-4063-8977-97ffbd9902d4",
+                "urn:uuid:",
+                "streamingkeydelivery",
+                "widevine",
+                "playready",
+                "fairplay",
+                "clearkey",
+                "marlin",
+                "primetime",
+                "drm",
+            ];
+            if DRM_KEYFORMATS
+                .iter()
+                .any(|marker| keyformat.contains(marker))
+            {
+                return Err(MediaError::drm_protected(&format!(
+                    "HLS DRM KEYFORMAT={raw_keyformat}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     attrs
         .iter()
@@ -1089,6 +1145,59 @@ seg0.ts
         let err =
             parse_hls_media_playlist(m3u8, "https://cdn.example.com/iframe.m3u8").unwrap_err();
         assert!(matches!(err, MediaError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn hls_rejects_sample_aes_and_drm_keyformats_but_allows_standard_aes128() {
+        let base = "https://cdn.example.com/stream/playlist.m3u8";
+        let drm_keys = [
+            r#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="https://cdn.example.com/k.key""#,
+            r#"#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#,
+            r#"#EXT-X-KEY:METHOD=SAMPLE-AES-CENC,URI="https://cdn.example.com/k.key""#,
+            r#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://keys.example.com/asset/1",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1""#,
+            r#"#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/k.key",KEYFORMAT="com.microsoft.playready""#,
+            r#"#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAA",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#,
+        ];
+        for key_line in drm_keys {
+            let playlist = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n{key_line}\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+            );
+            let err = parse_hls_media_playlist(&playlist, base).unwrap_err();
+            assert!(
+                matches!(err, MediaError::DrmProtected(ref msg) if msg == crate::DRM_PROTECTED_MESSAGE),
+                "expected DrmProtected for {key_line}, got {err:?}"
+            );
+        }
+
+        // Master playlist #EXT-X-SESSION-KEY DRM is also rejected.
+        let master_drm = "\
+#EXTM3U
+#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://keys.example.com/1\",KEYFORMAT=\"com.apple.streamingkeydelivery\"
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+720p.m3u8
+";
+        let err = parse_hls_master_playlist(master_drm, base).unwrap_err();
+        assert!(matches!(err, MediaError::DrmProtected(_)));
+
+        // Standard AES-128 (with no KEYFORMAT or KEYFORMAT="identity") and NONE remain accepted.
+        let clear_aes = "\
+#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.example.com/key.bin\",KEYFORMAT=\"identity\"
+#EXTINF:4.0,
+seg0.ts
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4.0,
+seg1.ts
+#EXT-X-ENDLIST
+";
+        let parsed = parse_hls_media_playlist(clear_aes, base).unwrap();
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(
+            parsed.segments[0].key.as_ref().map(|k| k.method.as_str()),
+            Some("AES-128")
+        );
+        assert!(parsed.segments[1].key.is_none());
     }
 
     #[test]

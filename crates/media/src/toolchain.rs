@@ -856,11 +856,7 @@ pub(crate) async fn capture(
     })
     .and_then(|(output, stderr, status)| {
         if !status.success() {
-            return Err(MediaError::ToolFailed {
-                tool,
-                status,
-                stderr,
-            });
+            return Err(MediaError::tool_failed(tool, status, stderr));
         }
         Ok(output)
     })

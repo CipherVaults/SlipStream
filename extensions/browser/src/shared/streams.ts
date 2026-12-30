@@ -51,7 +51,10 @@ export function streamKind(url: URL, mime: string): "hls" | "dash" | "direct" {
   return "direct";
 }
 
-const DIRECT_MEDIA_EXTENSIONS = new Set(["mp4", "webm", "mkv", "mov", "m4v", "flac", "opus"]);
+const DIRECT_MEDIA_EXTENSIONS = new Set([
+  "mp4", "webm", "mkv", "mov", "m4v", "avi", "ogv",
+  "mp3", "m4a", "aac", "wav", "ogg", "flac", "opus",
+]);
 const SEGMENT_EXTENSIONS = new Set(["ts", "m4s", "m4f"]);
 
 export function isMediaStream(value: string, mime = "", contentLengthBytes?: number): boolean {
@@ -316,9 +319,17 @@ export function selectPillFormatId(probe: MediaProbeResult, expectedHeight: numb
       const bestHeight = withinCap[0].height;
       candidates = withinCap.filter((format) => format.height === bestHeight);
     } else {
-      const withoutHeight = videoFormats.filter((format) => format.height === null);
-      if (!withoutHeight.length) return undefined;
-      candidates = withoutHeight;
+      const aboveCap = videoFormats
+        .filter((format) => format.height !== null && format.height > expectedHeight)
+        .sort((a, b) => (a.height ?? 0) - (b.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0));
+      if (aboveCap.length) {
+        const lowestAbove = aboveCap[0].height;
+        candidates = aboveCap.filter((format) => format.height === lowestAbove);
+      } else {
+        const withoutHeight = videoFormats.filter((format) => format.height === null);
+        if (!withoutHeight.length) return undefined;
+        candidates = withoutHeight;
+      }
     }
   }
 

@@ -159,7 +159,17 @@ export class ObservedNetwork {
   }
 
   mediaHeaders(tabId: number | undefined, target: string, tabUrl: string | undefined, frameId = 0, frameUrl = tabUrl): Record<string, string> {
-    return this.requestHeaders(tabId, target, tabUrl, frameId, frameUrl)?.media ?? {};
+    const live = this.requestHeaders(tabId, target, tabUrl, frameId, frameUrl)?.media;
+    if (live) return live;
+    const url = httpUrl(target);
+    const origin = httpUrl(frameUrl)?.origin;
+    const topOrigin = httpUrl(tabUrl)?.origin;
+    if (tabId === undefined || !url || !origin || !topOrigin) return {};
+    const cached = this.streamsByUrl.get(streamUrlKey(tabId, frameId, url.href));
+    if (cached && cached.origin === origin && cached.topOrigin === topOrigin && cached.headers) {
+      return cached.headers;
+    }
+    return {};
   }
 
   private requestHeaders(tabId: number | undefined, target: string, tabUrl: string | undefined, frameId: number, frameUrl: string | undefined) {

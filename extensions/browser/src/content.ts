@@ -83,8 +83,12 @@ function collectLinks(): string[] {
       document.querySelectorAll<HTMLMediaElement | HTMLSourceElement | HTMLImageElement>("video[src], audio[src], source[src], img[src]"),
       (el) => el.src,
     ),
+    ...Array.from(document.querySelectorAll("iframe[src], embed[src]"), (el) => resolveAttrUrl(el.getAttribute("src"))),
+    ...Array.from(document.querySelectorAll("object[data]"), (el) => resolveAttrUrl(el.getAttribute("data"))),
     ...Array.from(document.querySelectorAll("[data-src]"), (el) => resolveAttrUrl(el.getAttribute("data-src"))),
     ...Array.from(document.querySelectorAll("[data-href]"), (el) => resolveAttrUrl(el.getAttribute("data-href"))),
+    ...Array.from(document.querySelectorAll("[data-url]"), (el) => resolveAttrUrl(el.getAttribute("data-url"))),
+    ...Array.from(document.querySelectorAll("img[data-original]"), (el) => resolveAttrUrl(el.getAttribute("data-original"))),
     ...Array.from(document.querySelectorAll("img[srcset], source[srcset], img[data-srcset], source[data-srcset]"), (el) =>
       [...collectSrcsetUrls(el.getAttribute("srcset")), ...collectSrcsetUrls(el.getAttribute("data-srcset"))]).flat(),
   ]);

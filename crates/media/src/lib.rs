@@ -28,7 +28,7 @@ pub use dash::{
     parse_dash_manifest, probe_dash_url, DashManifest, DashRepresentation, DashSegmentList,
     DashSegmentTemplate, MAX_DASH_MANIFEST_BYTES,
 };
-pub use error::MediaError;
+pub use error::{is_drm_stderr, MediaError, DRM_PROTECTED_MESSAGE};
 pub use hls::{
     decode_hls_key_response, download_segments_resilient, fetch_hls_key, is_html_error_payload,
     parse_hls_master_playlist, parse_hls_media_playlist, validate_media_container_header,

@@ -171,7 +171,7 @@ pub async fn probe_url(
     url: &str,
     options: ProbeOptions,
 ) -> Result<MediaProbeResult, MediaError> {
-    if let Some(probe) = try_native_dash_probe(url, &options).await {
+    if let Some(probe) = try_native_dash_probe(url, &options).await? {
         return Ok(probe);
     }
     let (active, leases) = tools.for_job().await?;
@@ -211,7 +211,7 @@ pub async fn probe_url_with_helpers(
     settings: &AppSettings,
     store: Option<&HelperStore>,
 ) -> Result<MediaProbeResult, MediaError> {
-    if let Some(probe) = try_native_dash_probe(url, &options).await {
+    if let Some(probe) = try_native_dash_probe(url, &options).await? {
         return Ok(probe);
     }
     let auto_update = settings.media_power.auto_update_helpers;
@@ -376,28 +376,43 @@ pub(crate) async fn run_probe(
             MediaError::InvalidToolOutput { kind: "stdout", .. } => {
                 MediaError::ProbeMetadataTooLarge
             }
+            MediaError::ToolFailed { stderr, .. } if crate::error::is_drm_stderr(&stderr) => {
+                MediaError::drm_protected(&stderr)
+            }
             other => other,
         })
 }
 
-async fn try_native_dash_probe(url: &str, options: &ProbeOptions) -> Option<MediaProbeResult> {
+async fn try_native_dash_probe(
+    url: &str,
+    options: &ProbeOptions,
+) -> Result<Option<MediaProbeResult>, MediaError> {
+    try_native_dash_probe_with_loopback(url, options, false).await
+}
+
+pub(crate) async fn try_native_dash_probe_with_loopback(
+    url: &str,
+    options: &ProbeOptions,
+    allow_loopback: bool,
+) -> Result<Option<MediaProbeResult>, MediaError> {
     if !crate::dash::is_dash_manifest_url(url)
         || options.playlist
         || options.proxy.is_some()
         || options.cookies_from_browser.is_some()
         || options.cookies_file.is_some()
     {
-        return None;
+        return Ok(None);
     }
-    match crate::dash::probe_dash_url(url, options).await {
-        Ok(probe) if !probe.formats.is_empty() => Some(probe),
+    match crate::dash::probe_dash_url_with_loopback(url, options, allow_loopback).await {
+        Ok(probe) if !probe.formats.is_empty() => Ok(Some(probe)),
         Ok(_) => {
             tracing::debug!("native DASH probe found no formats; falling back to yt-dlp");
-            None
+            Ok(None)
         }
+        Err(MediaError::DrmProtected(msg)) => Err(MediaError::DrmProtected(msg)),
         Err(error) => {
             tracing::debug!(%error, "native DASH probe failed; falling back to yt-dlp");
-            None
+            Ok(None)
         }
     }
 }
@@ -408,7 +423,7 @@ pub(crate) async fn probe_with_runtime(
     options: &ProbeOptions,
     runtime: &mut ExtractionRuntime<'_>,
 ) -> Result<MediaProbeResult, MediaError> {
-    if let Some(probe) = try_native_dash_probe(url, options).await {
+    if let Some(probe) = try_native_dash_probe(url, options).await? {
         return Ok(probe);
     }
     let mut result = probe_once(binary, url, options, runtime).await;
@@ -513,6 +528,11 @@ fn parse_ytdlp_probe_json_at(
             kind: "probe object",
         });
     }
+    if value["has_drm"].as_bool() == Some(true) {
+        return Err(MediaError::drm_protected(
+            "yt-dlp probe reported top-level has_drm",
+        ));
+    }
     let entries = value["entries"].as_array();
     let is_playlist =
         matches!(value["_type"].as_str(), Some("playlist" | "multi_video")) || entries.is_some();
@@ -551,18 +571,29 @@ fn parse_ytdlp_probe_json_at(
         playlist_entries.push(title);
     }
 
-    let mut formats: Vec<_> = value["formats"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(parse_format)
-        .collect();
+    let mut saw_drm_format = false;
+    let mut formats = Vec::new();
+    for format in value["formats"].as_array().into_iter().flatten() {
+        if format["has_drm"].as_bool() == Some(true) {
+            saw_drm_format = true;
+            continue;
+        }
+        if let Some(parsed) = parse_format(format) {
+            formats.push(parsed);
+        }
+    }
     if formats.is_empty() && !is_playlist {
         formats.extend(parse_format(&value));
+    }
+    if formats.is_empty() && saw_drm_format {
+        return Err(MediaError::drm_protected(
+            "all yt-dlp probe formats are DRM-protected",
+        ));
     }
     let has_direct_http_formats = !formats.is_empty()
         && std::iter::once(&value)
             .chain(value["formats"].as_array().into_iter().flatten())
+            .filter(|format| format["has_drm"].as_bool() != Some(true))
             .any(|format| crate::stream_downloader::direct_http_url(format).is_some());
     let mut audio_tracks = Vec::new();
     let mut seen_tracks = HashSet::new();
@@ -989,6 +1020,9 @@ fn compatible_preset(formats: &[ProbedFormat]) -> Option<MediaFormatOption> {
 }
 
 fn parse_format(value: &Value) -> Option<ProbedFormat> {
+    if value["has_drm"].as_bool() == Some(true) {
+        return None;
+    }
     let format_id = value["format_id"].as_str()?;
     validate_format_id(format_id).ok()?;
     let raw_ext = value["ext"].as_str().unwrap_or_default();
@@ -1962,5 +1996,84 @@ mod tests {
         ] {
             assert_eq!(classify_video_in_playlist_url(skipped), None, "{skipped}");
         }
+    }
+
+    #[test]
+    fn rejects_or_filters_has_drm_in_ytdlp_probe_json() {
+        let top_level_drm = r#"{"title":"Protected","has_drm":true,"formats":[{"format_id":"18","height":360,"vcodec":"avc1","acodec":"mp4a","ext":"mp4"}]}"#;
+        let err = parse_ytdlp_probe_json(top_level_drm, URL).unwrap_err();
+        assert!(
+            matches!(err, MediaError::DrmProtected(ref msg) if msg == crate::DRM_PROTECTED_MESSAGE)
+        );
+
+        let all_drm_formats = r#"{"title":"Protected","formats":[
+            {"format_id":"137","height":1080,"vcodec":"avc1","ext":"mp4","has_drm":true},
+            {"format_id":"140","vcodec":"none","acodec":"mp4a","ext":"m4a","has_drm":true}
+        ]}"#;
+        let err = parse_ytdlp_probe_json(all_drm_formats, URL).unwrap_err();
+        assert!(
+            matches!(err, MediaError::DrmProtected(ref msg) if msg == crate::DRM_PROTECTED_MESSAGE)
+        );
+
+        let mixed_formats = r#"{"title":"Mixed","formats":[
+            {"format_id":"drm-http","protocol":"https","url":"https://example.com/drm.mp4","height":1080,"vcodec":"avc1","ext":"mp4","has_drm":true},
+            {"format_id":"clear-hls","protocol":"m3u8_native","height":720,"vcodec":"avc1","acodec":"mp4a","ext":"mp4","has_drm":false}
+        ]}"#;
+        let probe = parse_ytdlp_probe_json(mixed_formats, URL).unwrap();
+        assert_eq!(probe.formats.len(), 1);
+        assert_eq!(probe.formats[0].format_id, "clear-hls");
+        assert!(!probe.has_direct_http_formats);
+    }
+
+    #[tokio::test]
+    async fn native_dash_probe_short_circuits_on_drm_and_falls_back_on_unaligned_ids() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_mpd(body: &'static str) -> Result<Option<MediaProbeResult>, MediaError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let url = format!("http://{addr}/live/stream.mpd");
+            let res =
+                try_native_dash_probe_with_loopback(&url, &ProbeOptions::default(), true).await;
+            server.await.unwrap();
+            res
+        }
+
+        let drm_mpd = r#"<?xml version="1.0"?>
+<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+  <ContentProtection value="cenc" schemeIdUri="urn:mpeg:dash:mp4protection:2011" />
+  <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" />
+  <Representation id="v1080" width="1920" height="1080" bandwidth="5000000" />
+</AdaptationSet></Period></MPD>"#;
+        let drm_err = serve_mpd(drm_mpd).await.unwrap_err();
+        assert!(
+            matches!(drm_err, MediaError::DrmProtected(ref msg) if msg == crate::DRM_PROTECTED_MESSAGE)
+        );
+
+        let unaligned_mpd = r#"<?xml version="1.0"?>
+<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+  <Representation id="video:1080" width="1920" height="1080" bandwidth="5000000" />
+</AdaptationSet></Period></MPD>"#;
+        assert!(serve_mpd(unaligned_mpd).await.unwrap().is_none());
+
+        let clean_mpd = r#"<?xml version="1.0"?>
+<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+  <Representation id="v1080" width="1920" height="1080" bandwidth="5000000" />
+</AdaptationSet></Period></MPD>"#;
+        let probed = serve_mpd(clean_mpd).await.unwrap().unwrap();
+        assert_eq!(probed.extractor, "dash-native");
+        assert_eq!(probed.formats[0].format_id, "v1080");
     }
 }
