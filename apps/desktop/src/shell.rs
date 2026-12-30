@@ -8054,12 +8054,11 @@ impl ControllerState {
 
 fn sanitize_torrent_export_filename(name: &str) -> String {
     let trimmed = name.trim();
-    let without_ext =
-        if trimmed.len() >= 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(".torrent") {
-            &trimmed[..trimmed.len() - 8]
-        } else {
-            trimmed
-        };
+    let without_ext = trimmed
+        .len()
+        .checked_sub(8)
+        .filter(|&i| trimmed.is_char_boundary(i) && trimmed[i..].eq_ignore_ascii_case(".torrent"))
+        .map_or(trimmed, |i| &trimmed[..i]);
     let mut sanitized = String::with_capacity(without_ext.len());
     for ch in without_ext.chars() {
         if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
@@ -10675,5 +10674,21 @@ mod tests {
         assert_eq!(compute_next_connections(&transfer, -1), 1);
         transfer.max_connections = 32;
         assert_eq!(compute_next_connections(&transfer, 1), 32);
+    }
+
+    #[test]
+    fn sanitize_torrent_export_filename_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            sanitize_torrent_export_filename("日本語abc"),
+            "日本語abc.torrent"
+        );
+        assert_eq!(
+            sanitize_torrent_export_filename("日本語abc.TORRENT"),
+            "日本語abc.torrent"
+        );
+        assert_eq!(
+            sanitize_torrent_export_filename("foo:bar?.torrent"),
+            "foo_bar_.torrent"
+        );
     }
 }

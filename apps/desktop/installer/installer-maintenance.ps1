@@ -402,7 +402,7 @@ function Remove-AppData([string]$Root) {
 
     # These directories are reserved for app-generated data. Match the managed layouts
     # inside them and preserve unknown files, nested directories and all reparse entries.
-    foreach ($cache in @('dht-state', 'torrent-state', 'yt-dlp-cache', 'updates', 'bin\versions')) {
+    foreach ($cache in @('dht-state', 'torrent-state', 'yt-dlp-cache', 'grabber-cookies', 'updates', 'bin\versions')) {
         Remove-OwnedCache (Join-Path $Root $cache) $cache
     }
     Remove-EmptyDirectory (Join-Path $Root 'bin')
@@ -420,6 +420,7 @@ function Remove-OwnedCache([string]$Path, [string]$Kind) {
                 'torrent-state' { '^(?:session\.json(?:\.tmp)?|banned_ips\.json(?:\.tmp[A-Za-z0-9._-]*)?|[a-f0-9]{40}(?:\.torrent|\.bitv)|\.tmp[A-Za-z0-9]{6})$' }
                 'torrent-state entry' { '^(?:(?:active|ownership|usage)\.json(?:\.tmp[A-Za-z0-9._-]*)?|manifest\.torrent(?:\.tmp[A-Za-z0-9._-]*)?|[A-Za-z0-9._-]+\.tmp|\.tmp[A-Za-z0-9]{6})$' }
                 'yt-dlp-cache section' { '^[A-Za-z0-9._%+-]+\.json$' }
+                'grabber-cookies' { '^cookies-[a-f0-9]{32}\.txt$' }
                 'updates transaction' { '^(?:SlipStream-update\.exe|SlipStream_[0-9.]+_x64-setup\.exe|installer\.exe)(?:\.sig)?$' }
                 'helper' { '^(?:versions\.json|manifest-[a-f0-9-]{36}\.tmp)$' }
                 'helper version' { '^(?:(?:yt-dlp|ffmpeg|ffprobe|gallery-dl|node|deno|bun)\.exe|archive\.download)$' }

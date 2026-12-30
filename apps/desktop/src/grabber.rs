@@ -1759,6 +1759,68 @@ fn write_scoped_cookies_for_media(
     clean.into_os_string().into_string().ok()
 }
 
+pub(crate) fn is_ephemeral_grabber_cookie_file(data_dir: &Path, path: &Path) -> bool {
+    let expected_dir = data_dir.join("grabber-cookies");
+    let Ok(clean_dir) = crate::paths::local_drive_path(&expected_dir) else {
+        return false;
+    };
+    let Ok(clean_file) = crate::paths::local_drive_path(path) else {
+        return false;
+    };
+    let Some(parent) = clean_file.parent() else {
+        return false;
+    };
+    if !parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&clean_dir.to_string_lossy())
+    {
+        return false;
+    }
+    let Some(name) = clean_file.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(hex_part) = name
+        .strip_prefix("cookies-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+    else {
+        return false;
+    };
+    hex_part.len() == 32 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn remove_ephemeral_grabber_cookie_file(data_dir: &Path, cookies_file: Option<&str>) {
+    let Some(raw) = cookies_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let path = Path::new(raw);
+    if !is_ephemeral_grabber_cookie_file(data_dir, path) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir(data_dir.join("grabber-cookies"));
+}
+
+pub(crate) fn sweep_orphaned_grabber_cookies(data_dir: &Path, live_cookie_paths: &HashSet<String>) {
+    let dir = data_dir.join("grabber-cookies");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_ephemeral_grabber_cookie_file(data_dir, &path) {
+            continue;
+        }
+        let key = crate::paths::local_drive_path(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !live_cookie_paths.contains(&key) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
 impl crate::AppState {
     pub(crate) fn receive_grabber_links(&self, links: Vec<GrabLink>) {
         if links.is_empty() {
@@ -1849,15 +1911,22 @@ impl crate::AppState {
             let cookies_file = parsed_url.as_ref().and_then(|parsed| {
                 write_scoped_cookies_for_media(self.data_dir(), parsed, &browser)
             });
-            let id = self
+            let id = match self
                 .add_media_download(AddMediaDownloadRequest {
                     url: url.clone(),
                     save_dir,
                     headers,
-                    cookies_file,
+                    cookies_file: cookies_file.clone(),
                     ..Default::default()
                 })
-                .await?;
+                .await
+            {
+                Ok(id) => id,
+                Err(error) => {
+                    remove_ephemeral_grabber_cookie_file(self.data_dir(), cookies_file.as_deref());
+                    return Err(error);
+                }
+            };
             self.grabber_inbox.lock().unwrap().remove(&url);
             return Ok(id);
         }
@@ -2420,5 +2489,36 @@ mod tests {
             ["stream", "video", "video", "web page", "web page", "image", "file"]
         );
         assert_eq!(parsed[2].item.filename, "76979871");
+    }
+
+    #[test]
+    fn ephemeral_grabber_cookie_cleanup_only_deletes_managed_cookie_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let cookies_dir = data_dir.join("grabber-cookies");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        let keep = cookies_dir.join("cookies-0123456789abcdef0123456789abcdef.txt");
+        let stale = cookies_dir.join("cookies-fedcba9876543210fedcba9876543210.txt");
+        let user_cookies = data_dir.join("my-cookies.txt");
+        std::fs::write(&keep, b"# Netscape HTTP Cookie File\n").unwrap();
+        std::fs::write(&stale, b"# Netscape HTTP Cookie File\n").unwrap();
+        std::fs::write(&user_cookies, b"# Netscape HTTP Cookie File\n").unwrap();
+
+        let keep_key = crate::paths::local_drive_path(&keep)
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let live = HashSet::from([keep_key]);
+        sweep_orphaned_grabber_cookies(data_dir, &live);
+        assert!(keep.exists());
+        assert!(!stale.exists());
+        assert!(user_cookies.exists());
+
+        remove_ephemeral_grabber_cookie_file(data_dir, user_cookies.to_str());
+        assert!(user_cookies.exists());
+
+        remove_ephemeral_grabber_cookie_file(data_dir, keep.to_str());
+        assert!(!keep.exists());
+        assert!(!cookies_dir.exists());
     }
 }

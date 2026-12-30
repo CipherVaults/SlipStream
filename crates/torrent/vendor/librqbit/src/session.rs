@@ -757,7 +757,7 @@ impl Session {
             }
 
             if let Some(listen_port) = tcp_listen_port {
-                if !offline_mode && opts.enable_upnp_port_forwarding {
+                if !offline_mode && bind_ip.is_none() && opts.enable_upnp_port_forwarding {
                     session.spawn(
                         error_span!(parent: session.rs(), "upnp_forward", port = listen_port),
                         Self::task_upnp_port_forwarder(listen_port),

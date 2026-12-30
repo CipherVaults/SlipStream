@@ -865,6 +865,26 @@ impl AppState {
                 }
             }
         }
+        {
+            let mut live_cookie_paths = HashSet::new();
+            for job in media.values() {
+                if matches!(
+                    job.status(),
+                    TransferStatus::Completed | TransferStatus::Canceled
+                ) {
+                    let removed = job.clear_ephemeral_cookies_file(&data_dir);
+                    crate::grabber::remove_ephemeral_grabber_cookie_file(
+                        &data_dir,
+                        removed.as_deref(),
+                    );
+                } else if let Some(path) = job.request().cookies_file {
+                    let clean = crate::paths::local_drive_path(Path::new(&path))
+                        .unwrap_or_else(|_| PathBuf::from(&path));
+                    live_cookie_paths.insert(clean.to_string_lossy().to_ascii_lowercase());
+                }
+            }
+            crate::grabber::sweep_orphaned_grabber_cookies(&data_dir, &live_cookie_paths);
+        }
         let (scans, scan_requests) = mpsc::channel(DEFENDER_SCAN_QUEUE_CAPACITY);
         let (media_finished, media_events) = mpsc::unbounded_channel();
         let ready = ui.has_main_window();
@@ -4732,6 +4752,11 @@ impl AppState {
                 remove_outputs_with_policy(snapshot.save_dir.into(), job.outputs(), permanent)
                     .await?;
             }
+            let ephemeral_cookie = job.clear_ephemeral_cookies_file(&self.data_dir);
+            crate::grabber::remove_ephemeral_grabber_cookie_file(
+                &self.data_dir,
+                ephemeral_cookie.as_deref(),
+            );
             self.remove_media_job(id, snapshot.playlist_id.as_deref())?;
         } else {
             let skipped = if remove_files && !permanent {
@@ -6628,7 +6653,15 @@ async fn watch_media_jobs(
                         if let Some(job) = state.media_job(&transfer_id) {
                             let snapshot = job.snapshot();
                             match snapshot.status {
-                                TransferStatus::Completed => state.on_transfer_completed(&snapshot).await,
+                                TransferStatus::Completed => {
+                                    let ephemeral_cookie =
+                                        job.clear_ephemeral_cookies_file(&state.data_dir);
+                                    crate::grabber::remove_ephemeral_grabber_cookie_file(
+                                        &state.data_dir,
+                                        ephemeral_cookie.as_deref(),
+                                    );
+                                    state.on_transfer_completed(&snapshot).await;
+                                }
                                 TransferStatus::Failed => {
                                     if state.settings().stats_enabled {
                                         let _ = state.stats.record_failure(&snapshot.source_domain);

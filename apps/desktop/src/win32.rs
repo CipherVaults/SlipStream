@@ -38,7 +38,9 @@ use windows_sys::{
             Ndis::IfOperStatusUp,
         },
         Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
-        Storage::FileSystem::GetDiskFreeSpaceExW,
+        Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW,
+        },
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -68,10 +70,11 @@ use windows_sys::{
             Input::KeyboardAndMouse::{GetActiveWindow, GetKeyState, VK_CONTROL, VK_SHIFT},
             Shell::{
                 Common::COMDLG_FILTERSPEC, ILCreateFromPathW, ILFree, SHBrowseForFolderW,
-                SHGetPathFromIDListEx, SHOpenFolderAndSelectItems, ShellExecuteW, BFFM_INITIALIZED,
-                BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
-                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
-                FOS_PATHMUSTEXIST, GPFIDL_DEFAULT, SIGDN_FILESYSPATH,
+                SHGetPathFromIDListEx, SHOpenFolderAndSelectItems, SHQueryRecycleBinW,
+                ShellExecuteW, BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE,
+                BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+                FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, GPFIDL_DEFAULT,
+                SHQUERYRBINFO, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
                 BringWindowToTop, CreateWindowExW, DestroyWindow, FlashWindowEx, GetClassNameW,
@@ -1355,6 +1358,8 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
         return Err("Recycle Bin path contains NUL byte".into());
     }
 
+    ensure_recycle_bin_can_accept(path)?;
+
     // Standard Win32 paths <= 259 units work across all Shell parsing handlers;
     // paths > 259 units keep/add the `\\?\` verbatim prefix so > MAX_PATH succeeds.
     let mut candidates: Vec<Vec<u16>> = Vec::with_capacity(2);
@@ -1492,6 +1497,178 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
         Err(Ok(hr)) => Err(format!("COM initialization failed (0x{:08x})", hr as u32)),
         Err(Err(msg)) => Err(msg),
     }
+}
+
+fn ensure_recycle_bin_can_accept(path: &Path) -> Result<(), String> {
+    const DRIVE_FIXED: u32 = 3;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let clean = local_drive_path(path)
+        .map_err(|error| format!("Recycle Bin is only supported for local drive paths: {error}"))?;
+    let clean_text = clean.to_string_lossy();
+    let drive_bytes = clean_text.as_bytes();
+    if drive_bytes.len() < 3
+        || !drive_bytes[0].is_ascii_alphabetic()
+        || drive_bytes[1] != b':'
+        || drive_bytes[2] != b'\\'
+    {
+        return Err("Recycle Bin is only supported for fixed local drive paths".into());
+    }
+    let root = format!("{}:\\", (drive_bytes[0] as char).to_ascii_uppercase());
+    let root_wide = wide_nul(&root);
+
+    let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+    if drive_type != DRIVE_FIXED {
+        return Err(
+            "Recycle Bin is unavailable on removable or non-fixed drives; refusing to permanently delete file"
+                .into(),
+        );
+    }
+
+    let mut rb_info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let rb_hr = unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut rb_info) };
+    if rb_hr < 0 {
+        return Err(format!(
+            "Recycle Bin is unavailable on {root} (0x{:08x}); refusing to permanently delete file",
+            rb_hr as u32
+        ));
+    }
+
+    let item_bytes = logical_item_size_bytes(&clean)?;
+    let mut vol_buf = [0u16; 128];
+    let has_vol = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            root_wide.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            vol_buf.len() as u32,
+        )
+    };
+    let mut max_capacity_bytes: Option<u64> = None;
+    if has_vol != 0 {
+        let len = vol_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(vol_buf.len());
+        let vol_name = String::from_utf16_lossy(&vol_buf[..len]);
+        if let (Some(start), Some(end)) = (vol_name.find('{'), vol_name.rfind('}')) {
+            if start < end {
+                let guid = &vol_name[start..=end];
+                let subkey = format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
+                );
+                if read_hkcu_dword(&subkey, "NukeOnDelete") == Some(1) {
+                    return Err(format!(
+                        "Recycle Bin is disabled for {root}; refusing to permanently delete file"
+                    ));
+                }
+                if let Some(max_mib) = read_hkcu_dword(&subkey, "MaxCapacity") {
+                    max_capacity_bytes = Some(u64::from(max_mib).saturating_mul(MIB));
+                }
+            }
+        }
+    }
+
+    let capacity_bytes = match max_capacity_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let mut free_caller = 0u64;
+            let mut total_bytes = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    root_wide.as_ptr(),
+                    &mut free_caller,
+                    &mut total_bytes,
+                    &mut total_free,
+                )
+            };
+            if ok == 0 || total_bytes == 0 {
+                return Err(format!(
+                    "Could not verify Recycle Bin quota for {root}; refusing to permanently delete file"
+                ));
+            }
+            let first_40_gib = total_bytes.min(40 * GIB);
+            let remainder = total_bytes.saturating_sub(40 * GIB);
+            (first_40_gib / 10).saturating_add(remainder / 20)
+        }
+    };
+
+    if capacity_bytes == 0 || item_bytes > capacity_bytes {
+        return Err(format!(
+            "Item ({item_bytes} bytes) exceeds Recycle Bin capacity ({capacity_bytes} bytes) on {root}; refusing to permanently delete file"
+        ));
+    }
+    Ok(())
+}
+
+fn wide_nul(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_wide = wide_nul(subkey);
+    let value_wide = wide_nul(value_name);
+    let mut data: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_wide.as_ptr(),
+            value_wide.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS && size == size_of::<u32>() as u32).then_some(data)
+}
+
+fn logical_item_size_bytes(path: &Path) -> Result<u64, String> {
+    const MAX_WALK_ENTRIES: usize = 50_000;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect item before recycling: {error}"))?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|error| format!("Could not inspect directory before recycling: {error}"))?;
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_WALK_ENTRIES {
+                return Err(
+                    "Directory has too many entries to safely pre-verify Recycle Bin quota".into(),
+                );
+            }
+            let entry = entry.map_err(|error| {
+                format!("Could not read directory entry before recycling: {error}")
+            })?;
+            let child_meta = entry.metadata().map_err(|error| {
+                format!("Could not inspect directory entry before recycling: {error}")
+            })?;
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(child_meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub fn is_fullscreen_app_active() -> bool {
@@ -2025,5 +2202,45 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!mta_file.exists());
+
+        // Over-quota files (simulated via a 2 TB logical / 0 B physical NTFS sparse file)
+        // must return Err and remain preserved on disk rather than silently nuked.
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+        let sparse_path = dir.path().join("over-quota-sparse.bin");
+        let sparse_file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&sparse_path)
+            .unwrap();
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                sparse_file.as_raw_handle() as HANDLE,
+                FSCTL_SET_SPARSE,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            sparse_file.set_len(2 * 1024 * 1024 * 1024 * 1024).unwrap();
+            drop(sparse_file);
+            let err = move_to_recycle_bin(&sparse_path)
+                .expect_err("over-quota file must refuse silent permanent delete");
+            assert!(
+                err.contains("capacity") || err.contains("disabled") || err.contains("refusing"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                sparse_path.exists(),
+                "over-quota file must remain intact on disk when Recycle Bin cannot accept it"
+            );
+            let _ = std::fs::remove_file(&sparse_path);
+        }
     }
 }

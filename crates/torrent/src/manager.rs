@@ -400,7 +400,9 @@ impl TorrentManager {
                         disable_dht_persistence,
                         dht_config,
                         listen_port_range,
-                        enable_upnp_port_forwarding: !config.offline_mode && config.enable_upnp,
+                        enable_upnp_port_forwarding: !config.offline_mode
+                            && config.bind_ip.is_none()
+                            && config.enable_upnp,
                         socks_proxy_url: config.socks_proxy_url.clone(),
                         tracker_http_client: Some(tracker_client.clone()),
                         bind_ip: config.bind_ip,

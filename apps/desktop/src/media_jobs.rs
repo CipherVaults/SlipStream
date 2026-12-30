@@ -467,6 +467,24 @@ impl MediaJobState {
         self.request.lock().unwrap().0.clone()
     }
 
+    pub(crate) fn clear_ephemeral_cookies_file(&self, data_dir: &Path) -> Option<String> {
+        let mut req_guard = self.request.lock().unwrap();
+        let path = req_guard.0.cookies_file.as_deref()?;
+        if !crate::grabber::is_ephemeral_grabber_cookie_file(data_dir, Path::new(path)) {
+            return None;
+        }
+        let removed = req_guard.0.cookies_file.take();
+        let updated_request = req_guard.0.clone();
+        drop(req_guard);
+        if let Some(store) = &self.store {
+            let state = self.data.lock().unwrap().saved();
+            if let Err(error) = store.refresh(&updated_request, &state) {
+                tracing::warn!(%error, "could not persist cleared ephemeral cookie path");
+            }
+        }
+        removed
+    }
+
     pub(crate) fn ensure_link_ready(&self) -> Result<(), String> {
         if self.request.lock().unwrap().1 {
             Err(REFRESH_MEDIA_LINK.into())

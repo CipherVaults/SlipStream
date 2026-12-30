@@ -192,6 +192,7 @@ try {
         "torrent-state\$sampleInfoHash\active.json.tmp",
         'updates\update-1\SlipStream-update.exe',
         "updates\update-$sampleUpdateUuid\SlipStream-update.exe",
+        'grabber-cookies\cookies-0123456789abcdef0123456789abcdef.txt',
         "native-host\chrome\$nativeHost.json",
         "native-host\edge\$nativeHost.json",
         "native-host\firefox\$nativeHost.json"
