@@ -2,6 +2,34 @@
 
 All notable changes to **SlipStream** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [4.2.1] - 2026-12-31
+
+### Fixed
+
+- **Direct Downloads, File Hosts & Batch Wildcards (`apps/desktop`, `crates/engine`):**
+  - Fixed **Add Download** and **Batch URLs** misrouting extensionless direct HTTP downloads (such as `Content-Disposition` or `application/octet-stream` URLs), resolved GitHub Release CDN redirects (`release-assets.githubusercontent.com`), and built-in file-host URLs (Google Drive, MediaFire `/file`, WeTransfer, itch.io) to `yt-dlp` instead of the native multi-connection HTTP engine.
+  - Added both `[001..004]` and `[001-004]` wildcard range expansion across **Add Download** and **Batch URLs**, routed media/stream URLs pasted into **Batch URLs** to the media downloader, and accepted `btih:` / `urn:btih:` prefixes consistently across UI, Batch, and Native Bridge inputs.
+- **Site / Link Grabber & Browser Extension (`apps/desktop`, `extensions/browser`):**
+  - Upgraded **Link Grabber** to extract `<meta property="og:video*">`, JSON-LD media URLs, `data-hls`/`data-mpd`, and inline `.m3u8`/`.mpd` links from `<script>` tags, classify embedded video players and video-host links as `"video"`, delegate video-host root URLs to media probing, forward sanitized browser headers/cookies with automatic ephemeral cookie cleanup, honor `Content-Disposition` filenames, and default safely to `Scan depth = 1` with `Same origin only = ON`.
+  - Fixed the browser extension's **Media Pill → Grab Page Links** action to always open Link Grabber preview instead of directly queueing raw page links, routed context-menu *"Download with SlipStream"* manifests/video pages to the media picker, added desktop `probe_media` fallback for auth-gated/single-quality HLS playlists, fixed `selectPillFormatId` when all heights exceed the selected cap, and expanded `DIRECT_MEDIA_EXTENSIONS`, `.mpd` detection, and `collectLinks()`.
+- **DRM Enforcement & Media UX (`crates/media`, `apps/desktop`):**
+  - Added `<ContentProtection>` DRM detection to the native Rust DASH (`.mpd`) probe, `has_drm` rejection to `yt-dlp` probe parsing, `SAMPLE-AES*` / FairPlay / Widevine / PlayReady `KEYFORMAT` rejection to HLS parsing, and a dedicated clean DRM refusal message so DRM-protected streams are never offered as downloadable.
+  - Aligned native DASH format IDs with `yt-dlp` when representation IDs are missing or punctuated, added bounded async artwork loading for probed media previews, cleaned up completed media format pills (`MP3 320k`, no raw numeric IDs), and hid HTTP-only `Connections [-][+]` and `Speed limit` controls on Media progress windows.
+- **HTTP Engine Reliability & Recovery (`crates/engine`, `apps/desktop`):**
+  - Eliminated a single-task self-deadlock when adjusting live connections (`+`/`-`) during a mid-download link refresh.
+  - Fixed Windows disk-space reservation double-counting on preallocated non-sparse `.slipstream-part` files so paused large downloads resume cleanly.
+  - Fixed multi-mirror striping so primary `429`/`503` backoff does not stall healthy mirrors and secondary mirror errors fail over cleanly, enabled ranged multi-connection resume on Google Drive, fixed the shadowed `itch.io/game/download/<token>` resolver arm and transient retry handling, fixed FAT32/exFAT `:Zone.Identifier` MOTW failures across HTTP/RemoteZip/Auto-Extract, fixed `.sspart` single-pass export + multi-worker resume, and kept automation-paused HTTP transfers recoverable after restart.
+- **BitTorrent, VPN Kill-Switch & Watch Folder (`crates/torrent`, `crates/protocol`, `apps/desktop`):**
+  - Fixed partial-selection / excluded-file torrents reporting `Completed` while still `Live` seeding, ensuring VPN kill-switch, seeding caps, schedules, and Pause All always enforce cleanly, and populated the optional sortable `Seeds` column with real peer seed counts.
+  - Hardened the VPN kill-switch with exact adapter matching, Windows `NotifyIpInterfaceChange` instant reaction, OS socket `bind_ip` + strict offline startup mode, UPnP SSDP gating when `bind_ip` is active, and network checks across all torrent mutations and watch-folder adds.
+  - Fixed live rename `rename_lock` ordering, peer-ban in-flight piece cancellation and PEX/queue cleanup, `WebSeedClient` 0-byte underflow & bounded body reading, `Initializing` delete races, stopped-torrent file priority editing + real Inspector priority polling, global exclusion overrides & basename globs, persistent `banned_ips`, `x.pe` preview hints, case-only NTFS rename, deselected file cleanup, BEP 12 tier export, Watch Folder worker diffing/isolation/overflow recovery, and UTF-8 char-boundary panic guards on untrusted magnets and `.torrent` exports.
+- **Desktop Safety, UI Polish, Stats & Installer (`apps/desktop`, `apps/desktop/installer`):**
+  - Hardened **Recycle Bin** deletion with COM `IFileOperation` plus pre-delete drive/quota checks so over-quota or unrecyclable files fail safely instead of being silently permanently deleted, and fixed **Bulk Remove** to honor the *"Delete permanently (skip Recycle Bin)"* checkbox.
+  - Fixed granular settings import to enforce the same vault/path sanitization as full backups and reload the open Settings overlay immediately; fixed `PostQueueAction::Exit` countdown to cancel if new work or extractions start.
+  - Fixed `MB/s` ↔ `Mbit/s` persistence at startup, Cancel revert, and consistent formatting across all 13 speed displays; fixed Mini Mode initial sync, `Alt+F4` restore-to-main, and theme syncing; fixed single-instance relaunch wake, minimized dialog position guards, and `DownloadCompleteWindow` live refresh.
+  - Fixed Settings modal height consistency (`642px`) across all 5 tabs with zero text clipping and reliable `Escape` handling, pinned the Table selected-row accent bar to the left edge, toned failed-host Statistics reliability pills amber, recorded HTTP download failures in Statistics, and added corrupt `stats.sqlite` quarantine recovery.
+  - Fixed `/PURGE` uninstall to clean `stats.sqlite*`, nested `torrent-state/<hash>/*`, `banned_ips.json`, `grabber-cookies`, and staged `SlipStream-update.exe`; standard uninstall now cleans HKCU `Run\SlipStream` and browser `NativeMessagingHosts` keys, and NSIS removes empty `HKCU\Software\SlipStream`.
+
 ## [4.2.0] - 2026-12-29
 
 ### Added

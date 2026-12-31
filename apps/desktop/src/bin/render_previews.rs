@@ -669,7 +669,7 @@ fn main() -> Result<(), String> {
         // 7. Settings Advanced Tab (1340x820)
         render_v42_settings_advanced_preview(&main, &adapter, &out_dir)?;
 
-        // 8. About 4.2.0 Dialog (1340x820)
+        // 8. About 4.2.1 Dialog (1340x820)
         render_v42_about_preview(&main, &adapter, &out_dir)?;
     }
 
@@ -710,9 +710,9 @@ fn main() -> Result<(), String> {
         ];
         let downloaded_total: u64 = conn_stats.iter().map(|(bytes, _)| *bytes).sum();
         let speed_total: u64 = conn_stats.iter().map(|(_, speed)| *speed).sum();
-        active_http.filename = "SlipStream-SDK-Symbols-v4.2.0.7z".into();
+        active_http.filename = "SlipStream-SDK-Symbols-v4.2.1.7z".into();
         active_http.source_url =
-            "https://cdn.example.org/sdk/SlipStream-SDK-Symbols-v4.2.0.7z".into();
+            "https://cdn.example.org/sdk/SlipStream-SDK-Symbols-v4.2.1.7z".into();
         active_http.status = TransferStatus::Active;
         active_http.total_bytes = Some(downloaded_total + speed_total * 42);
         active_http.downloaded_bytes = downloaded_total;
@@ -751,7 +751,7 @@ fn main() -> Result<(), String> {
     render_v42_mini_mode_preview(&mut take_adapter, &out_dir)?;
 
     if !render_all_legacy {
-        println!("Rendered 8 v4.2.0 preview PNGs into {}", out_dir.display());
+        println!("Rendered 8 v4.2.1 preview PNGs into {}", out_dir.display());
         return Ok(());
     }
 

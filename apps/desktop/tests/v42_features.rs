@@ -282,9 +282,9 @@ fn slint_ui_v410_bug_regressions_and_v420_versions() {
     assert!(dialogs.contains("if root.has-probe && !root.is-direct-http : HorizontalLayout"));
     // Bug #4: opt-auto-close defaults to true
     assert!(floating.contains("in-out property <bool> opt-auto-close: true;"));
-    // v4.2.0 version labels
-    assert!(dialogs.contains("in property <string> about-version: \"4.2.0\";"));
-    assert!(main_win.contains("in property <string> version-label: \"4.2.0\";"));
+    // v4.2.1 version labels
+    assert!(dialogs.contains("in property <string> about-version: \"4.2.1\";"));
+    assert!(main_win.contains("in property <string> version-label: \"4.2.1\";"));
 }
 
 #[test]

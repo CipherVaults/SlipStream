@@ -45,17 +45,17 @@ It downloads files, playlists, adaptive video/audio streams, and BitTorrent tran
       <strong>Compact Mini Mode &amp; About</strong><br>
       Always-on-top Mini Mode bar for monitoring active transfers at a glance, plus quick access to version and system info.<br><br>
       <img src="docs/screenshots/slipstream-mini-mode.png" alt="Mini Mode floating bar">
-      <img src="docs/screenshots/slipstream-about.png" alt="About SlipStream v4.2.0">
+      <img src="docs/screenshots/slipstream-about.png" alt="About SlipStream v4.2.1">
     </td>
   </tr>
 </table>
 
 ## Getting Started
 
-1. Open the [SlipStream v4.2.0 release](https://github.com/CipherVaults/SlipStream/releases/tag/v4.2.0) (or [latest release](https://github.com/CipherVaults/SlipStream/releases/latest)).
+1. Open the [SlipStream v4.2.1 release](https://github.com/CipherVaults/SlipStream/releases/tag/v4.2.1) (or [latest release](https://github.com/CipherVaults/SlipStream/releases/latest)).
 2. Choose either package:
-   - **Installer (recommended):** Run `SlipStream_4.2.0_x64-setup.exe` for a per-user install under `%LOCALAPPDATA%\SlipStream`.
-   - **Portable ZIP:** Extract `SlipStream-4.2.0-windows-x64-portable.zip` and run `SlipStream.exe`. Keep `portable.flag`, `bin`, and `extensions` beside the executable.
+   - **Installer (recommended):** Run `SlipStream_4.2.1_x64-setup.exe` for a per-user install under `%LOCALAPPDATA%\SlipStream`.
+   - **Portable ZIP:** Extract `SlipStream-4.2.1-windows-x64-portable.zip` and run `SlipStream.exe`. Keep `portable.flag`, `bin`, and `extensions` beside the executable.
 3. To update a portable copy, quit SlipStream, extract the new ZIP over the application files, and keep your adjacent data folder intact.
 
 ## Browser Extension Setup
@@ -90,7 +90,7 @@ It downloads files, playlists, adaptive video/audio streams, and BitTorrent tran
 
 - **Download failures:** Inspect the transfer's **Logs** tab and run **Network Diagnostics** from **Settings → General**. Strip private links, cookies, and tokens before sharing logs.
 - **Extension not connecting:** Open **Settings → General → Browser Integration** to confirm the native messaging host is registered, then check the extension toolbar popup for live diagnostics.
-- **Reporting an issue:** [Open an issue](https://github.com/CipherVaults/SlipStream/issues/new) with your SlipStream version (`4.2.0`), Windows version, transfer type, and error message.
+- **Reporting an issue:** [Open an issue](https://github.com/CipherVaults/SlipStream/issues/new) with your SlipStream version (`4.2.1`), Windows version, transfer type, and error message.
 
 ## Build from Source
 

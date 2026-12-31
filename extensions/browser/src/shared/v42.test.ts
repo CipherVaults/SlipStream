@@ -396,10 +396,10 @@ describe("v4.2.0 origin monitoring, multi-player isolation, manifests, and quick
     expect(mediaRequests[1].request.mode).toBe("thumbnail_only");
   });
 
-  it("preserves optional cookies permission, v4.2.0 manifest versions, and Edge Add-ons store ID support", () => {
-    expect(chromeManifest.version).toBe("4.2.0");
+  it("preserves optional cookies permission, v4.2.1 manifest versions, and Edge Add-ons store ID support", () => {
+    expect(chromeManifest.version).toBe("4.2.1");
     expect(chromeManifest.optional_permissions).toEqual(["cookies"]);
-    expect(firefoxManifest.version).toBe("4.2.0");
+    expect(firefoxManifest.version).toBe("4.2.1");
     expect(firefoxManifest.optional_permissions).toEqual(["cookies"]);
 
     expect(DEFAULT_EDGE_EXTENSION_ID).toBe(DEFAULT_CHROMIUM_EXTENSION_ID);
